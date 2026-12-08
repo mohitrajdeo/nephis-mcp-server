@@ -30,24 +30,9 @@ from .exceptions import (
 )
 from .sandbox import ExecResult, Sandbox
 from .license import LicenseAuthority, LicenseToken
-from .cdc import CDCManager
 from .webhooks import WebhookManager
 from .finops import FinOpsManager
 from .diagnostics import DiagnosticsManager
-from .chaos import ChaosManager
-from .pool import PoolManager
-from .storage_pipe import StoragePipeManager
-from .rootfs import RootfsManager
-from .dns import DNSManager
-from .bastion import BastionManager
-from .pki import PKIManager
-from .compress import CompressManager
-from .socket_handoff import SocketHandoffManager
-from .nvme_cache import NVMeCacheManager
-from .mem_reclaim import MemoryReclaimManager
-from .net_chaos import GrayNetManager
-from .nvme_arbiter import IOArbiterManager
-from .preparse_shm import SHMCompilerManager
 from .bus import SpeculationBus
 from .speculate import SpeculationEngine, SpeculationResult
 
@@ -113,26 +98,9 @@ class Client:
         self.sandboxes = SandboxManager(self)
         
         # Ananke Series Infrastructure Engines
-        self.cdc = CDCManager(self, self.authority)
         self.webhooks = WebhookManager(self, self.authority)
         self.finops = FinOpsManager(self, self.authority)
         self.diagnostics = DiagnosticsManager(self, self.authority)
-        self.chaos = ChaosManager(self, self.authority)
-        self.pool = PoolManager(self, self.authority)
-        self.storage_pipe = StoragePipeManager(self, self.authority)
-        self.rootfs = RootfsManager(self, self.authority)
-        self.dns = DNSManager(self, self.authority)
-
-        # Ananke Series Even Products (Security, FinOps, Performance, Isolation)
-        self.bastion = BastionManager(self, self.authority)
-        self.pki = PKIManager(self, self.authority)
-        self.compress = CompressManager(self, self.authority)
-        self.socket_handoff = SocketHandoffManager(self, self.authority)
-        self.nvme_cache = NVMeCacheManager(self, self.authority)
-        self.mem_reclaim = MemoryReclaimManager(self, self.authority)
-        self.net_chaos = GrayNetManager(self, self.authority)
-        self.nvme_arbiter = IOArbiterManager(self, self.authority)
-        self.preparse_shm = SHMCompilerManager(self, self.authority)
 
         # Architectural Glue: Speculation Bus and Multiverse DSL
         self.bus = SpeculationBus()
@@ -528,22 +496,6 @@ class Client:
             return self._request("POST", "/v1/sandboxes/wal/rewind", body=payload)
         except Exception as exc:
             raise RuntimeError("rewind_database failed: %s. No result was measured." % exc)
-
-    _DISABLED_METHODS = frozenset({
-        "speculate", "ci_accelerate", "db_branch", "socket_handover",
-        "microvm_runner", "finops_optimize", "catalyzer_fork",
-        "ktls_sockmap_handover", "deltabranch_fork", "rdt_partition_cache",
-        "nvme_predicate_pushdown", "specfuzz_synthesize", "vdso_deterministic_schedule",
-        "rdma_cluster_commit", "race", "rewind_database",
-    })
-
-    def __getattribute__(self, name: str) -> Any:
-        if name != "_DISABLED_METHODS" and name in object.__getattribute__(self, "_DISABLED_METHODS"):
-            raise APIError(
-                f"Capability '{name}' is disabled (503) on the current Tier 3 deployment.",
-                status_code=503,
-            )
-        return object.__getattribute__(self, name)
 
     # ------------------------------------------------------------------
     # Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Mesh

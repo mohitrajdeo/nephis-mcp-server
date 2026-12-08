@@ -250,47 +250,12 @@ def cmd_resume(args):
 # Phase 3: Schema Diff, Branch Reset, Time-Travel, BM25 Search, Object Storage
 # ---------------------------------------------------------------------------
 
-def cmd_diff(args):
-    """Show schema diff between a branch and its parent (or main)."""
-    params = {"tenant_id": args.tenant_id, "branch_id": args.branch}
-    if args.parent:
-        params["parent_branch"] = args.parent
-    res = api_get("/v1/tenants/branch/diff", params=params)
-    diff = res.get("diff", "")
-    migration = res.get("migration_ddl", "")
-    if not diff.strip():
-        print("[UNVERIFIED] Diff endpoint returned no diff data; this does NOT mean the branches are identical.")
-    else:
-        print("=== Schema Diff ===")
-        print(diff)
-    if migration.strip():
-        print("\n=== Generated Migration DDL ===")
-        print(migration)
-
-
 def cmd_reset(args):
     """Reset a branch back to its parent branch state (one-click branch reset)."""
     payload = {"tenant_id": args.tenant_id, "branch_id": args.branch}
     res = api_post("/v1/tenants/branch/reset", payload)
     dur = res.get("duration_ms", 0.0)
     print(f"[OK] Branch '{args.branch}' reset to parent state in {dur:.2f}ms.")
-
-
-def cmd_time_travel(args):
-    """Create a new branch from a point-in-time snapshot (continuous PITR)."""
-    payload = {
-        "tenant_id": args.tenant_id,
-        "new_branch": args.new_branch,
-        "target_time": args.time,
-    }
-    if args.parent:
-        payload["parent_branch"] = args.parent
-    res = api_post("/v1/tenants/branch/time-travel", payload)
-    branch_id = res.get("branch_id", args.new_branch)
-    dur = res.get("duration_ms", 0.0)
-    print(f"[OK] Time-travel branch '{branch_id}' created at {args.time} in {dur:.2f}ms.")
-    if res.get("database_url"):
-        print(f" DATABASE_URL: {res['database_url']}")
 
 
 def cmd_search(args):
@@ -609,39 +574,6 @@ def cmd_lineage(args):
         branch_name = n.get("name") or n.get("id")
         lsn_info = f"[forked @ {n.get('created_from_lsn')}]" if n.get("created_from_lsn") != "-" else "[root]"
         print(f"{indent}{prefix}{branch_name} {lsn_info} (CoW: {n.get('diverged_page_count', 0)} pages)")
-
-
-def cmd_reconcile(args):
-    """Run 3-way schema reconciliation before merging branch into target."""
-    project_id = args.project_id
-    branch = args.branch
-    target = args.target or "main"
-    payload = {"target_branch": target}
-    res = request("POST", f"/v1/projects/{urllib.parse.quote(project_id)}/branches/{urllib.parse.quote(branch)}/reconcile", body=payload)
-
-    verdict = res.get("safety_verdict", "UNKNOWN")
-    can_merge = res.get("can_auto_merge", False)
-    status_icon = "YES" if can_merge else "NO"
-    print(f"[{status_icon}] 3-Way Schema Reconciliation: '{branch}' -> '{target}'")
-    print(f" Safety Verdict:     {verdict}")
-    print(f" Can Auto-Merge:     {'YES (Zero Downtime)' if can_merge else 'NO (Conflicts Blocked)'}")
-    print(f" Estimated Lock Ms:  {res.get('estimated_lock_ms', 0)}ms")
-
-    conflicts = res.get("conflicts", [])
-    if conflicts:
-        print("\n=== Detected Schema Conflicts ===")
-        for c in conflicts:
-            print(f"  * [{c.get('type')}] Table: {c.get('table')}, Column: {c.get('column', '-')}")
-            print(f" Description: {c.get('description')}")
-            print(f" Resolution:  {c.get('resolution')}")
-
-    if res.get("generated_ddl"):
-        print("\n=== Generated Reconciled Migration DDL ===")
-        print(res.get("generated_ddl"))
-
-    if res.get("rollback_ddl"):
-        print("\n=== Automated Rollback DDL ===")
-        print(res.get("rollback_ddl"))
 
 
 def cmd_advisor(args):
@@ -1415,26 +1347,11 @@ EXAMPLES:
     p_slow.add_argument("tenant_id", help="Tenant identifier")
     p_slow.set_defaults(func=cmd_slow_queries)
 
-    # mnemon diff <tenant_id> --branch <id> [--parent main]
-    p_diff = subparsers.add_parser("diff", help="Show schema diff between a branch and its parent")
-    p_diff.add_argument("tenant_id", help="Tenant identifier")
-    p_diff.add_argument("--branch", required=True, help="Branch ID to compare")
-    p_diff.add_argument("--parent", default=None, help="Parent branch name (default: main)")
-    p_diff.set_defaults(func=cmd_diff)
-
     # mnemon reset <tenant_id> <branch>
     p_reset = subparsers.add_parser("reset", help="One-click branch reset to parent state")
     p_reset.add_argument("tenant_id", help="Tenant identifier")
     p_reset.add_argument("branch", help="Branch ID to reset")
     p_reset.set_defaults(func=cmd_reset)
-
-    # mnemon time-travel <tenant_id> <new_branch> --time <RFC3339> [--parent main]
-    p_tt = subparsers.add_parser("time-travel", help="PITR: create branch from a point in time")
-    p_tt.add_argument("tenant_id", help="Tenant identifier")
-    p_tt.add_argument("new_branch", help="Name for the new time-travel branch")
-    p_tt.add_argument("--time", required=True, help="Target RFC3339 timestamp (e.g. 2026-11-13T10:00:00Z)")
-    p_tt.add_argument("--parent", default=None, help="Source branch (default: main)")
-    p_tt.set_defaults(func=cmd_time_travel)
 
     # mnemon search <tenant_id> <table> <query> [--columns id,title,content]
     p_search = subparsers.add_parser("search", help="BM25 / tsvector full-text search on a table")
@@ -1544,13 +1461,6 @@ EXAMPLES:
     p_lineage.add_argument("project_id", help="Database project / tenant identifier")
     p_lineage.set_defaults(func=cmd_lineage)
 
-    # mnemon reconcile <project_id> <branch> [--target main]
-    p_recon = subparsers.add_parser("reconcile", help="3-way schema reconciliation before merge")
-    p_recon.add_argument("project_id", help="Database project / tenant identifier")
-    p_recon.add_argument("branch", help="Source branch to reconcile")
-    p_recon.add_argument("--target", default="main", help="Target branch (default: main)")
-    p_recon.set_defaults(func=cmd_reconcile)
-
     # mnemon advisor <project_id>
     p_adv = subparsers.add_parser("advisor", help="Slow query circuit breaker and index recommendations")
     p_adv.add_argument("project_id", help="Database project / tenant identifier")
@@ -1593,7 +1503,7 @@ EXAMPLES:
     # Capability gate: these commands call documented 501/503 routes or SDK
     # methods that raise NotImplementedError. Fail closed with an honest error.
     disabled_funcs = {
-        "cmd_diff", "cmd_time_travel", "cmd_search", "cmd_import",
+        "cmd_search", "cmd_import",
         "cmd_pooler", "cmd_pitr",
     }
     if getattr(args.func, "__name__", "") in disabled_funcs:

@@ -316,17 +316,6 @@ TOOLS = [
 
     # Ananke Series Deterministic Infrastructure Tools
     {
-        "name": "nephis_cdc_inspect",
-        "description": "Inspect schema, row count, and records of a Walquet PostgreSQL CDC Parquet file.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "file_path": {"type": "string", "description": "Absolute path to .parquet file"}
-            },
-            "required": ["file_path"]
-        }
-    },
-    {
         "name": "nephis_webhook_dispatch",
         "description": "Dispatch an outbound webhook with anti-SSRF firewall validation and HMAC-SHA256 signature.",
         "inputSchema": {
@@ -361,58 +350,6 @@ TOOLS = [
         }
     },
     {
-        "name": "nephis_chaos_simulate",
-        "description": "Run a deterministic discrete pseudo-time chaos simulation with Raft consensus.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "seed": {"type": "integer", "default": 1337},
-                "drop_rate": {"type": "number", "default": 0.15},
-                "dup_rate": {"type": "number", "default": 0.05},
-                "steps": {"type": "integer", "default": 30}
-            }
-        }
-    },
-    {
-        "name": "nephis_pool_probe",
-        "description": "Probe host kernel eBPF sockmap, BPF JIT, and client-side database pooling capabilities.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        }
-    },
-    {
-        "name": "nephis_storage_pipe_bench",
-        "description": "Benchmark zero-copy S3 streaming pipe throughput and memory bounds.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "size_mb": {"type": "integer", "default": 20},
-                "part_size_mb": {"type": "integer", "default": 5}
-            }
-        }
-    },
-    {
-        "name": "nephis_rootfs_build_manifest",
-        "description": "Build chunked block streaming manifest from a container image or rootfs file.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "source_path": {"type": "string", "description": "Source rootfs image path"},
-                "output_path": {"type": "string", "default": "manifest.json"}
-            },
-            "required": ["source_path"]
-        }
-    },
-    {
-        "name": "nephis_dns_probe",
-        "description": "Inspect host eBPF XDP network frame interception and driver capabilities.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        }
-    },
-    {
         "name": "nephis_socket_migrate_demo",
         "description": "Execute active live TCP socket migration demonstration preserving sequence state.",
         "inputSchema": {
@@ -421,106 +358,6 @@ TOOLS = [
         }
     },
 
-    # Ananke Series Even Products (Security, FinOps, Performance, Isolation)
-    {
-        "name": "nephis_bastion_generate_token",
-        "description": "Generate an ephemeral cryptographically signed zero-trust database bastion token.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "tenant_id": {"type": "string", "description": "Tenant identifier"},
-                "username": {"type": "string", "description": "User requesting access"},
-                "duration_sec": {"type": "integer", "default": 900}
-            },
-            "required": ["tenant_id", "username"]
-        }
-    },
-    {
-        "name": "nephis_pki_issue_cert",
-        "description": "Issue an internal TLS certificate directly signed by Intermediate CA (acmeca).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "domain": {"type": "string", "description": "Domain name to certify"},
-                "days": {"type": "integer", "default": 90}
-            },
-            "required": ["domain"]
-        }
-    },
-    {
-        "name": "nephis_compress_finops_savings",
-        "description": "Calculate AWS Cross-AZ data transfer bill reduction using LZ4/Snappy wire compression.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "monthly_gb": {"type": "number", "default": 100000.0},
-                "compression_ratio": {"type": "number", "default": 0.80}
-            }
-        }
-    },
-    {
-        "name": "nephis_sockpass_verify",
-        "description": "Verify host kernel SCM_RIGHTS hot socket handover capability.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        }
-    },
-    {
-        "name": "nephis_nvme_finops_savings",
-        "description": "Calculate AWS EBS provisioned IOPS bill reduction using local ephemeral NVMe caching.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "volume_type": {"type": "string", "enum": ["gp3", "io1", "io2"], "default": "gp3"},
-                "provisioned_iops": {"type": "integer", "default": 25000},
-                "cache_hit_rate": {"type": "number", "default": 0.85}
-            }
-        }
-    },
-    {
-        "name": "nephis_mem_reclaim_scan",
-        "description": "Scan host container memory maps for inactive reclaimable pages (process_madvise).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "min_rss_mb": {"type": "integer", "default": 20}
-            }
-        }
-    },
-    {
-        "name": "nephis_graynet_simulate",
-        "description": "Run deterministic discrete-step network gray-failure and split-brain simulation.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "scenario": {"type": "string", "default": "asymmetric-drop"},
-                "seed": {"type": "integer", "default": 1337},
-                "drop_rate": {"type": "number", "default": 0.30},
-                "steps": {"type": "integer", "default": 20}
-            }
-        }
-    },
-    {
-        "name": "nephis_io_arbiter_bench",
-        "description": "Run multi-tenant NVMe I/O noisy-neighbor contention and dynamic cgroup clamping benchmark.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "enforce": {"type": "boolean", "default": True}
-            }
-        }
-    },
-    {
-        "name": "nephis_shm_compiler_bench",
-        "description": "Benchmark compiler acceleration using /dev/shm shared memory pre-parsed AST header cache.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "iterations": {"type": "integer", "default": 25}
-            }
-        }
-    },
     # -------------------------------------------------------------
     # 5 Commercial Production Avenues (v2.0 Full Suite)
     # -------------------------------------------------------------
@@ -1303,17 +1140,6 @@ def handle_request(req):
                 }
 
             # 3. Ananke Series Engines
-            elif tool_name == "ananke_cdc_inspect":
-                res = client.cdc.inspect_parquet(args.get("file_path"))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("output", "")}],
-                        "isError": False
-                    }
-                }
-
             elif tool_name == "ananke_webhook_dispatch":
                 res = client.webhooks.send(
                     url=args.get("url"),
@@ -1351,72 +1177,6 @@ def handle_request(req):
                     }
                 }
 
-            elif tool_name == "ananke_chaos_simulate":
-                res = client.chaos.run_simulation(
-                    seed=args.get("seed", 1337),
-                    drop_rate=args.get("drop_rate", 0.15),
-                    dup_rate=args.get("dup_rate", 0.05),
-                    steps=args.get("steps", 30)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("stdout", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_pool_probe":
-                res = client.pool.probe()
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_storage_pipe_bench":
-                res = client.storage_pipe.benchmark(
-                    size_mb=args.get("size_mb", 20),
-                    part_size_mb=args.get("part_size_mb", 5)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("stdout", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_rootfs_build_manifest":
-                res = client.rootfs.build_manifest(
-                    source_path=args.get("source_path"),
-                    output_path=args.get("output_path", "manifest.json")
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("stdout", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_dns_probe":
-                res = client.dns.probe()
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
             elif tool_name == "ananke_socket_migrate_demo":
                 res = client.migration.run_demo()
                 return {
@@ -1424,124 +1184,6 @@ def handle_request(req):
                     "id": req_id,
                     "result": {
                         "content": [{"type": "text", "text": res.get("stdout", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_bastion_generate_token":
-                res = client.bastion.generate_token(
-                    tenant_id=args.get("tenant_id"),
-                    username=args.get("username"),
-                    duration_sec=args.get("duration_sec", 900)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("output", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_pki_issue_cert":
-                res = client.pki.issue_certificate(
-                    domain=args.get("domain"),
-                    days=args.get("days", 90)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("output", "")}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_compress_finops_savings":
-                res = client.compress.calculate_finops_savings(
-                    monthly_gb=args.get("monthly_gb", 100000.0),
-                    compression_ratio=args.get("compression_ratio", 0.80)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_sockpass_verify":
-                res = client.socket_handoff.verify_scm_rights()
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_nvme_finops_savings":
-                res = client.nvme_cache.calculate_finops(
-                    volume_type=args.get("volume_type", "gp3"),
-                    provisioned_iops=args.get("provisioned_iops", 25000),
-                    hit_rate=args.get("hit_rate", 0.85)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_mem_reclaim_scan":
-                res = client.mem_reclaim.scan_host(min_rss_mb=args.get("min_rss_mb", 20))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_graynet_simulate":
-                res = client.net_chaos.simulate(
-                    scenario=args.get("scenario", "asymmetric-drop"),
-                    seed=args.get("seed", 1337),
-                    drop_rate=args.get("drop_rate", 0.30),
-                    steps=args.get("steps", 20)
-                )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_io_arbiter_bench":
-                res = client.nvme_arbiter.benchmark(enforce=args.get("enforce", True))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
-
-            elif tool_name == "ananke_shm_compiler_bench":
-                res = client.preparse_shm.benchmark(iterations=args.get("iterations", 25))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
                         "isError": False
                     }
                 }

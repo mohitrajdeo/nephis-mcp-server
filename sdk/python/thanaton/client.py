@@ -555,13 +555,6 @@ class Client:
         """Display active account identity and quotas."""
         return self._request("GET", "/api/v1/auth/whoami")
 
-    def list_golden_amis(self) -> List[Dict[str, Any]]:
-        """List available pre-baked Golden AMI runtimes."""
-        res = self._request("GET", "/v1/golden-amis")
-        if isinstance(res, dict) and "amis" in res:
-            return res["amis"]
-        return res if isinstance(res, list) else []
-
     def create_ram_snapshot(self, sandbox_id: str, warm_packages: Optional[List[str]] = None) -> Dict[str, Any]:
         """Capture running guest RAM state directly to /dev/shm in ."""
         payload = {"warm_packages": warm_packages or []}
@@ -1020,24 +1013,6 @@ class Client:
             "test_cases": tests,
         }
         return self._request("POST", "/v1/execute", body=payload)
-
-    _DISABLED_METHODS = frozenset({
-        "ci_accelerate", "db_branch",
-        "socket_handover", "microvm_runner", "finops_optimize", "catalyzer_fork",
-        "ktls_sockmap_handover", "deltabranch_fork", "rdt_partition_cache",
-        "nvme_predicate_pushdown", "specfuzz_synthesize", "vdso_deterministic_schedule",
-        "rdma_cluster_commit", "live_migrate", "capture_browser_display",
-        "create_ram_snapshot", "restore_ram_snapshot", "configure_secret_shield",
-        "create_checkpoint",
-    })
-
-    def __getattribute__(self, name: str) -> Any:
-        if name != "_DISABLED_METHODS" and name in object.__getattribute__(self, "_DISABLED_METHODS"):
-            raise APIError(
-                status_code=503,
-                message=f"Capability '{name}' is disabled (503) on the current Tier 3 deployment.",
-            )
-        return object.__getattribute__(self, name)
 
     # ------------------------------------------------------------------
     # Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Mesh

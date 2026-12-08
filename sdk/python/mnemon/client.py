@@ -59,22 +59,6 @@ class TenantStatus:
 
 
 class MnemonClient:
-    # Capability gate: these methods hit 501/503 provider routes, or are
-    # documented as echo-only. Block them before any request is attempted.
-    DISABLED_METHODS = frozenset({
-        "merge_branch", "schema_diff", "time_travel", "search",
-        "configure_pooler", "restore_pitr", "start_import", "cutover_import",
-        "set_tenant_context", "query_as_of_lsn",
-    })
-
-    def __getattribute__(self, name):
-        if name in type(self).DISABLED_METHODS:
-            raise MnemonException(
-                f"Capability '{name}' is not enabled on the current deployment "
-                "(501/503 or unimplemented). Do not rely on it for a purchase decision."
-            )
-        return super().__getattribute__(name)
-
     """Official Python SDK for Mnemon-DB Multi-Tenant Serverless PostgreSQL Platform.
 
     Supports:

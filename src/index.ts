@@ -1282,14 +1282,6 @@ const TOOLS: Tool[] = [
     },
   },
   {
-    name: "thanaton_reap_extents",
-    description: "Autonomous CoW extent reaper: Reclaims unreferenced disk blocks and frees host RAM via process_madvise(MADV_DONTNEED).",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
-  {
     name: "mnemon_clone_vector",
     description: "pgvector HNSW index clone: Duplicates vector index graphs across branches using XFS/Btrfs zero-copy reflink extents.",
     inputSchema: {
@@ -1733,19 +1725,6 @@ const TOOLS: Tool[] = [
     },
   },
   {
-    name: "ananke_checkpoint",
-    description: "Create a persistent state checkpoint / memory snapshot of an active sandbox or microVM.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        sandbox_id: { type: "string", description: "Sandbox or MicroVM ID" },
-        name: { type: "string", description: "Snapshot label or checkpoint name" },
-        snapshot_type: { type: "string", enum: ["ram", "disk", "full"], default: "ram", description: "Snapshot mode (ram: memory dump; disk: CoW branch; full: complete state)" },
-      },
-      required: ["sandbox_id"],
-    },
-  },
-  {
     name: "thanaton_slot_metrics",
     description: "Read live /proc PSS memory, CPU, and state metrics for a Thanaton project slot.",
     inputSchema: {
@@ -2169,7 +2148,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         } catch (err: any) {
           try {
-            const tenants = await callThanatonApi("/_thanaton/tenants");
+            const tenants = await callThanatonApi("/api/v1/sandboxes");
             return {
               content: [
                 {
@@ -2209,7 +2188,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          const res = await callThanatonApi(`/_thanaton/tenants/${sandboxId}/wake`, { method: "POST" });
+          const res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/wake`, { method: "POST" });
           let sbx = localSandboxes.get(sandboxId);
           if (sbx) {
             sbx.state = "running";
@@ -2252,7 +2231,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          await callThanatonApi(`/_thanaton/tenants/${sandboxId}/sleep`, { method: "POST" });
+          await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/sleep`, { method: "POST" });
           let sbx = localSandboxes.get(sandboxId);
           if (sbx) {
             sbx.state = "sleeping";
@@ -3340,7 +3319,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "thanaton_reap_extents": {
         try {
-          const res = await callThanatonApi("/api/v1/sandboxes/reap-extents", { method: "POST" });
+          const res = await callThanatonApi("/api/v1/admin/reap-extents", { method: "POST" });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           if (isHttpApiError(apiErr)) {
@@ -3364,18 +3343,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
-          try {
-            const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(project_id)}/branches/${encodeURIComponent(branch)}/clone-vector`, {
-              method: "POST",
-              body: JSON.stringify({ index_name: a.index_name || "idx_embedding_hnsw" }),
-            });
-            return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-          } catch {
-            return {
-              content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
-              isError: true,
-            };
-          }
+          return {
+            content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
+            isError: true,
+          };
         }
       }
 
@@ -3971,19 +3942,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             }, null, 2),
           }],
         };
-      }
-
-      case "ananke_checkpoint": {
-        const a = (args || {}) as any;
-        const sandbox_id = String(a.sandbox_id || "");
-        const res = await callThanatonApi(`/v1/sandboxes/${sandbox_id}/checkpoint`, {
-          method: "POST",
-          body: JSON.stringify({
-            name: a.name || `snap_${Date.now()}`,
-            snapshot_type: a.snapshot_type || "ram",
-          }),
-        });
-        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "thanaton_slot_metrics": {

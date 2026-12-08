@@ -245,11 +245,6 @@ export class DNSManager {
 /**
  * Thanaton & Ananke Cloud and Control Plane Client.
  */
-// Capability gate: routes that are retired or fail closed with 501/503.
-const DISABLED_THANATON_METHODS = new Set([
-  "createCheckpoint",
-]);
-
 export class ThanatonClient {
   public baseUrl: string;
   public apiKey?: string;
@@ -322,18 +317,6 @@ export class ThanatonClient {
     this.mnemon = new MnemonClient({ apiUrl: mnemonUrl, apiKey: this.apiKey });
     this.db = this.mnemon;
     this.eschaton = new EschatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, timeoutMs: this.timeoutMs });
-
-    return new Proxy(this, {
-      get(target, prop, receiver) {
-        if (typeof prop === "string" && DISABLED_THANATON_METHODS.has(prop)) {
-          throw new Error(
-            `Capability '${prop}' is not enabled on the current deployment ` +
-            `(retired or 501/503). Do not rely on it for a purchase decision.`
-          );
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
   }
 
   /**

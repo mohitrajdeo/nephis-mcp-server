@@ -56,12 +56,6 @@ class Sandbox:
             duration_ms=float(res.get("duration_ms", 0.0))
         )
 
-    def sql(self, query: str) -> List[Dict[str, Any]]:
-        """Execute a SQL query against the sandbox's embedded PostgreSQL instance."""
-        payload = {"query": query}
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/sql", body=payload)
-        return res.get("rows", [])
-
     def freeze(self) -> Dict[str, Any]:
         """Freeze execution via Cgroups v2 (pauses all threads, consumption)."""
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/freeze")
@@ -69,8 +63,8 @@ class Sandbox:
         return res
 
     def unfreeze(self) -> Dict[str, Any]:
-        """Resume execution via cgroups v2 unfreeze."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/unfreeze")
+        """Resume execution via wake/unfreeze."""
+        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
         self.state = "running"
         return res
 

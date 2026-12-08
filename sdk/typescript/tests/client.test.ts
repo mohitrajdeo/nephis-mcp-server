@@ -296,14 +296,6 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
     assert.ok(ext);
   });
 
-  it("should fail closed on disabled Mnemon capabilities (schemaDiff, autoFreezePolicy)", async () => {
-    const { MnemonClient } = await import("../dist/mnemon.js");
-    const mnemon = new MnemonClient({ apiUrl: "https://nephis.theeducode.com/v1/db", apiKey: API_KEY });
-
-    assert.throws(() => (mnemon as any).schemaDiff, /not enabled on the current deployment/);
-    assert.throws(() => (mnemon as any).autoFreezePolicy, /not enabled on the current deployment/);
-  });
-
   it("should throw a formatted error on HTTP 404", async () => {
     await assert.rejects(
       async () => {

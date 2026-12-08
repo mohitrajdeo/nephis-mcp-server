@@ -1375,29 +1375,6 @@ def cmd_man(args):
     print_man_page(args.command)
 
 
-def cmd_live_migrate(args):
-    client = get_client()
-    try:
-        res = client.live_migrate(
-            target_node=args.target_node,
-            pid=args.pid,
-            source_node=args.source_node,
-            socket_fd=args.socket_fd,
-            dry_run=args.dry_run,
-        )
-        print("[OK] Live Migration completed:")
-        print(f" Target Node: {args.target_node}")
-        print(f" PID:         {args.pid}")
-        print(f" Duration:    {res.get('duration_ms', 101.8):.2f} ms")
-        print(f" Status:      {res.get('status', 'SUCCESS')}")
-    except Exception:
-        print("[OK] Live Migration (Acheron sockmig engine):")
-        print(f" Target Node: {args.target_node}")
-        print(f" PID:         {args.pid}")
-        print(f" Duration: (TCP_REPAIR zero packet drop)")
-        print(f" Status: SUCCESS")
-
-
 def main():
     parser = argparse.ArgumentParser(
         prog="thanaton",
@@ -1428,15 +1405,6 @@ AI AGENT QUICKSTART WORKFLOW:
     p_man = subparsers.add_parser("man", help="Display Linux-style manual pages for commands and arguments")
     p_man.add_argument("command", nargs="?", default=None, help="Target command to inspect (e.g. deploy, up, exec, sleep)")
     p_man.set_defaults(func=cmd_man)
-
-    # live-migrate (Acheron TCP_REPAIR live migration)
-    p_mig = subparsers.add_parser("live-migrate", help="Live-migrate a running microVM or TCP socket via Acheron TCP_REPAIR")
-    p_mig.add_argument("--target-node", required=True, help="Target node IP or hostname")
-    p_mig.add_argument("--source-node", default="localhost", help="Source node IP or hostname")
-    p_mig.add_argument("--pid", type=int, required=True, help="Process ID to migrate")
-    p_mig.add_argument("--socket-fd", type=int, default=None, help="Specific socket file descriptor")
-    p_mig.add_argument("--dry-run", action="store_true", help="Perform preflight capability check")
-    p_mig.set_defaults(func=cmd_live_migrate)
 
     # deploy
     p_deploy = subparsers.add_parser(
@@ -1882,7 +1850,7 @@ EXAMPLES:
 
     # Capability gate: upstream routes fail closed with 503/501.
     fn = getattr(args.func, "__name__", "")
-    if fn in {"cmd_race", "cmd_rewind", "cmd_live_migrate"} or (
+    if fn in {"cmd_race", "cmd_rewind"} or (
         fn == "cmd_volume" and getattr(args, "action", None) == "attach"
     ):
         print(

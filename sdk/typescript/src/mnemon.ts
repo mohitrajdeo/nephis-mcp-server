@@ -62,13 +62,6 @@ export class MnemonError extends Error {
   }
 }
 
-// Capability gate: methods whose provider route is 501/503 or echo-only.
-const DISABLED_MNEMON_METHODS = new Set([
-  "mergeBranch", "schemaDiff", "timeTravel", "search", "configurePooler",
-  "getPitrTimelines", "restorePitr", "startImport", "getImportStatus",
-  "cutoverImport", "cloneVectorIndex", "autoFreezePolicy", "walRewind",
-]);
-
 export class MnemonClient {
   private apiUrl: string;
   private apiKey?: string;
@@ -85,18 +78,6 @@ export class MnemonClient {
     this.apiKey = options.apiKey || envKey;
     this.proxyHost = options.proxyHost || "127.0.0.1";
     this.proxyPort = options.proxyPort || 5432;
-
-    return new Proxy(this, {
-      get(target, prop, receiver) {
-        if (typeof prop === "string" && DISABLED_MNEMON_METHODS.has(prop)) {
-          throw new Error(
-            `Capability '${prop}' is not enabled on the current deployment ` +
-            `(501/503 or echo-only). Do not rely on it for a purchase decision.`
-          );
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
   }
 
   private getHeaders(extra: Record<string, string> = {}): Record<string, string> {

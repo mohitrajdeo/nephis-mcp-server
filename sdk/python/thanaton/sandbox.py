@@ -94,12 +94,6 @@ class Sandbox:
             cmd = f"python3 -c {shlex.quote(code)}"
         return self.exec(cmd, timeout_ms=timeout_ms)
 
-    def sql(self, query: str) -> List[Dict[str, Any]]:
-        """Execute a SQL query against the sandbox's embedded PostgreSQL instance."""
-        payload = {"query": query}
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/sql", body=payload)
-        return res.get("rows", [])
-
     def freeze(self) -> Dict[str, Any]:
         """Freeze execution via Cgroups v2 (pauses all guest vCPU threads, consumption)."""
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/freeze")
@@ -107,20 +101,20 @@ class Sandbox:
         return res
 
     def unfreeze(self) -> Dict[str, Any]:
-        """Resume execution via cgroups v2 unfreeze."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/unfreeze")
+        """Resume execution via wake/unfreeze."""
+        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
         self.state = "running"
         return res
 
     def sleep(self) -> Dict[str, Any]:
         """Scale MicroVM to zero (hibernates to NVMe snapshot, , $0 cost)."""
-        res = self._client._request("POST", f"/_thanaton/tenants/{self.id}/sleep")
+        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/sleep")
         self.state = "sleeping"
         return res
 
     def wake(self) -> Dict[str, Any]:
         """Request wake of a MicroVM from its NVMe snapshot."""
-        res = self._client._request("POST", f"/_thanaton/tenants/{self.id}/wake")
+        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
         self.state = "running"
         return res
 

@@ -6,7 +6,8 @@ import urllib.request
 _BUNDLE_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "configs", "tls", "nephis-ca-bundle.pem")
 )
-os.environ.setdefault("NEPHIS_CA_BUNDLE", _BUNDLE_PATH)
+if os.path.exists(_BUNDLE_PATH):
+    os.environ.setdefault("NEPHIS_CA_BUNDLE", _BUNDLE_PATH)
 
 
 def _build_ssl_context() -> ssl.SSLContext:

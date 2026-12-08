@@ -186,7 +186,7 @@ export class Sandbox {
    * Resume/unfreeze the sandbox in sub-millisecond latency via cgroups v2 (`cgroup.freeze = 0`).
    */
   async unfreeze(): Promise<void> {
-    await this.client.request("POST", `/v1/sandboxes/${this.id}/unfreeze`);
+    await this.client.request("POST", `/v1/sandboxes/${this.id}/wake`);
     this.state = "running";
   }
 
@@ -195,7 +195,7 @@ export class Sandbox {
    * Host RAM utilization drops to 0 MB ($0 idling cost).
    */
   async sleep(): Promise<void> {
-    await this.client.request("POST", `/_thanaton/tenants/${this.id}/sleep`);
+    await this.client.request("POST", `/v1/sandboxes/${this.id}/sleep`);
     this.state = "sleeping";
   }
 
@@ -204,7 +204,7 @@ export class Sandbox {
    * Restores exact register and RAM state prior to hibernation.
    */
   async wake(): Promise<void> {
-    await this.client.request("POST", `/_thanaton/tenants/${this.id}/wake`);
+    await this.client.request("POST", `/v1/sandboxes/${this.id}/wake`);
     this.state = "running";
   }
 
