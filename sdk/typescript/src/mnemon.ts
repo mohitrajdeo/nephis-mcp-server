@@ -18,6 +18,7 @@ export interface MnemonClientOptions {
   apiKey?: string;
   proxyHost?: string;
   proxyPort?: number;
+  timeoutMs?: number;
 }
 
 export interface TenantStatus {
@@ -67,6 +68,7 @@ export class MnemonClient {
   private apiKey?: string;
   private proxyHost: string;
   private proxyPort: number;
+  private timeoutMs: number;
 
   constructor(options: MnemonClientOptions = {}) {
     const envUrl = typeof process !== "undefined" && process.env ? process.env.MNEMON_API_URL : undefined;
@@ -78,6 +80,7 @@ export class MnemonClient {
     this.apiKey = options.apiKey || envKey;
     this.proxyHost = options.proxyHost || "127.0.0.1";
     this.proxyPort = options.proxyPort || 5432;
+    this.timeoutMs = options.timeoutMs || 30000;
   }
 
   private getHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -119,11 +122,14 @@ export class MnemonClient {
 
     let lastErr: any;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
         const res = await fetch(url, {
           method,
           headers,
           body,
+          signal: controller.signal,
         });
 
         if (!res.ok) {
@@ -159,6 +165,8 @@ export class MnemonClient {
           continue;
         }
         throw err;
+      } finally {
+        clearTimeout(timeout);
       }
     }
     throw lastErr;
@@ -690,11 +698,24 @@ export class MnemonClient {
    */
   async sqliteQuery(tenantId: string, sql: string): Promise<QueryResult> {
     try {
-      await this.request("POST", "/v1/sqlite/tenants", { body: { tenant_id: tenantId } });
-    } catch { /* already provisioned */ }
-    return this.request<QueryResult>("POST", "/v1/sqlite/tenants/query", {
-      body: { tenant_id: tenantId, query: sql },
-    });
+      return await this.request<QueryResult>("POST", "/v1/sqlite/tenants/query", {
+        body: { tenant_id: tenantId, query: sql },
+      });
+    } catch (err: any) {
+      if (!(err instanceof MnemonError) || (err.statusCode !== 404 && !err.message.toLowerCase().includes("not found"))) {
+        throw err;
+      }
+      try {
+        await this.request("POST", "/v1/sqlite/tenants", { body: { tenant_id: tenantId } });
+      } catch (provErr: any) {
+        if (!(provErr instanceof MnemonError) || provErr.statusCode !== 409) {
+          throw provErr;
+        }
+      }
+      return this.request<QueryResult>("POST", "/v1/sqlite/tenants/query", {
+        body: { tenant_id: tenantId, query: sql },
+      });
+    }
   }
 
   /**

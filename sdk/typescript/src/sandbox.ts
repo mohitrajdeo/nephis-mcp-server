@@ -58,7 +58,7 @@ export class Sandbox {
   constructor(client: ThanatonClient, meta: SandboxMetadata) {
     this.client = client;
     this.id = meta.id;
-    this.tenantId = meta.tenant_id;
+    this.tenantId = meta.tenant_id || (meta as any).tenant || "";
     this.runtime = meta.runtime;
     this.state = meta.state;
     this.hasDb = meta.has_db;

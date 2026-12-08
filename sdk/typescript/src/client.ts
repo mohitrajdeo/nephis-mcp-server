@@ -64,7 +64,10 @@ export class SandboxManager {
   }
 
   async list(): Promise<Sandbox[]> {
-    const list = await this.client.request<SandboxMetadata[]>("GET", "/v1/sandboxes");
+    const res = await this.client.request<
+      SandboxMetadata[] | { sandboxes?: SandboxMetadata[]; projects?: SandboxMetadata[]; items?: SandboxMetadata[] }
+    >("GET", "/v1/sandboxes");
+    const list = Array.isArray(res) ? res : (res?.sandboxes ?? res?.projects ?? res?.items ?? []);
     return list.map((meta) => new Sandbox(this.client, meta));
   }
 

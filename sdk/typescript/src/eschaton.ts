@@ -247,6 +247,18 @@ export class EschatonClient {
    * Automated SQL database grading with ephemeral schema injection across SQLite, Postgres, MySQL, Oracle.
    */
   async dbmsEval(params: DBMSEvalOptions): Promise<DBMSEvalResult> {
+    let sourceCode = params.sourceCode;
+    if ((params.database ?? "sqlite") === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ")) {
+      sourceCode = `import sqlite3
+conn = sqlite3.connect(':memory:')
+schema = ${JSON.stringify(params.schemaSql ?? "")}
+if schema:
+    conn.executescript(schema)
+query = ${JSON.stringify(params.sourceCode)}
+for row in conn.execute(query):
+    print('|'.join(str(c) for c in row))
+`;
+    }
     const tc: Record<string, any> = {
       id: 1,
       schema_sql: params.schemaSql,
@@ -255,7 +267,7 @@ export class EschatonClient {
     if (params.expectedOutput) tc.expected_output = params.expectedOutput;
     const payload = {
       language_id: 204,
-      source_code: params.sourceCode,
+      source_code: sourceCode,
       suite: "DBMS",
       database: params.database ?? "sqlite",
       test_cases: [tc],
@@ -341,7 +353,7 @@ export class EschatonClient {
       let thanaton = params.thanatonClient;
       if (!thanaton) {
         const { ThanatonClient } = await import("./client.js");
-        thanaton = new ThanatonClient({ apiKey: this.apiKey });
+        thanaton = new ThanatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey });
       }
       const result = await thanaton.runCode({
         code: params.sourceCode,

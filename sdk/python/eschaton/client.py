@@ -151,9 +151,10 @@ class EschatonClient:
         language_id: Union[int, str] = 71,
         stdin: str = "",
         expected_output: Optional[str] = None,
+        suite: str = "Apex",
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Execute a single code submission synchronously via the default suite."""
+        """Execute a single code submission synchronously via the specified suite."""
         resolved_lang_id = _resolve_language_id(language_id)
         tc = {"id": 1, "stdin": stdin}
         if expected_output is not None:
@@ -161,6 +162,7 @@ class EschatonClient:
         return self.execute_suite(
             source_code=source_code,
             language_id=resolved_lang_id,
+            suite=suite,
             test_cases=[tc],
             idempotency_key=idempotency_key,
         )
@@ -384,7 +386,7 @@ class EschatonClient:
             if thanaton_client is None:
                 from thanaton.client import Client as ThanatonClient
 
-                thanaton_client = ThanatonClient(api_key=self.api_key)
+                thanaton_client = ThanatonClient(base_url=self.base_url, api_key=self.api_key)
             result = thanaton_client.run_code(source_code, language=self._thanaton_language(language_id))
             return {
                 "routed_to": "thanaton_microvm",
