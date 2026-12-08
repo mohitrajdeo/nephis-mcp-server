@@ -101,25 +101,25 @@ class Sandbox:
         return res.get("rows", [])
 
     def freeze(self) -> Dict[str, Any]:
-        """Freeze execution via Cgroups v2 (pauses all guest vCPU threads, 0% CPU consumption)."""
+        """Freeze execution via Cgroups v2 (pauses all guest vCPU threads, consumption)."""
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/freeze")
         self.state = "frozen"
         return res
 
     def unfreeze(self) -> Dict[str, Any]:
-        """Resume execution instantly via Cgroups v2 unfreeze (<1ms)."""
+        """Resume execution via cgroups v2 unfreeze."""
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/unfreeze")
         self.state = "running"
         return res
 
     def sleep(self) -> Dict[str, Any]:
-        """Scale MicroVM to zero (hibernates to NVMe snapshot, 0% CPU, $0 cost)."""
+        """Scale MicroVM to zero (hibernates to NVMe snapshot, , $0 cost)."""
         res = self._client._request("POST", f"/_thanaton/tenants/{self.id}/sleep")
         self.state = "sleeping"
         return res
 
     def wake(self) -> Dict[str, Any]:
-        """Wake MicroVM instantly from NVMe snapshot in sub-6ms."""
+        """Request wake of a MicroVM from its NVMe snapshot."""
         res = self._client._request("POST", f"/_thanaton/tenants/{self.id}/wake")
         self.state = "running"
         return res
@@ -151,11 +151,11 @@ class Sandbox:
         return self._client._request("DELETE", f"/v1/sandboxes/{self.id}/ports/{host_port}")
 
     def create_ram_snapshot(self, warm_packages: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Capture running guest RAM state directly to high-speed /dev/shm in ~15ms."""
+        """Capture running guest RAM state directly to high-speed /dev/shm in ."""
         return self._client.create_ram_snapshot(self.id, warm_packages=warm_packages)
 
     def restore_ram_snapshot(self, snapshot_id: str) -> Dict[str, Any]:
-        """Restore this sandbox from a pre-warmed RAM snapshot in 12ms."""
+        """Restore this sandbox from a pre-warmed RAM snapshot in ."""
         return self._client.restore_ram_snapshot(snapshot_id, sandbox_id=self.id)
 
     def configure_secret_shield(self, action: str = "get") -> Dict[str, Any]:

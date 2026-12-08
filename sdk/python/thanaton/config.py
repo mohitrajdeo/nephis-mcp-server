@@ -256,7 +256,7 @@ def generate_nephis_toml(config: Dict[str, Any], output_path: str = "nephis.toml
     lines = [
         "# ==============================================================================",
         "# NEPHIS & THANATON DECLARATIVE SPECIFICATION (nephis.toml)",
-        "# Sub-6ms KVM MicroVMs & 31ms Zero-Copy PostgreSQL Branching",
+        "# KVM MicroVMs & Zero-Copy PostgreSQL Branching",
         "# ==============================================================================",
         "",
         "[project]",
@@ -272,7 +272,7 @@ def generate_nephis_toml(config: Dict[str, Any], output_path: str = "nephis.toml
         f'idle_timeout_sec = {res.get("idle_timeout_sec", 300)}  # Scale-to-zero stasis timeout (0 = always-on)',
         "",
         "[database]",
-        f'enabled = {str(db.get("enabled", False)).lower()}      # Attach 31ms zero-copy Mnemon-DB Postgres instance',
+        f'enabled = {str(db.get("enabled", False)).lower()}      # Attach a zero-copy Mnemon-DB Postgres instance',
         f'engine = "{db.get("engine", "postgres")}"',
         f'version = "{db.get("version", "16")}"',
         f'branch = "{db.get("branch", "main")}"',

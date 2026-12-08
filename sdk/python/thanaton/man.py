@@ -26,14 +26,14 @@ def colorize(text: str, code: str) -> str:
 GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize("User Manual", DIM)}                     {colorize("THANATON(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    thanaton - Sovereign sub-6ms hardware KVM MicroVM orchestration CLI
+    thanaton - Hardware KVM MicroVM orchestration CLI
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("thanaton", GREEN)} [{colorize("OPTIONS", CYAN)}] {colorize("COMMAND", BOLD)} [{colorize("ARGS...", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
     {colorize("Thanaton", BOLD)} provides hardware-assisted KVM microVM sandboxes for autonomous
-    AI coding agents, sub-6ms cold boot latency, scale-to-zero stasis (0.0% CPU,
+    AI coding agents, provider-measured cold boot latency, scale-to-zero stasis ( CPU,
     $0.00 idle RAM burn), AST delta caching, and atomic project rollouts.
 
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
@@ -41,43 +41,43 @@ GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize(
     2. Provision MicroVM:          {colorize("thanaton up --runtime microvm --memory-mb 512", GREEN)}
     3. Run Command in Sandbox:     {colorize("thanaton exec <sandbox_id> -- npm test", GREEN)}
     4. Hibernate to Zero Cost:     {colorize("thanaton sleep <sandbox_id>", GREEN)}
-    5. Wake from Stasis (<6ms):    {colorize("thanaton wake <sandbox_id>", GREEN)}
+    5. Wake from Stasis ():    {colorize("thanaton wake <sandbox_id>", GREEN)}
     6. Deploy Full Web Project:    {colorize("thanaton deploy ./app --name my-api --port 3000", GREEN)}
 
 {colorize("PRIMARY COMMANDS", BOLD)}
-    {colorize("deploy", GREEN)}       Deploy local project directory to Thanaton Fabric (Preview or Prod)
-    {colorize("up", GREEN)}           Provision and start a dedicated KVM microVM sandbox
-    {colorize("exec", GREEN)}         Execute bash command inside an active microVM sandbox
-    {colorize("ps", GREEN)}           List all active, hibernated, and managed sandboxes
-    {colorize("sleep", GREEN)}        Scale a sandbox to zero (hibernate RAM to snapshot, $0 cost)
-    {colorize("wake", GREEN)}         Wake hibernated sandbox from NVMe snapshot in <6ms
-    {colorize("rm", GREEN)}           Destroy and reclaim sandbox hardware resources
-    {colorize("goldenami", GREEN)}    List pre-baked Golden AMI runtimes (node22, python312, golang122, nextjs)
-    {colorize("ramsnap", GREEN)}      Fast guest RAM snapshots directly to /dev/shm (14ms dump, 11ms restore)
-    {colorize("shield", GREEN)}       eBPF kernel TAP outbound secret exfiltration firewall
-    {colorize("display", GREEN)}      Headless browser canvas virtual framebuffer capture & CDP streaming
-    {colorize("attach", GREEN)}       Connect interactive PTY terminal stream to a sandbox
-    {colorize("ports", GREEN)}        Manage Layer 4 raw TCP port forwarding
-    {colorize("race", GREEN)}         Execute multi-candidate speculative racing across parallel VMs
-    {colorize("snapshot", GREEN)}     Capture or restore point-in-time memory/disk snapshots
-    {colorize("volume", GREEN)}       Manage persistent NVMe ext4 block storage volumes
-    {colorize("secrets", GREEN)}      Zero-rebuild Firecracker MMDS secret and env injection
-    {colorize("domains", GREEN)}      Manage custom domain names and automated TLS certificates
-    {colorize("crons", GREEN)}        Manage scheduled background serverless cron invocations
-    {colorize("billing", GREEN)}      Manage credits, quotas, and wallet balance
-    {colorize("whoami", GREEN)}       Display active authentication session and credit balance
-    {colorize("man", GREEN)}          Display Linux-style manual pages for any command
-    {colorize("metrics", GREEN)}      Provider fleet metrics with value, unit, timestamp and source
+    {colorize("deploy", GREEN)} Deploy local project directory to Thanaton Fabric (Preview or Prod)
+    {colorize("up", GREEN)} Provision and start a dedicated KVM microVM sandbox
+    {colorize("exec", GREEN)} Execute bash command inside an active microVM sandbox
+    {colorize("ps", GREEN)} List all active, hibernated, and managed sandboxes
+    {colorize("sleep", GREEN)} Scale a sandbox to zero (hibernate RAM to snapshot, $0 cost)
+    {colorize("wake", GREEN)} Wake hibernated sandbox from NVMe snapshot in 
+    {colorize("rm", GREEN)} Destroy and reclaim sandbox hardware resources
+    {colorize("goldenami", GREEN)} List pre-baked Golden AMI runtimes (node22, python312, golang122, nextjs)
+    {colorize("ramsnap", GREEN)} Fast guest RAM snapshots directly to /dev/shm ( dump, restore)
+    {colorize("shield", GREEN)} eBPF kernel TAP outbound secret exfiltration firewall
+    {colorize("display", GREEN)} Headless browser canvas virtual framebuffer capture & CDP streaming
+    {colorize("attach", GREEN)} Connect interactive PTY terminal stream to a sandbox
+    {colorize("ports", GREEN)} Manage Layer 4 raw TCP port forwarding
+    {colorize("race", GREEN)} Execute multi-candidate speculative racing across parallel VMs
+    {colorize("snapshot", GREEN)} Capture or restore point-in-time memory/disk snapshots
+    {colorize("volume", GREEN)} Manage persistent NVMe ext4 block storage volumes
+    {colorize("secrets", GREEN)} Firecracker MMDS secret and env injection
+    {colorize("domains", GREEN)} Manage custom domain names and automated TLS certificates
+    {colorize("crons", GREEN)} Manage scheduled background serverless cron invocations
+    {colorize("billing", GREEN)} Manage credits, quotas, and wallet balance
+    {colorize("whoami", GREEN)} Display active authentication session and credit balance
+    {colorize("man", GREEN)} Display Linux-style manual pages for any command
+    {colorize("metrics", GREEN)} Provider fleet metrics with value, unit, timestamp and source
 
 {colorize("GLOBAL OPTIONS", BOLD)}
-    {colorize("-h, --help", CYAN)}    Show summary CLI help and options
-    {colorize("--json", CYAN)}        Output deterministic machine-readable JSON for AI parsers
+    {colorize("-h, --help", CYAN)} Show summary CLI help and options
+    {colorize("--json", CYAN)} Output deterministic machine-readable JSON for AI parsers
 
 {colorize("CREDIT ECONOMICS RATE CARD", BOLD)}
     â€¢ 1 Credit = $0.00020 USD ($1.00 USD = 5,000 Credits)
     â€¢ MicroVM Cold Boot:      5.0 Credits ($0.0010)
     â€¢ Active vCPU Minute:     1.0 Credit / min ($0.00020)
-    â€¢ Scale-to-Zero Stasis:   0.0 Credits ($0.0000 - 100% Free Idle)
+    â€¢ Scale-to-Zero Stasis:   0.0 Credits ($0.0000 - Idle)
     â€¢ Golden AMI Registry:    0.0 Credits to inspect (Free)
     â€¢ RAM Snapshot Capture:   2.0 Credits ($0.00040)
     â€¢ RAM Snapshot Restore:   1.0 Credit ($0.00020)
@@ -87,9 +87,9 @@ GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize(
     â€¢ Snapshot Capture/Rest:  2.0 Credits ($0.00040)
 
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
-    {colorize("NEPHIS_API_KEY", YELLOW)}     Primary API authentication key
-    {colorize("THANATON_API_KEY", YELLOW)}    Thanaton-scoped fallback API key
-    {colorize("THANATON_URL", YELLOW)}        Custom control-plane gateway URL
+    {colorize("NEPHIS_API_KEY", YELLOW)} Primary API authentication key
+    {colorize("THANATON_API_KEY", YELLOW)} Thanaton-scoped fallback API key
+    {colorize("THANATON_URL", YELLOW)} Custom control-plane gateway URL
 
 {colorize("MORE INFORMATION", BOLD)}
     Run {colorize("thanaton man <command>", GREEN)} for detailed argument documentation,
@@ -142,7 +142,7 @@ COMMAND_MANS = {
     {colorize("--blue-green", BOLD)}
         Executes an atomic blue/green rollout with zero HTTP 502 dropped requests.
         Spawns a new microVM, verifies health check passes, swaps edge routing,
-        and leaves the previous microVM in warm stasis for 1-click instant rollback.
+        and leaves the previous microVM in warm stasis for 1-click rollback.
 
     {colorize("--json", BOLD)}
         Outputs raw, machine-readable JSON for AI agent programmatic parsing.
@@ -154,7 +154,7 @@ COMMAND_MANS = {
     {colorize("# Example 2: Deploy a FastAPI Python service to preview staging on port 8000", DIM)}
     thanaton deploy ./service --name analytics-svc --runtime python --port 8000 --preview
 
-    {colorize("# Example 3: Deploy with blue-green zero-downtime routing and get JSON output", DIM)}
+    {colorize("# Example 3: Deploy with blue-green routing and get JSON output", DIM)}
     thanaton deploy ./web --name frontend --runtime nodejs --blue-green --json
 
 {colorize("CREDIT COST", BOLD)}
@@ -162,8 +162,8 @@ COMMAND_MANS = {
     Scale-to-zero idle stasis: 0.0 Credits ($0.0000).
 
 {colorize("EXIT STATUS", BOLD)}
-    0       Deployment succeeded; service is healthy and receiving traffic.
-    1       Build failure, validation error, or authentication failure.
+    0 Deployment succeeded; service is healthy and receiving traffic.
+    1 Build failure, validation error, or authentication failure.
 """,
 
     "up": f"""{colorize("THANATON-UP(1)", BOLD)}                  {colorize("User Manual", DIM)}                 {colorize("THANATON-UP(1)", BOLD)}
@@ -199,7 +199,7 @@ COMMAND_MANS = {
 
     {colorize("--db", BOLD)}
         Bundles a co-located, zero-copy PostgreSQL 16 database instance
-        connected via UNIX domain socket for instant database tests.
+        connected via UNIX domain socket for database tests.
 
     {colorize("--config FILE", BOLD)}
         Path to declarative nephis.toml or thanaton.toml specification file.
@@ -232,7 +232,7 @@ COMMAND_MANS = {
     {colorize("SANDBOX_ID", BOLD)}
         Unique identifier of the target running or sleeping sandbox.
         If the sandbox is in stasis (sleeping), it is automatically thawed
-        in <8ms before executing the command.
+        in before executing the command.
 
     {colorize("--timeout MS", BOLD)}
         Maximum execution wall-time in milliseconds before SIGKILL is dispatched.
@@ -273,7 +273,7 @@ COMMAND_MANS = {
     "wake": f"""{colorize("THANATON-WAKE(1)", BOLD)}                {colorize("User Manual", DIM)}               {colorize("THANATON-WAKE(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    thanaton-wake - Instantly wake a hibernated microVM from snapshot in <6ms
+    thanaton-wake - Instantly wake a hibernated microVM from snapshot in 
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("thanaton wake", GREEN)} {colorize("SANDBOX_ID", YELLOW)}
@@ -314,7 +314,7 @@ COMMAND_MANS = {
     "goldenami": f"""{colorize("THANATON-GOLDENAMI(1)", BOLD)}          {colorize("User Manual", DIM)}         {colorize("THANATON-GOLDENAMI(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    thanaton-goldenami - Inspect pre-baked Golden AMI runtimes for instant microVM boot
+    thanaton-goldenami - Inspect pre-baked Golden AMI runtimes for microVM boot
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("thanaton goldenami", GREEN)} [{colorize("--json", CYAN)}]
@@ -322,7 +322,7 @@ COMMAND_MANS = {
 {colorize("DESCRIPTION", BOLD)}
     Lists available immutable pre-baked root filesystem profiles (node22, python312,
     golang122, nextjs) with pre-installed language toolchains and common libraries.
-    Eliminates boot package-install delay and achieves <6ms cold start.
+    Eliminates boot package-install delay and achieves cold start.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     thanaton goldenami
@@ -342,8 +342,8 @@ COMMAND_MANS = {
     {colorize("thanaton ramsnap restore", GREEN)} {colorize("SNAPSHOT_ID", YELLOW)} [{colorize("--sandbox-id", CYAN)} {colorize("ID", YELLOW)}] [{colorize("--json", CYAN)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Dumps guest physical memory pages directly into POSIX shared memory (/dev/shm) in ~14.5ms.
-    Allows instant sub-12ms memory state hydration for fast speculative branch spawning,
+    Dumps guest physical memory pages directly into POSIX shared memory (/dev/shm) in .
+    Allows memory state hydration for fast speculative branch spawning,
     replacing complex hypervisor time-travel determinism with practical RAM snapshots.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
@@ -412,11 +412,11 @@ COMMAND_MANS = {
     {colorize("thanaton metrics", GREEN)} {colorize("SCOPE", YELLOW)}
 
 {colorize("SCOPES", BOLD)}
-    overview       Organizations, projects, deployments; guest_vms and idle_cost
+    overview Organizations, projects, deployments; guest_vms and idle_cost
                    are null/stale when the provider does not return them
-    projects       Per-project state, runtime, resources and deployment counts
-    deployments    Build duration, snapshot size, status and node ID
-    snapshots      Volume snapshot size, state and rootfs hash
+    projects Per-project state, runtime, resources and deployment counts
+    deployments Build duration, snapshot size, status and node ID
+    snapshots Volume snapshot size, state and rootfs hash
 
 {colorize("OUTPUT CONTRACT", BOLD)}
     Every measured value carries value, unit, observed_at, source and stale.
@@ -445,6 +445,6 @@ def print_man_page(command: str = None) -> None:
         print(COMMAND_MANS[cmd_key])
     else:
         print(f"[!] No manual entry found for 'thanaton {command}'.", file=sys.stderr)
-        print(f"    Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
-        print(f"    Run 'thanaton man' for general overview.", file=sys.stderr)
+        print(f" Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
+        print(f" Run 'thanaton man' for general overview.", file=sys.stderr)
         sys.exit(1)

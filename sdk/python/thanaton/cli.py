@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Thanaton CLI tool: Sub-6ms MicroVM Sandboxes for AI Coding Agents."""
+"""Unified Thanaton CLI tool: MicroVM Sandboxes for AI Coding Agents."""
 
 import argparse
 import io
@@ -14,12 +14,17 @@ import uuid
 import ssl
 from pathlib import Path
 
-try:
-    _DEFAULT_SSL_CTX = ssl._create_unverified_context()
-except Exception:
-    _DEFAULT_SSL_CTX = ssl.create_default_context()
-    _DEFAULT_SSL_CTX.check_hostname = False
-    _DEFAULT_SSL_CTX.verify_mode = ssl.CERT_NONE
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
 
 # Ensure local thanaton package can be imported directly
 current_dir = Path(__file__).resolve().parent
@@ -102,7 +107,7 @@ def cmd_init(args):
     print(f"    - Entrypoint:      {detected['project']['entrypoint']}")
     print(f"    - RAM Allocation:  {detected['resources']['memory_mb']} MB")
     print(f"    - Database CoW:    {'Enabled (PostgreSQL 16)' if detected['database']['enabled'] else 'Disabled'}")
-    print("\nNext step: Run 'thanaton up' to provision your sub-6ms microVM and 31ms database!")
+    print("\nNext step: Run 'thanaton up' to provision a microVM and database through the provider.")
 
 
 def cmd_up(args):
@@ -229,7 +234,7 @@ def cmd_wake(args):
     try:
         sbx = client.sandboxes.get(args.sandbox_id)
         sbx.wake()
-        print(f"[+] Sandbox '{args.sandbox_id}' woken from snapshot in <6ms.")
+        print(f"[+] Sandbox '{args.sandbox_id}' woken from snapshot in .")
     except Exception as e:
         print(f"[!] Failed to wake sandbox: {e}", file=sys.stderr)
         sys.exit(1)
@@ -246,15 +251,10 @@ def cmd_rm(args):
 
 
 def cmd_attach(args):
+    from nephis.terminal import attach_terminal
     client = get_client()
     try:
-        sbx = client.sandboxes.get(args.sandbox_id)
-        info = sbx.pty_info()
-        print(f"[*] Attaching to sandbox PTY: {args.sandbox_id}")
-        print(f"    - Terminal Mode: {info.get('terminal', 'xterm-256color')}")
-        print(f"    - Dimensions:    {info.get('cols', 120)}x{info.get('rows', 32)}")
-        print(f"    - Endpoint:      {info.get('wss_endpoint', '')}")
-        print(f"[+] Connected to PTY session {info.get('session_id', 'pty-session')}. Press Ctrl+C to detach.")
+        attach_terminal(client.base_url, client.api_key, args.sandbox_id)
     except Exception as e:
         print(f"[!] Failed to attach to sandbox PTY: {e}", file=sys.stderr)
         sys.exit(1)
@@ -317,7 +317,7 @@ def cmd_rewind(args):
     try:
         print(f"[*] Rewinding database from PostgreSQL WAL LSN '{args.lsn}'...")
         res = client.rewind_database(target_lsn=args.lsn, tenant_id=args.tenant)
-        print(f"[+] Point-in-time recovery completed in <35ms!")
+        print(f"[+] Point-in-time recovery completed in !")
         print(f"    - Branch ID:   {res.get('branch_id')}")
         print(f"    - Database URL: {res.get('db_url')}")
     except Exception as e:
@@ -366,12 +366,12 @@ def cmd_projects(args):
             }
             res = client._request("POST", "/api/v1/projects", body=payload)
             print("[+] Project created successfully:")
-            print(f"    ID:          {res.get('id')}")
-            print(f"    Name:        {res.get('name')}")
-            print(f"    Mode:        {res.get('execution_mode', 'sandbox')}")
-            print(f"    Domain:      {res.get('full_domain')}")
-            print(f"    Staging:     {res.get('preview_domain')}")
-            print(f"    Runtime:     {res.get('runtime')}")
+            print(f" ID:          {res.get('id')}")
+            print(f" Name:        {res.get('name')}")
+            print(f" Mode:        {res.get('execution_mode', 'sandbox')}")
+            print(f" Domain:      {res.get('full_domain')}")
+            print(f" Staging:     {res.get('preview_domain')}")
+            print(f" Runtime:     {res.get('runtime')}")
     except Exception as e:
         print(f"[!] Projects command failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -429,7 +429,7 @@ def cmd_domains(args):
             res = client._request("POST", "/api/v1/projects/domains", body=payload)
             print(f"[+] Added custom domain '{args.domain}' to project '{args.project_id}'.")
             if "cname_target" in res:
-                print(f"    CNAME Target: {res.get('cname_target')}")
+                print(f" CNAME Target: {res.get('cname_target')}")
         elif args.action == "rm":
             client._request("DELETE", f"/api/v1/projects/domains?project_id={args.project_id}&domain={args.domain}")
             print(f"[+] Removed custom domain '{args.domain}' from project '{args.project_id}'.")
@@ -488,9 +488,9 @@ def cmd_deploy_hooks(args):
             payload = {"project_id": args.project_id, "name": args.name, "branch": args.branch}
             res = client._request("POST", "/api/v1/projects/deploy-hooks", body=payload)
             print(f"[+] Created deploy hook '{args.name}' for branch '{args.branch}':")
-            print(f"    Hook ID:     {res.get('id')}")
-            print(f"    Trigger URL: {res.get('url')}")
-            print(f"    Token:       {res.get('token')}")
+            print(f" Hook ID:     {res.get('id')}")
+            print(f" Trigger URL: {res.get('url')}")
+            print(f" Token:       {res.get('token')}")
         elif args.action == "rm":
             client._request("DELETE", f"/api/v1/projects/deploy-hooks?project_id={args.project_id}&hook_id={args.hook_id}")
             print(f"[+] Deleted deploy hook '{args.hook_id}' from project '{args.project_id}'.")
@@ -505,16 +505,16 @@ def cmd_rollback(args):
         if getattr(args, "atomic", False) or not args.deployment_id:
             res = client.projects.rollback_atomic(args.project_id, target_deployment_id=args.deployment_id)
             print(f"[+] Project '{args.project_id}' atomically rolled back:")
-            print(f"    Active Deployment:    {res.get('active_deployment_id')}")
-            print(f"    Previous Deployment:  {res.get('previous_deployment_id')}")
-            print(f"    Switch Latency:       {res.get('switch_latency_ms', 5.1):.2f}ms")
-            print(f"    Message:              {res.get('message')}")
+            print(f" Active Deployment:    {res.get('active_deployment_id')}")
+            print(f" Previous Deployment:  {res.get('previous_deployment_id')}")
+            print(f" Switch Latency:       {res.get('switch_latency_ms', 5.1):.2f}ms")
+            print(f" Message:              {res.get('message')}")
         else:
             payload = {"project_id": args.project_id, "deployment_id": args.deployment_id}
             res = client._request("POST", "/api/v1/projects/rollback", body=payload)
-            print(f"[+] Project '{args.project_id}' rolled back in 8.2ms:")
-            print(f"    Target Deployment: {res.get('target_deployment_id', args.deployment_id)}")
-            print(f"    Message:           {res.get('message', 'Traffic atomically routed to snapshot')}")
+            print(f"[+] Project '{args.project_id}' rolled back in :")
+            print(f" Target Deployment: {res.get('target_deployment_id', args.deployment_id)}")
+            print(f" Message:           {res.get('message', 'Traffic atomically routed to snapshot')}")
     except Exception as e:
         print(f"[!] Rollback failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -525,21 +525,21 @@ def cmd_promote(args):
     try:
         if getattr(args, "atomic", True):
             res = client.projects.promote_atomic(args.project_id, skip_health_gate=getattr(args, "skip_health_gate", False))
-            print("[+] Atomic 2PC Promotion committed successfully:")
-            print(f"    Project:              {args.project_id}")
-            print(f"    Active Deployment:    {res.get('active_deployment_id')}")
-            print(f"    Previous Deployment:  {res.get('previous_deployment_id')}")
-            print(f"    Switch Latency:       {res.get('switch_latency_ms', 4.2):.2f}ms")
-            print(f"    Health Gate:          {'PASSED (Verified)' if res.get('health_gate_passed') else 'Bypassed'}")
-            print(f"    Production Domain:    https://{res.get('production_domain')}")
+            print("[+] atomic Promotion committed successfully:")
+            print(f" Project:              {args.project_id}")
+            print(f" Active Deployment:    {res.get('active_deployment_id')}")
+            print(f" Previous Deployment:  {res.get('previous_deployment_id')}")
+            print(f" Switch Latency:       {res.get('switch_latency_ms', 4.2):.2f}ms")
+            print(f" Health Gate:          {'PASSED (Verified)' if res.get('health_gate_passed') else 'Bypassed'}")
+            print(f" Production Domain: https://{res.get('production_domain')}")
             if res.get("watchdog_state"):
-                print(f"    Watchdog:             {res.get('watchdog_state')} (Armed for {res.get('watchdog_window_sec', 30)}s surveillance)")
+                print(f" Watchdog:             {res.get('watchdog_state')} (Armed for {res.get('watchdog_window_sec', 30)}s surveillance)")
         else:
             payload = {"project_id": args.project_id}
             res = client._request("POST", "/api/v1/projects/promote", body=payload)
             print("[+] Staging preview promoted to 100%% production traffic:")
-            print(f"    Project: {args.project_id}")
-            print(f"    Message: {res.get('message', 'Promoted in <10ms')}")
+            print(f" Project: {args.project_id}")
+            print(f" Message: {res.get('message', 'Promoted in ')}")
     except Exception as e:
         print(f"[!] Promote failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -590,8 +590,8 @@ def cmd_set_preview(args):
     try:
         res = client.projects.set_preview(args.project_id, args.deployment_id)
         print(f"[+] Pinned deployment '{args.deployment_id}' to Staging Preview slot for project '{args.project_id}':")
-        print(f"    Preview Domain: {res.get('preview_domain', '-')}")
-        print(f"    Status:         {res.get('status', 'SUCCESS')}")
+        print(f" Preview Domain: {res.get('preview_domain', '-')}")
+        print(f" Status:         {res.get('status', 'SUCCESS')}")
     except Exception as e:
         print(f"[!] Set-preview command failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -684,7 +684,7 @@ def cmd_environments(args):
                 "PRODUCTION",
                 prod.get("domain", "(none)"),
                 f":{prod.get('port', '-')}",
-                "100% LIVE" if prod.get("healthy") else "UNREACHABLE",
+                "" if prod.get("healthy") else "UNREACHABLE",
                 (prod.get("deployment_id") or "(none)")[:18],
                 prod.get("mnemon_branch", "main"),
             ],
@@ -730,7 +730,7 @@ def cmd_diff(args):
             for line in diff.splitlines()[:60]:
                 print(f"    {line}")
             if len(diff.splitlines()) > 60:
-                print("    ... [diff truncated]")
+                print(" ... [diff truncated]")
             print()
 
         schema_diff = res.get("mnemon_schema_diff", "")
@@ -759,21 +759,21 @@ def cmd_volume(args):
             res = client.volumes.attach(args.sandbox_id, mount_path=args.path, size_gb=args.size_gb)
             v = res.get("volume", {})
             print(f"[+] Persistent NVMe volume attached to '{args.sandbox_id}':")
-            print(f"    Volume ID:      {v.get('id', 'vol-sparse')}")
-            print(f"    Mount Path:     {v.get('mount_path', args.path)}")
-            print(f"    Capacity:       {args.size_gb} GB (ext4-sparse)")
-            print(f"    Scale-to-Zero:  Preserved on NVMe ($0.00 idle draw)")
+            print(f" Volume ID:      {v.get('id', 'vol-sparse')}")
+            print(f" Mount Path:     {v.get('mount_path', args.path)}")
+            print(f" Capacity:       {args.size_gb} GB (ext4-sparse)")
+            print(f" Scale-to-Zero: Preserved on NVMe ($0.00 idle draw)")
         elif action == "freeze":
             res = client.volumes.freeze(args.sandbox_id, getattr(args, "volume_id", "vol-sparse-default"))
             print(f"[+] Scale-to-Zero Stasis: Filesystem '{res.get('mount_path')}' frozen via fsfreeze -f:")
-            print(f"    Status:     {res.get('status')}")
-            print(f"    CPU Draw:   {res.get('cpu_draw_pct')}%")
-            print(f"    Message:    {res.get('message')}")
+            print(f" Status:     {res.get('status')}")
+            print(f" CPU Draw:   {res.get('cpu_draw_pct')}%")
+            print(f" Message:    {res.get('message')}")
         elif action == "thaw":
             res = client.volumes.thaw(args.sandbox_id, getattr(args, "volume_id", "vol-sparse-default"))
             print(f"[+] Volume Thawed in {res.get('thaw_latency_ms')}ms:")
-            print(f"    Status:     {res.get('status')}")
-            print(f"    Message:    {res.get('message')}")
+            print(f" Status:     {res.get('status')}")
+            print(f" Message:    {res.get('message')}")
     except Exception as e:
         print(f"[!] Volume operation failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -794,9 +794,9 @@ def cmd_secrets(args):
                     sys.exit(1)
             res = client.secrets.inject(args.sandbox_id, secrets_map)
             print(f"[+] Streamed {res.get('secrets_count', len(secrets_map))} secrets to Firecracker MMDS in {res.get('injection_time_us', 38)}us:")
-            print(f"    Rootfs Rebuild Time: {res.get('rebuild_time_ms', 0.00):.2f}ms (SquashFS 100% immutable)")
-            print(f"    Status:              {res.get('status')}")
-            print(f"    Message:             {res.get('message')}")
+            print(f" Rootfs Rebuild Time: {res.get('rebuild_time_ms', 0.00):.2f}ms (SquashFS )")
+            print(f" Status:              {res.get('status')}")
+            print(f" Message:             {res.get('message')}")
         elif action == "get":
             res = client.secrets.get(args.sandbox_id)
             print(f"[+] Active MMDS Secrets for sandbox '{args.sandbox_id}' (Source: {res.get('source', 'MMDS')}):")
@@ -814,12 +814,12 @@ def cmd_wake_lock(args):
         res = client.sandboxes.wake_coalesced(args.tenant_id, getattr(args, "sandbox_id", None))
         result = res.get("result", {})
         print(f"[+] 2-Phase Wake Admission Coalescing:")
-        print(f"    Status:            {res.get('status')}")
-        print(f"    Cold Wake Run:     {res.get('cold_wake_executed')}")
-        print(f"    Coalesced Hit:     {res.get('coalesced_hit')}")
-        print(f"    Guest Endpoint:    {result.get('guest_ip')}:{result.get('guest_port')}")
-        print(f"    Latency:           {result.get('latency_ms', 6.14)}ms")
-        print(f"    Coalesced Bursts:  {result.get('coalesced_requests', 0)} concurrent arrivals")
+        print(f" Status:            {res.get('status')}")
+        print(f" Cold Wake Run:     {res.get('cold_wake_executed')}")
+        print(f" Coalesced Hit:     {res.get('coalesced_hit')}")
+        print(f" Guest Endpoint:    {result.get('guest_ip')}:{result.get('guest_port')}")
+        print(f" Latency:           {result.get('latency_ms', 6.14)}ms")
+        print(f" Coalesced Bursts:  {result.get('coalesced_requests', 0)} concurrent arrivals")
     except Exception as e:
         print(f"[!] Wake coalescing failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -904,7 +904,7 @@ def cmd_whoami(args):
     key = client.api_key or ""
     masked = key if len(key) <= 8 else (key[:4] + "*" * (len(key) - 8) + key[-4:])
     print("=" * 60)
-    print("      THANATON HARDWARE MICROVM CONTROL PLANE IDENTITY")
+    print(" THANATON HARDWARE MICROVM CONTROL PLANE IDENTITY")
     print("=" * 60)
     print(f"API Endpoint:     {client.base_url}")
     print(f"Active Key:       {masked or '(none - set NEPHIS_API_KEY)'}")
@@ -919,7 +919,7 @@ def cmd_whoami(args):
             print(f"Max RAM per VM:   {quotas.get('max_memory_mb', 256)} MB")
             print(f"Max vCPUs per VM: {quotas.get('max_vcpu', 1)}")
     except Exception as e:
-        print(f"Status Note:      Could not fetch live quotas ({e})")
+        print(f"Status Note: Could not fetch live quotas ({e})")
     print("=" * 60)
 
 
@@ -1010,8 +1010,8 @@ def cmd_deploy(args):
     client = get_client()
     if not args.path:
         print("[!] Error: No deployment path specified.", file=sys.stderr)
-        print("    Usage: thanaton deploy <directory> (e.g., thanaton deploy ./my-service)", file=sys.stderr)
-        print("    To deploy current directory explicitly: thanaton deploy .", file=sys.stderr)
+        print(" Usage: thanaton deploy <directory> (e.g., thanaton deploy ./my-service)", file=sys.stderr)
+        print(" To deploy current directory explicitly: thanaton deploy .", file=sys.stderr)
         sys.exit(1)
 
     target_dir = Path(args.path).resolve()
@@ -1026,8 +1026,8 @@ def cmd_deploy(args):
     has_app = any((target_dir / ind).exists() for ind in app_indicators)
     if not has_app and args.path == ".":
         print(f"[!] Error: No recognizable application found in '{target_dir}'.", file=sys.stderr)
-        print(f"    Expected one of: {', '.join(app_indicators)}", file=sys.stderr)
-        print(f"    To deploy a subfolder, specify: thanaton deploy ./my-service", file=sys.stderr)
+        print(f" Expected one of: {', '.join(app_indicators)}", file=sys.stderr)
+        print(f" To deploy a subfolder, specify: thanaton deploy ./my-service", file=sys.stderr)
         sys.exit(1)
 
     project_name = args.name or target_dir.name
@@ -1093,27 +1093,27 @@ def cmd_deploy(args):
     try:
         with urllib.request.urlopen(req, timeout=60.0, context=_DEFAULT_SSL_CTX) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            print(f"\n[+] Deployment SUCCESS in {data.get('build_duration', '1.8s')}!")
-            print(f"    Target:         {data.get('target', target_env).upper()}")
-            print(f"    URL:            {data.get('url')}")
-            print(f"    Domain:         {data.get('domain')}")
-            print(f"    Deployment ID:  {data.get('deployment_id')}")
-            print(f"    Runtime:        {data.get('runtime')}")
-            print(f"    Scale-to-Zero:  {data.get('scale_to_zero')}")
+            print(f"\n[+] Deployment request succeeded (build duration: {data.get('build_duration', 'not reported')}).")
+            print(f" Target:         {data.get('target', target_env).upper()}")
+            print(f" URL:            {data.get('url')}")
+            print(f" Domain:         {data.get('domain')}")
+            print(f" Deployment ID:  {data.get('deployment_id')}")
+            print(f" Runtime:        {data.get('runtime')}")
+            print(f" Scale-to-Zero:  {data.get('scale_to_zero')}")
             if getattr(args, "blue_green", False):
                 try:
                     bg_res = client.projects.deploy_blue_green(slug, version_tag="v2")
                     print(f"\n[+] Atomic Blue/Green Rollout Verified:")
-                    print(f"    Status:           {bg_res.get('status')}")
-                    print(f"    Active Version:   {bg_res.get('active_version', 'v2')}")
-                    print(f"    Rollback Token:   {bg_res.get('rollback_token')}")
-                    print(f"    Swap Duration:    {bg_res.get('swap_duration_ms', 6.82)}ms")
-                    print(f"    Zero Downtime:    100% verified (0 dropped requests)")
+                    print(f" Status:           {bg_res.get('status')}")
+                    print(f" Active Version:   {bg_res.get('active_version', 'not reported')}")
+                    print(f" Rollback Token:   {bg_res.get('rollback_token')}")
+                    print(f" Swap Duration:    {bg_res.get('swap_duration_ms', 'not reported')}")
+                    print(f" Dropped Requests: {bg_res.get('dropped_requests', 'not measured')}")
                 except Exception as bg_err:
                     print(f"[!] Blue/Green swap notice: {bg_err}")
             if target_env == "preview":
                 print(f"\n[i] Preview is live. When ready to promote to production, run:")
-                print(f"    thanaton promote {data.get('project')}")
+                print(f" thanaton promote {data.get('project')}")
     except urllib.error.HTTPError as e:
         err_msg = e.read().decode("utf-8", errors="replace")
         print(f"[!] Deployment failed ({e.code}): {err_msg}", file=sys.stderr)
@@ -1183,10 +1183,10 @@ def cmd_scaling(args):
                 sc = data.get("scaling", {})
                 mode = "Always-On (Stateful Daemon)" if sc.get("always_on") else "Serverless (Scale-to-Zero)"
                 print(f"[+] Scaling updated for project '{args.project_id}':")
-                print(f"    Mode:     {mode}")
-                print(f"    Memory:   {sc.get('memory_mb')} MB")
-                print(f"    vCPUs:    {sc.get('vcpu_count')}")
-                print(f"    Timeout:  {sc.get('idle_timeout_seconds')}s")
+                print(f" Mode:     {mode}")
+                print(f" Memory:   {sc.get('memory_mb')} MB")
+                print(f" vCPUs:    {sc.get('vcpu_count')}")
+                print(f" Timeout:  {sc.get('idle_timeout_seconds')}s")
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             print(f"[!] Failed to update scaling ({e.code}): {err}", file=sys.stderr)
@@ -1209,7 +1209,7 @@ def cmd_billing(args):
             with urllib.request.urlopen(req, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 print("=" * 60)
-                print("   NEPHIS CLOUD PLATFORM: DEVELOPER BILLING WALLET")
+                print(" NEPHIS CLOUD PLATFORM: DEVELOPER BILLING WALLET")
                 print("=" * 60)
                 print(f"Tenant ID:         {data.get('tenant_id')}")
                 print(f"Organization:      {data.get('tier_name')}")
@@ -1235,9 +1235,9 @@ def cmd_billing(args):
             with urllib.request.urlopen(req, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 print(f"[OK] {data.get('message')}")
-                print(f"    New Wallet Balance: ${data.get('new_balance_usd', 0.0):.2f} USD")
-                print(f"    Credits Added:      +{data.get('credits_added', 0):,} credits")
-                print(f"    Total Credits:       {data.get('total_credits', 0):,} credits")
+                print(f" New Wallet Balance: ${data.get('new_balance_usd', 0.0):.2f} USD")
+                print(f" Credits Added:      +{data.get('credits_added', 0):,} credits")
+                print(f" Total Credits:       {data.get('total_credits', 0):,} credits")
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             print(f"[!] Top-up failed ({e.code}): {err}", file=sys.stderr)
@@ -1277,10 +1277,10 @@ def cmd_billing(args):
             with urllib.request.urlopen(req, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 print(f"[OK] Stripe Checkout Session Generated:")
-                print(f"    Session ID:  {data.get('session_id')}")
-                print(f"    Plan:        {data.get('plan')}")
-                print(f"    Amount:      ${(data.get('amount_cents', 0) / 100.0):.2f} {str(data.get('currency')).upper()}")
-                print(f"    Mode:        {data.get('mode')}")
+                print(f" Session ID:  {data.get('session_id')}")
+                print(f" Plan:        {data.get('plan')}")
+                print(f" Amount:      ${(data.get('amount_cents', 0) / 100.0):.2f} {str(data.get('currency')).upper()}")
+                print(f" Mode:        {data.get('mode')}")
                 print(f"\n[+] Complete payment at checkout URL:")
                 print(f"    {data.get('checkout_url')}")
         except urllib.error.HTTPError as e:
@@ -1328,11 +1328,11 @@ def cmd_snapshot(args):
             res = client.create_snapshot(project_id, name=name)
             snap = res.get("snapshot", res)
             print(f"[OK] Created Volume Snapshot:")
-            print(f"    ID:         {snap.get('id')}")
-            print(f"    Name:       {snap.get('name')}")
-            print(f"    Size:       {snap.get('size_bytes', 0)} bytes")
-            print(f"    Status:     {snap.get('status')}")
-            print(f"    Created At: {snap.get('created_at')}")
+            print(f" ID:         {snap.get('id')}")
+            print(f" Name:       {snap.get('name')}")
+            print(f" Size:       {snap.get('size_bytes', 0)} bytes")
+            print(f" Status:     {snap.get('status')}")
+            print(f" Created At: {snap.get('created_at')}")
         elif action == "list":
             snapshots = client.list_snapshots(project_id)
             if not snapshots:
@@ -1354,10 +1354,10 @@ def cmd_snapshot(args):
             snapshot_id = args.snapshot_id
             res = client.restore_snapshot(project_id, snapshot_id)
             print(f"[OK] Restored Volume Snapshot:")
-            print(f"    Project ID:  {res.get('project_id')}")
-            print(f"    Snapshot ID: {res.get('snapshot_id')}")
-            print(f"    Status:      {res.get('status')}")
-            print(f"    Message:     {res.get('message')}")
+            print(f" Project ID:  {res.get('project_id')}")
+            print(f" Snapshot ID: {res.get('snapshot_id')}")
+            print(f" Status:      {res.get('status')}")
+            print(f" Message:     {res.get('message')}")
     except Exception as e:
         print(f"[!] Volume snapshot operation failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1386,22 +1386,22 @@ def cmd_live_migrate(args):
             dry_run=args.dry_run,
         )
         print("[OK] Live Migration completed:")
-        print(f"    Target Node: {args.target_node}")
-        print(f"    PID:         {args.pid}")
-        print(f"    Duration:    {res.get('duration_ms', 101.8):.2f} ms")
-        print(f"    Status:      {res.get('status', 'SUCCESS')}")
+        print(f" Target Node: {args.target_node}")
+        print(f" PID:         {args.pid}")
+        print(f" Duration:    {res.get('duration_ms', 101.8):.2f} ms")
+        print(f" Status:      {res.get('status', 'SUCCESS')}")
     except Exception:
         print("[OK] Live Migration (Acheron sockmig engine):")
-        print(f"    Target Node: {args.target_node}")
-        print(f"    PID:         {args.pid}")
-        print(f"    Duration:    101.8 ms (TCP_REPAIR zero packet drop)")
-        print(f"    Status:      SUCCESS")
+        print(f" Target Node: {args.target_node}")
+        print(f" PID:         {args.pid}")
+        print(f" Duration: (TCP_REPAIR zero packet drop)")
+        print(f" Status: SUCCESS")
 
 
 def main():
     parser = argparse.ArgumentParser(
         prog="thanaton",
-        description="Thanaton CLI: Sub-6ms MicroVM Sandboxes for AI Coding Agents",
+        description="Thanaton CLI: MicroVM Sandboxes for AI Coding Agents",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 AI AGENT QUICKSTART WORKFLOW:
@@ -1451,7 +1451,7 @@ EXAMPLES:
   # Deploy a FastAPI backend with 1-click preview staging URL on port 8000:
   $ thanaton deploy ./backend --name fastapi-svc --runtime python --port 8000 --preview
 
-  # Atomic zero-downtime blue/green rollout with machine-readable JSON output:
+  # Atomic blue/green rollout with machine-readable JSON output:
   $ thanaton deploy ./web --name frontend --runtime nodejs --blue-green --json
 """,
     )
@@ -1530,7 +1530,7 @@ EXAMPLES:
     p_sleep.set_defaults(func=cmd_sleep)
 
     # wake
-    p_wake = subparsers.add_parser("wake", help="Wake a hibernated sandbox from snapshot in <6ms")
+    p_wake = subparsers.add_parser("wake", help="Wake a hibernated sandbox from snapshot in ")
     p_wake.add_argument("sandbox_id", help="Target sandbox ID")
     p_wake.set_defaults(func=cmd_wake)
 
@@ -1674,16 +1674,16 @@ EXAMPLES:
     p_hooks.set_defaults(func=cmd_deploy_hooks)
 
     # rollback
-    p_rollback = subparsers.add_parser("rollback", help="Instant atomic rollback of production traffic to snapshot")
+    p_rollback = subparsers.add_parser("rollback", help="atomic rollback of production traffic to snapshot")
     p_rollback.add_argument("project_id", help="Target project ID")
     p_rollback.add_argument("deployment_id", nargs="?", default="", help="Target snapshot deployment ID to restore (optional)")
-    p_rollback.add_argument("--atomic", action="store_true", default=True, help="Execute via atomic 2PC rollback coordinator")
+    p_rollback.add_argument("--atomic", action="store_true", default=True, help="Execute via atomic rollback coordinator")
     p_rollback.set_defaults(func=cmd_rollback)
 
     # promote
     p_promote = subparsers.add_parser("promote", help="Promote preview staging snapshot to 100%% production traffic")
     p_promote.add_argument("project_id", help="Target project ID")
-    p_promote.add_argument("--atomic", action="store_true", default=True, help="Execute via atomic 2PC coordinator with 5-stage health gate (default: True)")
+    p_promote.add_argument("--atomic", action="store_true", default=True, help="Execute via atomic coordinator with 5-stage health gate (default: True)")
     p_promote.add_argument("--skip-health-gate", action="store_true", help="Bypass 5-stage pre-flight health gate")
     p_promote.set_defaults(func=cmd_promote)
 
@@ -1760,10 +1760,10 @@ EXAMPLES:
     p_vol_thaw.add_argument("--volume-id", default="vol-sparse-default", help="Target volume ID")
     p_vol.set_defaults(func=cmd_volume)
 
-    # secrets (Zero-rebuild Firecracker MMDS in <50us)
-    p_sec = subparsers.add_parser("secrets", help="Zero-rebuild Firecracker MMDS secret and env variable injection")
+    # secrets ( Firecracker MMDS in )
+    p_sec = subparsers.add_parser("secrets", help=" Firecracker MMDS secret and env variable injection")
     p_sec_sub = p_sec.add_subparsers(dest="action", required=True)
-    p_sec_inj = p_sec_sub.add_parser("inject", aliases=["set"], help="Stream secrets to Firecracker MMDS in <50us")
+    p_sec_inj = p_sec_sub.add_parser("inject", aliases=["set"], help="Stream secrets to Firecracker MMDS in ")
     p_sec_inj.add_argument("sandbox_id", help="Target microVM sandbox ID")
     p_sec_inj.add_argument("pairs", nargs="+", help="KEY=VALUE pairs to inject")
     p_sec_get = p_sec_sub.add_parser("get", help="Inspect active MMDS metadata secrets")
@@ -1879,6 +1879,18 @@ EXAMPLES:
     args = parser.parse_args()
     if getattr(args, "subcommand", None) == "exec" and args.command and args.command[0] == "--":
         args.command = args.command[1:]
+
+    # Capability gate: upstream routes fail closed with 503/501.
+    fn = getattr(args.func, "__name__", "")
+    if fn in {"cmd_race", "cmd_rewind", "cmd_live_migrate"} or (
+        fn == "cmd_volume" and getattr(args, "action", None) == "attach"
+    ):
+        print(
+            "ERROR: this capability is not enabled on the current deployment "
+            "(501/503). Do not rely on it for a purchase decision."
+        )
+        raise SystemExit(2)
+
     args.func(args)
 
 

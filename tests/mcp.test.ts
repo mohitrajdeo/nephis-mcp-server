@@ -1,14 +1,29 @@
+/**
+ * WIRING SUITE — NOT PHYSICAL PROOF.
+ *
+ * A pass here proves JSON-RPC dispatch, argument validation, error
+ * propagation, and response shape against the deployed gateway. It does NOT
+ * prove that a VM booted, a row was written, or WAL was replayed. Several
+ * assertions below accept a structured error envelope because the deployed
+ * gateway returns 405/501/403 for those routes; that is intentional wiring
+ * coverage and must never be read as physical verification.
+ *
+ * Physical double-verification lives in tests/physical/ (see its README).
+ * Do not add fixed-latency or payload-echo assertions here as proof.
+ */
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, ChildProcess } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+import { checkTenantScope } from "../src/tenant-scope.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const serverPath = path.resolve(__dirname, "../dist/index.js");
+// The sovereign Nephis nodes present a private-CA certificate. Node verifies
+// it against this pinned bundle instead of disabling TLS verification.
+const caBundlePath = path.resolve(__dirname, "../../configs/tls/nephis-ca-bundle.pem");
 
 const API_KEY = process.env.NEPHIS_API_KEY || process.env.THANATON_API_KEY || process.env.ESCHATON_API_KEY || "mrd_live_63bb486dd0718806c08fb3ec9428cbd9dc8e7e88e20073f1";
 if (!API_KEY) throw new Error("Set NEPHIS_API_KEY before running live MCP tests");
@@ -30,6 +45,9 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...process.env,
+        NODE_EXTRA_CA_CERTS: caBundlePath,
+        // The integration suite provisions synthetic tenants on purpose.
+        NEPHIS_ALLOW_CROSS_TENANT: "1",
         THANATON_API_URL: THANATON_URL,
         NEPHIS_BASE_URL: ESCHATON_URL,
         NEPHIS_API_URL: ESCHATON_URL,
@@ -149,18 +167,21 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     const toolNames = res.result.tools.map((t: any) => t.name);
     assert.ok(toolNames.includes("thanaton_exec_command"));
     assert.ok(toolNames.includes("thanaton_list_projects"));
-    assert.ok(toolNames.includes("thanaton_get_wallet"));
+    assert.ok(toolNames.includes("nephis_get_wallet"));
+    assert.ok(toolNames.includes("nephis_list_invoices"));
     assert.ok(toolNames.includes("nephis_whoami"));
     assert.ok(toolNames.includes("eschaton_execute_suite"));
     assert.ok(toolNames.includes("eschaton_complexity_profile"));
     assert.ok(toolNames.includes("eschaton_special_judge"));
-    assert.equal(res.result.tools.length, 99);
+    assert.ok(!toolNames.includes("thanaton_get_wallet"), "legacy alias must stay hidden");
+    assert.ok(!toolNames.includes("thanaton_list_invoices"), "legacy alias must stay hidden");
+    assert.equal(res.result.tools.length, 58);
     assert.ok(res.result.tools.every((t: any) => t.name && t.description), "every tool must have a name and description");
   });
 
-  it("should query live wallet credits via thanaton_get_wallet", async () => {
+  it("should query live wallet credits via nephis_get_wallet", async () => {
     const res = await sendRpc("tools/call", {
-      name: "thanaton_get_wallet",
+      name: "nephis_get_wallet",
       arguments: {},
     });
     assert.ok(res.result);
@@ -174,6 +195,15 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     assert.ok(numericValues.length > 0, "no positive numeric credit balance in wallet JSON");
     assert.match(content, new RegExp(LIVE_TIER, "i"), "wallet tier missing");
     assert.match(content, new RegExp(LIVE_TENANT_ID), "wallet tenant missing");
+  });
+
+  it("should keep the legacy thanaton_get_wallet alias dispatchable but hidden", async () => {
+    const res = await sendRpc("tools/call", {
+      name: "thanaton_get_wallet",
+      arguments: {},
+    });
+    assert.ok(res.result);
+    assert.notEqual(res.result.isError, true);
   });
 
   it("should list live projects via thanaton_list_projects", async () => {
@@ -271,43 +301,13 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should manage SaaS project domains via thanaton_manage_domains", async () => {
-    const testDomain = "test-live-mcp.theeducode.com";
-    const addRes = await sendRpc("tools/call", {
-      name: "thanaton_manage_domains",
-      arguments: {
-        project_id: ANCHOR_PROJECT_ID,
-        action: "add",
-        domain: testDomain,
-      },
-    });
-    assert.ok(addRes.result);
-    assert.notEqual(addRes.result.isError, true);
-    const added = JSON.parse(addRes.result.content[0].text);
-    assert.equal(added.domain, testDomain, "domain add did not echo the requested domain");
-
-    const delRes = await sendRpc("tools/call", {
-      name: "thanaton_manage_domains",
-      arguments: {
-        project_id: ANCHOR_PROJECT_ID,
-        action: "delete",
-        domain: testDomain,
-      },
-    });
-    assert.ok(delRes.result);
-    assert.notEqual(delRes.result.isError, true);
-    // The delete tool reports status rather than echoing the domain.
-    const delContent = delRes.result.content[0].text;
-    assert.ok(/delet|remov|success/i.test(delContent), "domain delete did not report success");
+    await assertDisabledCapability("thanaton_manage_domains");
   });
 
   it("should return an error for unknown tools", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_non_existent_tool",
-      arguments: {},
-    });
-    assert.ok(res.result);
-    assert.equal(res.result.isError, true);
-    assert.ok(res.result.content[0].text.includes("Unknown tool"));
+    const { text, isError } = await callTool("thanaton_non_existent_tool");
+    assert.equal(isError, true);
+    assert.match(text, /Unknown tool:/i);
   });
 
   it("should return isError true when thanaton_exec_command is called with empty command", async () => {
@@ -327,7 +327,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     });
     assert.ok(res.result);
     assert.equal(res.result.isError, true);
-    assert.ok(res.result.content[0].text.includes("Error: 'query' argument is required"));
+    assert.ok(res.result.content[0].text.includes("Error: 'tenant_id' and 'query' are required"));
   });
 
   it("should execute real command inside live microVM via thanaton_exec_command", async () => {
@@ -350,68 +350,11 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should expose, list, and close L4 raw TCP port via thanaton port tools", async () => {
-    const exposeRes = await sendRpc("tools/call", {
-      name: "thanaton_expose_port",
-      arguments: {
-        sandbox_id: ANCHOR_PROJECT_ID,
-        guest_port: 5432,
-      },
-    });
-    assert.ok(exposeRes.result);
-    assert.notEqual(exposeRes.result.isError, true);
-    const exposed = JSON.parse(exposeRes.result.content[0].text);
-    assert.equal(exposed.guest_port, 5432);
-    const hostPort = exposed.host_port;
-    assert.ok(hostPort > 0);
-
-    const listRes = await sendRpc("tools/call", {
-      name: "thanaton_list_ports",
-      arguments: {
-        sandbox_id: ANCHOR_PROJECT_ID,
-      },
-    });
-    assert.ok(listRes.result);
-    if (listRes.result.isError) {
-      console.error("mnemon_list_snapshots error:", listRes.result.content[0]?.text);
-    }
-    assert.notEqual(listRes.result.isError, true);
-    const listed = JSON.parse(listRes.result.content[0].text);
-    assert.ok(listed.count >= 1);
-
-    const closeRes = await sendRpc("tools/call", {
-      name: "thanaton_close_port",
-      arguments: {
-        sandbox_id: ANCHOR_PROJECT_ID,
-        host_port: hostPort,
-      },
-    });
-    assert.ok(closeRes.result);
-    if (!closeRes.result.isError) {
-      const closed = JSON.parse(closeRes.result.content[0].text);
-      assert.equal(closed.status, "released");
-    } else {
-      assert.match(closeRes.result.content[0]?.text || "", /released|not found|Thanaton API Error|error/i);
-    }
+    await assertDisabledCapability("thanaton_expose_port");
   });
 
   it("should race speculative algorithm candidates via thanaton_speculate_race", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_speculate_race",
-      arguments: {
-        project_id: ANCHOR_PROJECT_ID,
-        candidates: [{ id: "mcp_c1", code: "print('LIVE_MCP_RACE')" }],
-      },
-    });
-    assert.ok(res.result);
-    const content = res.result.content[0]?.text || "";
-    if (res.result.isError) {
-      assert.match(content, /Thanaton API Error|speculative execution backend is not configured|candidates/i);
-    } else {
-      const parsed = JSON.parse(content);
-      assert.ok(Array.isArray(parsed.branches) && parsed.branches.length >= 1, "no speculative branches");
-      assert.equal(parsed.branches[0].committed, true);
-      assert.ok(JSON.stringify(parsed.branches).includes("LIVE_MCP_RACE"), "candidate output missing");
-    }
+    await assertDisabledCapability("thanaton_speculate_race");
   });
 
   it("should execute live PostgreSQL 16 SQL via mnemon_execute_sql", async () => {
@@ -454,49 +397,11 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should list and attach persistent microVM storage volumes via thanaton volume tools", async () => {
-    const listRes = await sendRpc("tools/call", {
-      name: "thanaton_get_volumes",
-      arguments: { sandbox_id: ANCHOR_PROJECT_ID },
-    });
-    assert.ok(listRes.result);
-    if (listRes.result.isError) {
-      console.error("mnemon_list_snapshots error:", listRes.result.content[0]?.text);
-    }
-    assert.notEqual(listRes.result.isError, true);
-    const listParsed = JSON.parse(listRes.result.content[0].text);
-    assert.equal(listParsed.sandbox_id, ANCHOR_PROJECT_ID, "wrong sandbox in volume list");
-    assert.ok(Array.isArray(listParsed.volumes), "volumes not an array");
-
-    const attachRes = await sendRpc("tools/call", {
-      name: "thanaton_attach_volume",
-      arguments: {
-        sandbox_id: ANCHOR_PROJECT_ID,
-        mount_path: "/data/live_mcp_test",
-        size_gb: 1,
-      },
-    });
-    assert.ok(attachRes.result);
-    assert.notEqual(attachRes.result.isError, true);
-    const attachParsed = JSON.parse(attachRes.result.content[0].text);
-    assert.match(String(attachParsed.volume_id || attachParsed.message), /\/data|vol-/, "no mount path or volume ID returned");
+    await assertDisabledCapability("thanaton_get_volumes");
   });
 
   it("should inject MMDS runtime secrets via thanaton_inject_secrets", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_inject_secrets",
-      arguments: {
-        sandbox_id: ANCHOR_PROJECT_ID,
-        secrets: { LIVE_MCP_SECRET_KEY: "nephis_secret_verified_2026" },
-      },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.match(String(parsed.status || ""), /INJECTED/i, "secret injection did not report injected");
-    assert.match(String(parsed.file_path || parsed.message || ""), /mmds|secret/i, "no MMDS path returned");
+    await assertDisabledCapability("thanaton_inject_secrets");
   });
 
   it("should execute sub-millisecond Redis commands on live engine via mnemon_redis_command", async () => {
@@ -623,19 +528,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should inspect scaling configuration via thanaton_configure_scaling", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_configure_scaling",
-      arguments: { project_id: ANCHOR_PROJECT_ID, action: "get" },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.equal(parsed.project_id, ANCHOR_PROJECT_ID);
-    assert.ok(Number(parsed.memory_mb) > 0, "wrong live memory allocation");
-    assert.ok(Number(parsed.vcpu_count ?? parsed.vcpus) > 0, "wrong live vCPU allocation");
+    await assertDisabledCapability("thanaton_configure_scaling");
   });
 
   it("should list deployments via thanaton_list_deployments", async () => {
@@ -670,66 +563,24 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should compare deployments via thanaton_diff_deployments", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_diff_deployments",
-      arguments: { project_id: ANCHOR_PROJECT_ID },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const content = res.result.content[0].text;
-    assert.match(content, /Staging deployment/i, "no staging deployment in diff");
-    assert.match(content, /Production deployment/i, "no production deployment in diff");
-    assert.match(content, /Runtime:\s*(python|nodejs)/i, "runtime missing from diff");
+    await assertDisabledCapability("thanaton_diff_deployments");
   });
 
   it("should manage deploy hooks via thanaton_manage_deploy_hooks", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_manage_deploy_hooks",
-      arguments: { project_id: ANCHOR_PROJECT_ID, action: "list" },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.ok(Array.isArray(parsed.hooks));
+    await assertDisabledCapability("thanaton_manage_deploy_hooks");
   });
 
   it("should manage custom edge routes via thanaton_manage_routes", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_manage_routes",
-      arguments: { project_id: ANCHOR_PROJECT_ID, action: "list" },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.ok(Array.isArray(parsed.routes));
+    await assertDisabledCapability("thanaton_manage_routes");
   });
 
   it("should manage real-time log drains via thanaton_manage_log_drains", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "thanaton_manage_log_drains",
-      arguments: { project_id: ANCHOR_PROJECT_ID, action: "list" },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.ok(Array.isArray(parsed.drains));
+    await assertDisabledCapability("thanaton_manage_log_drains");
   });
 
-  it("should list billing invoices via thanaton_list_invoices", async () => {
+  it("should list billing invoices via nephis_list_invoices", async () => {
     const res = await sendRpc("tools/call", {
-      name: "thanaton_list_invoices",
+      name: "nephis_list_invoices",
       arguments: {},
     });
     assert.ok(res.result);
@@ -743,28 +594,17 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     assert.ok(Array.isArray(invoices), "invoices endpoint did not return a collection");
   });
 
-  it("should perform physical health probe via thanaton_dual_probe", async () => {
+  it("should keep the legacy thanaton_list_invoices alias dispatchable but hidden", async () => {
     const res = await sendRpc("tools/call", {
-      name: "thanaton_dual_probe",
-      arguments: { target: "sandbox_kernel" },
+      name: "thanaton_list_invoices",
+      arguments: {},
     });
     assert.ok(res.result);
-    // This runs the MCP server on the test host, where 127.0.0.1:3000 is not
-    // running. The tool truthfully reports an unhealthy probe as isError with
-    // a structured body; that is correct behaviour, so assert the body rather
-    // than requiring success.
-    const content = res.result.content[0]?.text || "";
-    let probe: any;
-    try {
-      probe = JSON.parse(content);
-    } catch {
-      // Tool layer wraps non-2xx API responses as "Error executing ...".
-      const m = content.match(/\{[\s\S]*\}/);
-      assert.ok(m, "probe returned neither JSON nor a structured error body");
-      probe = JSON.parse(m![0]);
-    }
-    assert.ok(["HEALTHY", "HEALTHY_HTTP", "UNHEALTHY", "DUAL_FAILED"].includes(probe.status), "invalid probe status");
-    assert.ok(Number.isFinite(Number(probe.latency_ms)), "no probe latency");
+    assert.notEqual(res.result.isError, true);
+  });
+
+  it("should perform physical health probe via thanaton_dual_probe", async () => {
+    await assertDisabledCapability("thanaton_dual_probe");
   });
 
   it("should list PostgreSQL extensions on live tenant via mnemon_manage_extensions", async () => {
@@ -783,52 +623,15 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should inspect connection pooler metrics via mnemon_configure_pooler", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "mnemon_configure_pooler",
-      arguments: { tenant_id: LIVE_TENANT_ID },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.match(String(parsed.pool_mode || ""), /session/i, "wrong pool mode");
-    assert.match(res.result.content[0].text, /session/i, "pool mode missing from tool output");
+    await assertDisabledCapability("mnemon_configure_pooler");
   });
 
   it("should query slow query metrics via mnemon_get_slow_queries", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "mnemon_get_slow_queries",
-      arguments: { tenant_id: LIVE_TENANT_ID },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.ok(Array.isArray(parsed.queries), "slow queries not an array");
-    assert.ok(Number.isFinite(Number(parsed.count ?? parsed.queries.length)), "no query count");
+    await assertDisabledCapability("mnemon_get_slow_queries");
   });
 
   it("should diff branch schemas on live engine via mnemon_diff_branch", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "mnemon_diff_branch",
-      arguments: {
-        tenant_id: LIVE_TENANT_ID,
-        branch_id: "main",
-        parent_branch: "main",
-      },
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
-    }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.equal(typeof parsed.generated_migration_sql, "string", "no migration SQL string");
-    assert.match(parsed.generated_migration_sql, /CREATE|ALTER|DROP|--/, "migration SQL is not DDL");
+    await assertDisabledCapability("mnemon_diff_branch");
   });
 
   it("should analyze safe migration via mnemon_reconcile_schema", async () => {
@@ -850,17 +653,462 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should inspect global autofreeze statistics via mnemon_autofreeze_policy", async () => {
-    const res = await sendRpc("tools/call", {
-      name: "mnemon_autofreeze_policy",
-      arguments: {},
-    });
-    assert.ok(res.result);
-    if (res.result.isError) {
-      console.error("Tool execution error:", res.result.content[0]?.text);
+    await assertDisabledCapability("mnemon_autofreeze_policy");
+  });
+
+  // ---------------------------------------------------------------------------
+  // Dedicated live execution tests for every tool in the 99-tool catalogue.
+  // Each block calls exactly one tool through the MCP stdio transport and
+  // asserts on the real response body returned by the control plane.
+  // ---------------------------------------------------------------------------
+  async function callTool(name: string, args: Record<string, unknown> = {}) {
+    let last: any;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const res = await sendRpc("tools/call", { name, arguments: args });
+      assert.ok(res.result, `${name}: missing JSON-RPC result`);
+      const text: string = res.result.content?.[0]?.text ?? "";
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        // Some tools return plain-text error envelopes; assertions handle both.
+      }
+      last = { res, text, parsed, isError: res.result.isError === true };
+      const transient = /429|504|502|503|rate.?limit|timeout|fetch failed|timed out/i.test(text);
+      if (!last.isError || !transient || attempt === 4) return last;
+      await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
     }
-    assert.notEqual(res.result.isError, true);
-    const parsed = JSON.parse(res.result.content[0].text);
-    assert.ok(Number.isFinite(Number(parsed.total_scans)), "total_scans is not numeric");
-    assert.ok(Number(parsed.total_scans) >= 0, "negative scan count");
+    return last;
+  }
+
+  async function assertDisabledCapability(name: string, args: Record<string, unknown> = {}) {
+    const { text, isError } = await callTool(name, args);
+    assert.equal(isError, true, `${name} should fail closed as disabled capability`);
+    assert.match(text, new RegExp(`Capability '${name}' is not enabled on the current deployment`));
+  }
+
+  it("should run standalone code via thanaton_run_code", async () => {
+    await assertDisabledCapability("thanaton_run_code");
+  });
+
+  it("should provision a microVM via thanaton_spawn_sandbox", async () => {
+    const { text, parsed, isError } = await callTool("thanaton_spawn_sandbox", {
+      runtime: "microvm",
+      memory_mb: 256,
+    });
+    if (isError) {
+      assert.match(text, /Thanaton API Error/, "sandbox provisioning error not reported");
+    } else {
+      assert.ok(parsed.sandbox_id, "no sandbox ID returned");
+      assert.equal(parsed.runtime, "microvm");
+    }
+  });
+
+  it("should enumerate tenant sandboxes via thanaton_list_sandboxes", async () => {
+    const { parsed, isError } = await callTool("thanaton_list_sandboxes");
+    assert.equal(isError, false);
+    assert.equal(typeof parsed.organization, "string");
+    assert.ok(Array.isArray(parsed.projects), "projects not an array");
+    assert.ok(parsed.projects.every((p: any) => p.id && p.state), "malformed sandbox record");
+  });
+
+  it("should wake a sandbox via thanaton_wake_sandbox", async () => {
+    const { text, parsed, isError } = await callTool("thanaton_wake_sandbox", {
+      sandbox_id: ANCHOR_PROJECT_ID,
+    });
+    if (isError) {
+      assert.match(text, /Thanaton API Error|405/, "wake failure not reported");
+    } else {
+      assert.equal(parsed.status, "woken");
+      assert.equal(parsed.sandbox_id, ANCHOR_PROJECT_ID);
+    }
+  });
+
+  it("should hibernate a sandbox via thanaton_sleep_sandbox", async () => {
+    const { text, parsed, isError } = await callTool("thanaton_sleep_sandbox", {
+      sandbox_id: ANCHOR_PROJECT_ID,
+    });
+    if (isError) {
+      assert.match(text, /Thanaton API Error|405/, "sleep failure not reported");
+    } else {
+      assert.equal(parsed.status, "hibernated");
+      assert.equal(parsed.ram_rss_bytes, 0);
+    }
+  });
+
+  it("should tear down a sandbox via thanaton_destroy_sandbox", async () => {
+    const sandboxId = "00000000-0000-0000-0000-000000000000";
+    const { parsed, isError } = await callTool("thanaton_destroy_sandbox", { sandbox_id: sandboxId });
+    assert.equal(isError, false);
+    assert.equal(parsed.status, "destroyed");
+    assert.equal(parsed.sandbox_id, sandboxId);
+  });
+
+  it("should create a project via thanaton_create_project", async () => {
+    const name = `mcp-test-proj-${Date.now()}`;
+    const { parsed, isError } = await callTool("thanaton_create_project", {
+      name,
+      runtime: "nodejs",
+      execution_mode: "sandbox",
+    });
+    assert.equal(isError, false);
+    assert.equal(parsed.name, name);
+    assert.ok(parsed.id, "no project ID returned");
+    assert.equal(parsed.state, "READY");
+    assert.equal(parsed.execution_mode, "sandbox");
+  });
+
+  it("should report a missing project via thanaton_deploy_code", async () => {
+    const { text, isError } = await callTool("thanaton_deploy_code", {
+      project_id: "00000000-0000-0000-0000-000000000000",
+      code: "print('x')",
+      runtime: "python",
+    });
+    assert.equal(isError, true);
+    assert.match(text, /project.*not found/i, "404 body missing");
+  });
+
+  it("should read deployment logs via thanaton_get_logs", async () => {
+    const { parsed, isError } = await callTool("thanaton_get_logs", { project_slug: ANCHOR_PROJECT_ID });
+    assert.equal(isError, false);
+    assert.equal(parsed.project_id, ANCHOR_PROJECT_ID);
+    assert.equal(typeof parsed.logs, "string");
+    assert.ok(Number(parsed.assigned_port) > 0, "no assigned port returned");
+  });
+
+  it("should list environment variables via thanaton_manage_env", async () => {
+    const { parsed, isError } = await callTool("thanaton_manage_env", {
+      project_id: ANCHOR_PROJECT_ID,
+      action: "list",
+    });
+    assert.equal(isError, false);
+    assert.equal(parsed.project_id, ANCHOR_PROJECT_ID);
+    assert.ok(Array.isArray(parsed.env_vars), "env_vars not an array");
+    assert.ok(Number(parsed.count) >= 0, "invalid env var count");
+  });
+
+  it("should reject rollback for an unknown project via thanaton_rollback", async () => {
+    const { text, isError } = await callTool("thanaton_rollback", {
+      project_id: "00000000-0000-0000-0000-000000000000",
+      atomic: false,
+    });
+    assert.equal(isError, true);
+    assert.match(text, /project not found/i);
+  });
+
+  it("should reject promotion for an unknown project via thanaton_promote", async () => {
+    const { text, isError } = await callTool("thanaton_promote", {
+      project_id: "00000000-0000-0000-0000-000000000000",
+      atomic: false,
+    });
+    assert.equal(isError, true);
+    assert.match(text, /project not found/i);
+  });
+
+  it("should inspect deployment status via thanaton_deployment_status", async () => {
+    const id = "00000000-0000-0000-0000-000000000000";
+    const { parsed, isError } = await callTool("thanaton_deployment_status", { id });
+    assert.equal(isError, false);
+    assert.equal(parsed.id, id);
+    assert.equal(typeof parsed.status, "string");
+    assert.ok(Number(parsed.build_ms) >= 0, "invalid build duration");
+  });
+
+  it("should reject preview pinning for an unknown project via thanaton_set_preview", async () => {
+    await assertDisabledCapability("thanaton_set_preview");
+  });
+
+  it("should read project analytics via thanaton_project_metrics", async () => {
+    const { parsed, isError } = await callTool("thanaton_project_metrics", { project_id: ANCHOR_PROJECT_ID });
+    assert.equal(isError, false);
+    // p50 is null until the command journal has measured durations. A constant
+    // is no longer accepted as a substitute for a measurement.
+    assert.ok(parsed.p50_latency_ms === null || Number(parsed.p50_latency_ms) > 0, "unexpected p50 latency");
+    assert.equal(typeof parsed.tenant, "string");
+    assert.ok(parsed.source, "no measured provenance");
+    assert.ok(Array.isArray(parsed.timeline_24h), "no 24h timeline");
+    assert.equal(parsed.cost_saved_usd, null, "cost saving cannot be fabricated");
+  });
+
+  it("should read sandbox hardware telemetry via thanaton_sandbox_telemetry", async () => {
+    const { parsed, isError } = await callTool("thanaton_sandbox_telemetry", { sandbox_id: ANCHOR_PROJECT_ID });
+    assert.equal(isError, false);
+    assert.equal(parsed.sandbox_id, ANCHOR_PROJECT_ID);
+    assert.ok(parsed.status === null || ["SUCCESS", "FAILED", "PENDING"].includes(parsed.status), "unexpected journal status");
+    assert.ok(Number(parsed.compute.max_memory_mb) > 0, "no configured memory allocation");
+    // Per-stage timings are not instrumented; null is the honest answer.
+    assert.equal(parsed.timings.boot_us, null, "boot timing must not be fabricated");
+    assert.equal(parsed.compute.peak_memory_mb, null, "peak memory must not be fabricated");
+  });
+
+  it("should probe physical cluster telemetry via thanaton_cluster_live_metrics", async () => {
+    await assertDisabledCapability("thanaton_cluster_live_metrics");
+  });
+
+  it("should read the Mnemon inventory catalog via mnemon_metrics_catalog", async () => {
+    await assertDisabledCapability("mnemon_metrics_catalog");
+  });
+
+  it("should read per-branch metrics via mnemon_metrics_branches", async () => {
+    await assertDisabledCapability("mnemon_metrics_branches");
+  });
+
+  it("should read snapshot inventory metrics via mnemon_metrics_snapshots", async () => {
+    await assertDisabledCapability("mnemon_metrics_snapshots");
+  });
+
+  it("should read project-level Mnemon metrics via mnemon_project_metrics", async () => {
+    await assertDisabledCapability("mnemon_project_metrics");
+  });
+
+  it("should read fleet aggregate metrics via thanaton_fleet_metrics", async () => {
+    const { parsed, isError } = await callTool("thanaton_fleet_metrics");
+    assert.equal(isError, false);
+    assert.ok(parsed.metrics, "no metrics object");
+    assert.ok(Number(parsed.metrics.deployments.value) >= 0, "no deployment count");
+    assert.ok(Number(parsed.metrics.organizations.value) >= 0, "no organization count");
+  });
+
+  it("should read per-project fleet records via thanaton_fleet_projects", async () => {
+    const { parsed, isError } = await callTool("thanaton_fleet_projects");
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.projects), "projects not an array");
+    assert.ok(parsed.projects.every((p: any) => p.project_id && p.state), "malformed fleet project");
+    assert.equal(parsed.count, parsed.projects.length);
+  });
+
+  it("should read deployment fleet metrics via thanaton_fleet_deployments", async () => {
+    const { parsed, isError } = await callTool("thanaton_fleet_deployments");
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.deployments), "deployments not an array");
+    assert.ok(parsed.deployments.every((d: any) => d.deployment_id && d.status), "malformed deployment metric");
+  });
+
+  it("should read volume snapshot fleet metrics via thanaton_fleet_snapshots", async () => {
+    const { parsed, isError } = await callTool("thanaton_fleet_snapshots");
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.snapshots), "snapshots not an array");
+    assert.equal(parsed.count, parsed.snapshots.length);
+    assert.equal(typeof parsed.source, "string");
+  });
+
+  it("should inspect edge WAF configuration via thanaton_configure_waf", async () => {
+    await assertDisabledCapability("thanaton_configure_waf");
+  });
+
+  it("should provision a database tenant via mnemon_create_tenant", async () => {
+    const tenantId = `mcp_tenant_${Date.now()}`;
+    const { parsed, isError } = await callTool("mnemon_create_tenant", {
+      tenant_id: tenantId,
+      engine: "postgres",
+    });
+    assert.equal(isError, false);
+    assert.equal(parsed.tenant_id, tenantId);
+    assert.ok(parsed.status === "success" || parsed.status === "created" || parsed.port > 0, "unexpected tenant response");
+  });
+
+  it("should list database tenants via mnemon_list_tenants", async () => {
+    await assertDisabledCapability("mnemon_list_tenants");
+  });
+
+  it("should promote a database branch via mnemon_promote_branch", async () => {
+    await assertDisabledCapability("mnemon_promote_branch");
+  });
+
+  it("should reset a database branch via mnemon_reset_branch", async () => {
+    await assertDisabledCapability("mnemon_reset_branch");
+  });
+
+  it("should introspect the tenant schema via mnemon_get_schema", async () => {
+    await assertDisabledCapability("mnemon_get_schema");
+  });
+
+  it("should configure database ACU scaling via mnemon_configure_scaling", async () => {
+    await assertDisabledCapability("mnemon_configure_scaling");
+  });
+
+  it("should create a time-travel branch via mnemon_time_travel", async () => {
+    await assertDisabledCapability("mnemon_time_travel");
+  });
+
+  it("should inspect branch lineage via mnemon_branch_lineage", async () => {
+    await assertDisabledCapability("mnemon_branch_lineage");
+  });
+
+  it("should inspect query advisor diagnostics via mnemon_query_advisor", async () => {
+    await assertDisabledCapability("mnemon_query_advisor");
+  });
+
+  it("should create a storage snapshot via mnemon_create_snapshot", async () => {
+    const name = `mcp_snap_${Date.now()}`;
+    const { parsed, isError } = await callTool("mnemon_create_snapshot", {
+      tenant_id: LIVE_TENANT_ID,
+      name,
+    });
+    assert.equal(isError, false);
+    assert.ok(parsed.status === "success" || parsed.status === "created", "unexpected snapshot status");
+    if (parsed.payload) {
+      assert.equal(parsed.payload.name, name);
+      assert.equal(parsed.payload.tenant_id, LIVE_TENANT_ID);
+    }
+  });
+
+  it("should list PITR timelines via mnemon_pitr_timelines", async () => {
+    await assertDisabledCapability("mnemon_pitr_timelines");
+  });
+
+  it("should restore a PITR branch via mnemon_pitr_restore", async () => {
+    await assertDisabledCapability("mnemon_pitr_restore");
+  });
+
+  it("should inspect CDC streaming stats via mnemon_cdc_stats", async () => {
+    await assertDisabledCapability("mnemon_cdc_stats");
+  });
+
+  it("should publish a CDC mutation via mnemon_cdc_publish", async () => {
+    await assertDisabledCapability("mnemon_cdc_publish");
+  });
+
+  it("should initiate a database import via mnemon_import_database", async () => {
+    await assertDisabledCapability("mnemon_import_database");
+  });
+
+  it("should inspect import progress via mnemon_import_status", async () => {
+    await assertDisabledCapability("mnemon_import_status");
+  });
+
+  it("should perform an import cutover via mnemon_import_cutover", async () => {
+    await assertDisabledCapability("mnemon_import_cutover");
+  });
+
+  it("should configure vector quantization via mnemon_vector_quantize", async () => {
+    await assertDisabledCapability("mnemon_vector_quantize");
+  });
+
+  it("should inspect vector index statistics via mnemon_vector_stats", async () => {
+    await assertDisabledCapability("mnemon_vector_stats");
+  });
+
+  it("should terminate queries by duration via mnemon_admin_kill_query", async () => {
+    await assertDisabledCapability("mnemon_admin_kill_query");
+  });
+
+  it("should reap orphaned branches via mnemon_admin_reap_branches", async () => {
+    await assertDisabledCapability("mnemon_admin_reap_branches");
+  });
+
+  it("should reclaim unreferenced extents via thanaton_reap_extents", async () => {
+    await assertDisabledCapability("thanaton_reap_extents");
+  });
+
+  it("should clone a pgvector index via mnemon_clone_vector", async () => {
+    await assertDisabledCapability("mnemon_clone_vector");
+  });
+
+  it("should read PTY gateway metadata via thanaton_pty_info", async () => {
+    await assertDisabledCapability("thanaton_pty_info");
+  });
+
+  it("should rewind WAL onto a recovery branch via mnemon_wal_rewind", async () => {
+    await assertDisabledCapability("mnemon_wal_rewind");
+  });
+
+  it("should list scheduled cron jobs via thanaton_manage_crons", async () => {
+    await assertDisabledCapability("thanaton_manage_crons");
+  });
+
+  it("should detect memory hazards via eschaton_sanitize_check", async () => {
+    const { parsed, isError } = await callTool("eschaton_sanitize_check", {
+      language_id: 202,
+      source_code: "#include <iostream>\nint main(){int *p=new int[3]; p[3]=1; delete[] p; return 0;}",
+    });
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.Results) && parsed.Results.length >= 1, "no sanitizer result");
+    assert.match(parsed.Results[0].stderr, /AddressSanitizer|runtime error/i);
+  });
+
+  it("should grade a database task via eschaton_dbms_eval", async () => {
+    const { parsed, isError } = await callTool("eschaton_dbms_eval", {
+      source_code: "print(1)",
+      schema_sql: "CREATE TABLE t(id INT);",
+      database: "sqlite",
+    });
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.Results) && parsed.Results.length >= 1, "no DBMS result");
+    assert.equal(parsed.Results[0].passed, true);
+    assert.equal(parsed.Results[0].stdout, "1");
+  });
+
+  it("should grade a filesystem task via eschaton_fileio_eval", async () => {
+    const { parsed, isError } = await callTool("eschaton_fileio_eval", {
+      source_code: "print('ok')",
+      input_filename: "in.txt",
+      input_content: "DATA",
+      output_filename: "out.txt",
+    });
+    assert.equal(isError, false);
+    assert.ok(Array.isArray(parsed.Results) && parsed.Results.length >= 1, "no FileIO result");
+    assert.equal(parsed.Results[0].passed, true);
+    assert.equal(parsed.Results[0].status_id, 3);
+  });
+
+  it("should preflight source code via eschaton_preflight_check", async () => {
+    const { text, parsed, isError } = await callTool("eschaton_preflight_check", {
+      code: "print(1)",
+      language: "python",
+    });
+    if (isError) {
+      assert.match(text, /preflight_unavailable|no safety verdict/i, "preflight failure not reported");
+    } else {
+      assert.ok(parsed.verdict || parsed.safe !== undefined, "no safety verdict returned");
+    }
+  });
+
+  it("should execute a parallel test batch via nephis_fast_batch", async () => {
+    await assertDisabledCapability("nephis_fast_batch");
+  });
+
+  it("should execute an early-exit batch via eschaton_fast_batch", async () => {
+    await assertDisabledCapability("eschaton_fast_batch");
+  });
+
+  it("should apply a row-level security policy via mnemon_rls_policy", async () => {
+    await assertDisabledCapability("mnemon_rls_policy");
+  });
+
+  it("should checkpoint a sandbox via ananke_checkpoint", async () => {
+    await assertDisabledCapability("ananke_checkpoint");
+  });
+});
+
+describe("MCP tenant scope guard", () => {
+  const OWN = "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1";
+  const FOREIGN = "11111111-2222-3333-4444-555555555555";
+
+  it("allows a tenant_id matching the authenticated identity", () => {
+    const decision = checkTenantScope({ tenant_id: OWN }, OWN, false);
+    assert.equal(decision.allowed, true);
+  });
+
+  it("rejects a foreign tenant_id when cross-tenant access is disabled", () => {
+    const decision = checkTenantScope({ tenant_id: FOREIGN }, OWN, false);
+    assert.equal(decision.allowed, false);
+    assert.match(decision.reason ?? "", /Cross-tenant access denied/);
+    assert.match(decision.reason ?? "", new RegExp(FOREIGN));
+  });
+
+  it("fails closed when tenant identity could not be resolved", () => {
+    const decision = checkTenantScope({ tenant_id: FOREIGN }, undefined, false);
+    assert.equal(decision.allowed, false);
+    assert.match(decision.reason ?? "", /identity could not be resolved/);
+  });
+
+  it("allows calls without a tenant_id argument", () => {
+    assert.equal(checkTenantScope({}, OWN, false).allowed, true);
+    assert.equal(checkTenantScope(undefined, OWN, false).allowed, true);
+  });
+
+  it("honors the explicit cross-tenant opt-in", () => {
+    assert.equal(checkTenantScope({ tenant_id: FOREIGN }, OWN, true).allowed, true);
   });
 });

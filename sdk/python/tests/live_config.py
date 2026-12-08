@@ -3,12 +3,23 @@ import json
 import ssl
 import urllib.request
 
-try:
-    _DEFAULT_SSL_CTX = ssl._create_unverified_context()
-except Exception:
-    _DEFAULT_SSL_CTX = ssl.create_default_context()
-    _DEFAULT_SSL_CTX.check_hostname = False
-    _DEFAULT_SSL_CTX.verify_mode = ssl.CERT_NONE
+_BUNDLE_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "configs", "tls", "nephis-ca-bundle.pem")
+)
+os.environ.setdefault("NEPHIS_CA_BUNDLE", _BUNDLE_PATH)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
 
 DEV_SESSION_URL = "https://nephis.theeducode.com/v1/auth/developer-session"
 THANATON_URL = os.environ.get("THANATON_API_URL", "https://nephis.theeducode.com")

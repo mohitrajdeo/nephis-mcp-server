@@ -1,6 +1,6 @@
 """
-Eschaton Python SDK: Sub-38ms Untrusted Code Execution, In-Memory AST Safety,
-and 10 Evaluation Suites for Competitive Programming, AI Agents, and Educational Platforms.
+Eschaton Python SDK: Untrusted Code Execution, In-Memory AST Safety, and
+Evaluation Suites for Competitive Programming, AI Agents, and Educational Platforms.
 """
 
 import json
@@ -10,14 +10,19 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
-try:
-    _DEFAULT_SSL_CTX = ssl._create_unverified_context()
-except Exception:
-    _DEFAULT_SSL_CTX = ssl.create_default_context()
-    _DEFAULT_SSL_CTX.check_hostname = False
-    _DEFAULT_SSL_CTX.verify_mode = ssl.CERT_NONE
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
 
 
 class EschatonError(Exception):
@@ -28,14 +33,59 @@ class EschatonError(Exception):
         self.response_body = response_body
 
 
+_LANGUAGE_ALIASES: Dict[str, int] = {
+    "c": 201,
+    "cpp": 202,
+    "c++": 202,
+    "python": 204,
+    "python3": 204,
+    "py": 204,
+    "java": 205,
+    "javascript": 63,
+    "js": 63,
+    "node": 63,
+    "nodejs": 63,
+    "go": 60,
+    "golang": 60,
+    "rust": 73,
+    "rs": 73,
+    "bash": 46,
+    "sh": 46,
+    "shell": 46,
+}
+
+
+def _resolve_language_id(language_id: Union[int, str]) -> int:
+    if isinstance(language_id, bool):
+        raise ValueError("language_id must be a positive integer or known language name, not bool")
+    if isinstance(language_id, int):
+        if language_id <= 0:
+            raise ValueError(f"language_id must be a positive integer, got {language_id}")
+        return language_id
+    if isinstance(language_id, str):
+        cleaned = language_id.strip().lower()
+        if cleaned.isdigit():
+            val = int(cleaned)
+            if val <= 0:
+                raise ValueError(f"language_id must be a positive integer, got {language_id}")
+            return val
+        if cleaned in _LANGUAGE_ALIASES:
+            return _LANGUAGE_ALIASES[cleaned]
+        raise ValueError(
+            f"Unsupported language_id {language_id!r}. Pass an integer ID (e.g. 204 for Python) "
+            f"or one of: {', '.join(sorted(_LANGUAGE_ALIASES))}"
+        )
+    raise ValueError(f"language_id must be int or str, got {type(language_id).__name__}")
+
+
 class EschatonClient:
     """Dedicated high-throughput code execution and assessment client.
     
     Provides direct access to:
-      - Sub-38ms synchronous code execution across 60+ compilers
-      - 10 architectural evaluation suites (Omni, Apex, Void, Complexity, Sanitizer, etc.)
-      - AST preflight safety analysis (<50µs)
-      - Ephemeral DBMS schema injection and custom competitive programming checkers
+      - synchronous code execution through the provider's available compilers
+      - evaluation suites (Apex, Void, Complexity, Sanitizer, etc.)
+      - AST preflight safety analysis through the provider API
+      - ephemeral DBMS schema injection and custom competitive programming checkers
     """
 
     def __init__(
@@ -98,20 +148,19 @@ class EschatonClient:
     def execute(
         self,
         source_code: str,
-        language_id: int = 71,
+        language_id: Union[int, str] = 71,
         stdin: str = "",
         expected_output: Optional[str] = None,
-        suite: str = "Apex",  # Omni is deprecated/degraded; default to Apex
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Execute a single code submission synchronously in <38ms."""
+        """Execute a single code submission synchronously via the default suite."""
+        resolved_lang_id = _resolve_language_id(language_id)
         tc = {"id": 1, "stdin": stdin}
         if expected_output is not None:
             tc["expected_output"] = expected_output
         return self.execute_suite(
             source_code=source_code,
-            language_id=language_id,
-            suite=suite,
+            language_id=resolved_lang_id,
             test_cases=[tc],
             idempotency_key=idempotency_key,
         )
@@ -119,21 +168,23 @@ class EschatonClient:
     def execute_suite(
         self,
         source_code: str,
-        language_id: int = 71,
-        suite: str = "Apex",  # Omni is deprecated/degraded; default to Apex
+        language_id: Union[int, str] = 71,
+        suite: str = "Apex",
         test_cases: Optional[List[Dict[str, Any]]] = None,
         database: Optional[str] = None,
         checker_code: Optional[str] = None,
-        checker_language_id: Optional[int] = None,
+        checker_language_id: Optional[Union[int, str]] = None,
         verbose: Optional[bool] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dispatch submission against any of the Eschaton assessment suites:
-        Apex (default, multi-core cgroups v2), Void (sub-4ms in-memory microkernel), Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge.
-        Note: Omni suite is deprecated/degraded due to single-case EOF pipe termination.
+        Apex (default), Void, Complexity, Sanitizer, MemoryProfile, FileIO,
+        DBMS, SpecialJudge. The suite is sent to the provider; no latency is
+        assumed by this client.
         """
+        resolved_lang_id = _resolve_language_id(language_id)
         payload: Dict[str, Any] = {
-            "language_id": language_id,
+            "language_id": resolved_lang_id,
             "source_code": source_code,
             "suite": suite,
             "test_cases": test_cases or [{"id": 1, "stdin": "", "expected_output": ""}],
@@ -142,7 +193,11 @@ class EschatonClient:
             payload["database"] = database
         if checker_code:
             payload["checker_code"] = checker_code
-            payload["checker_language_id"] = checker_language_id or language_id
+            payload["checker_language_id"] = (
+                _resolve_language_id(checker_language_id)
+                if checker_language_id is not None
+                else resolved_lang_id
+            )
         if verbose is not None:
             payload["verbose"] = verbose
         return self._request("POST", "/v1/execute", body=payload, idempotency_key=idempotency_key)
@@ -151,7 +206,6 @@ class EschatonClient:
         self,
         source_code: str,
         tests: List[Dict[str, Any]],
-        suite: str = "Apex",  # Omni is deprecated/degraded; default to Apex
         language_id: int = 54,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -159,7 +213,6 @@ class EschatonClient:
         return self.execute_suite(
             source_code=source_code,
             language_id=language_id,
-            suite=suite,
             test_cases=tests,
             idempotency_key=idempotency_key,
         )
@@ -184,7 +237,7 @@ class EschatonClient:
         language_id: int = 202,
         stdin: str = "",
     ) -> Dict[str, Any]:
-        """Sub-20ms AddressSanitizer (ASan) + UBSan memory safety & leak audit."""
+        """AddressSanitizer (ASan) + UBSan memory safety and leak audit."""
         return self.execute_suite(
             source_code=source_code,
             language_id=language_id,
@@ -208,10 +261,10 @@ class EschatonClient:
                 "conn = sqlite3.connect(':memory:')\n"
                 f"schema = {schema_sql!r}\n"
                 "if schema:\n"
-                "    conn.executescript(schema)\n"
+                " conn.executescript(schema)\n"
                 f"query = {source_code!r}\n"
                 "for row in conn.execute(query):\n"
-                "    print('|'.join(str(c) for c in row))\n"
+                " print('|'.join(str(c) for c in row))\n"
             )
         else:
             actual_source = source_code
@@ -227,15 +280,21 @@ class EschatonClient:
             "test_cases": [tc],
         }
         res = self._request("POST", "/v1/execute", body=payload, idempotency_key=None)
-        # Normalize if gateway returns top-level execution result or Results array
+        # Normalize only the envelope shape. Never derive a pass verdict from
+        # exit_code alone, and never claim the schema was applied unless the
+        # engine actually reported it.
         if "Results" not in res and "stdout" in res:
+            status = res.get("status")
+            authoritative_pass = res.get("passed")
+            if authoritative_pass is None and isinstance(status, dict):
+                authoritative_pass = status.get("id") == 3
             res["Results"] = [{
                 "test_case_id": 1,
-                "passed": res.get("exit_code", 1) == 0,
+                "passed": authoritative_pass,
                 "stdout": res.get("stdout", ""),
                 "stderr": res.get("stderr", ""),
                 "time": res.get("time", 0),
-                "schema_applied": True,
+                "schema_applied": res.get("schema_applied"),
             }]
         return res
 
@@ -292,9 +351,86 @@ class EschatonClient:
             return self._request("GET", "/languages")
 
     def preflight_check(self, source_code: str, language_id: int = 71) -> Dict[str, Any]:
-        """Execute sub-50µs in-memory AST syntax safety verification."""
+        """Ask the gateway whether source can run in an Eschaton in-process suite."""
         payload = {"source_code": source_code, "language_id": language_id}
         return self._request("POST", "/v1/execute/preflight", body=payload)
+
+    def execute_routed(
+        self,
+        source_code: str,
+        language_id: int = 71,
+        suite: str = "Apex",
+        test_cases: Optional[List[Dict[str, Any]]] = None,
+        db_backend: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        sql: Optional[str] = None,
+        thanaton_client: Any = None,
+        mnemon_client: Any = None,
+    ) -> Dict[str, Any]:
+        """Execute with the Eschaton/Thanaton/Mnemon routing contract.
+
+        Safe source stays in Eschaton. OS-level source rejected by preflight is
+        sent to an ephemeral Thanaton microVM. DBMS work with db_backend="mnemon"
+        is sent to a real Mnemon tenant database.
+        """
+        verdict = self.preflight_check(source_code, language_id=language_id)
+        if not isinstance(verdict, dict):
+            raise EschatonError("preflight returned a non-object verdict")
+
+        if not verdict.get("allowed", False):
+            backend = verdict.get("recommended_backend", "thanaton_microvm")
+            if backend != "thanaton_microvm":
+                raise EschatonError(f"unsupported routing backend {backend!r}")
+            if thanaton_client is None:
+                from thanaton.client import Client as ThanatonClient
+
+                thanaton_client = ThanatonClient(api_key=self.api_key)
+            result = thanaton_client.run_code(source_code, language=self._thanaton_language(language_id))
+            return {
+                "routed_to": "thanaton_microvm",
+                "preflight": verdict,
+                "result": self._route_result(result),
+            }
+
+        if suite.lower() == "dbms" and (db_backend or "").lower() == "mnemon":
+            if not tenant_id:
+                raise EschatonError("tenant_id is required when db_backend='mnemon'")
+            if mnemon_client is None:
+                from mnemon.client import MnemonClient
+
+                mnemon_client = MnemonClient(api_key=self.api_key)
+            result = mnemon_client.query(tenant_id, sql or source_code)
+            return {
+                "routed_to": "mnemon",
+                "preflight": verdict,
+                "result": self._route_result(result),
+            }
+
+        result = self.execute_suite(
+            source_code=source_code,
+            language_id=language_id,
+            suite=suite,
+            test_cases=test_cases,
+        )
+        return {"routed_to": "eschaton", "preflight": verdict, "result": result}
+
+    @staticmethod
+    def _thanaton_language(language_id: int) -> str:
+        return {
+            50: "c", 201: "c", 221: "c",
+            54: "cpp", 202: "cpp", 222: "cpp",
+            71: "python", 204: "python",
+            205: "java", 214: "java", 218: "java",
+            206: "javascript", 207: "javascript",
+            209: "go", 210: "rust", 208: "csharp",
+            211: "php", 216: "ruby", 212: "bash",
+        }.get(language_id, "python")
+
+    @staticmethod
+    def _route_result(result: Any) -> Any:
+        if hasattr(result, "__dict__"):
+            return vars(result)
+        return result
 
     def get_quota(self) -> Dict[str, Any]:
         """Inspect active key quota, rate limits, and remaining balance."""

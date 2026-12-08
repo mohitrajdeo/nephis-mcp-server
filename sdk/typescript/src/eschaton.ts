@@ -2,9 +2,9 @@
  * Eschaton TypeScript SDK - High-Throughput Stateless Code Execution & Assessment Client
  *
  * Provides native bindings for:
- *  - Sub-38ms synchronous untrusted code execution across 60+ compilers
- *  - 10 architectural evaluation suites (Omni, Apex, Void, Complexity, Sanitizer, etc.)
- *  - AST preflight safety checks (<50µs)
+ *  - synchronous untrusted code execution across 60+ compilers
+ *  - 10 architectural evaluation suites (Apex, Void, Complexity, Sanitizer, etc.)
+ *  - AST preflight safety checks ()
  *  - Parallel batch testing matrices and custom competitive programming checkers
  */
 
@@ -32,6 +32,24 @@ export interface EschatonClientOptions {
   baseUrl?: string;
   apiKey?: string;
   timeoutMs?: number;
+}
+
+export interface RoutedExecutionOptions {
+  sourceCode: string;
+  languageId?: number;
+  suite?: string;
+  testCases?: TestCaseSpec[];
+  dbBackend?: string;
+  tenantId?: string;
+  sql?: string;
+  thanatonClient?: { runCode(options: { code: string; language: string }): Promise<any> };
+  mnemonClient?: { query(tenantId: string, sql: string): Promise<any> };
+}
+
+export interface RoutedExecutionResult {
+  routedTo: "eschaton" | "thanaton_microvm" | "mnemon";
+  preflight: any;
+  result: any;
 }
 
 export class EschatonError extends Error {
@@ -126,7 +144,7 @@ export class EschatonClient {
   }
 
   /**
-   * Run a single code execution synchronously in <38ms.
+   * Run a single code execution synchronously in .
    */
   async execute(params: {
     sourceCode?: string;
@@ -158,8 +176,7 @@ export class EschatonClient {
 
   /**
    * Dispatch against any of Eschaton's assessment suites:
-   * Apex (hard-isolated multi-core, default), Void (sub-4ms in-memory microkernel),
-   * Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge. (Omni is deprecated).
+   * Apex (hard-isolated multi-core, default), Void ( in-memory microkernel),
    */
   async executeSuite(params: ExecuteSuiteOptions & { source_code?: string; language_id?: number; test_cases?: TestCaseSpec[] }): Promise<ExecuteSuiteResult> {
     const resolvedCode = params.sourceCode || params.source_code || "";
@@ -214,7 +231,7 @@ export class EschatonClient {
   }
 
   /**
-   * Sub-20ms AddressSanitizer (ASan) + UBSan memory safety audit.
+   * AddressSanitizer (ASan) + UBSan memory safety audit.
    */
   async sanitizeCheck(params: SanitizeCheckOptions): Promise<SanitizeCheckResult> {
     const payload = {
@@ -301,10 +318,71 @@ export class EschatonClient {
   }
 
   /**
-   * Execute sub-50µs in-memory AST syntax safety verification.
+   * Execute in-memory AST syntax safety verification.
    */
   async preflightCheck(sourceCode: string, languageId: number = 71): Promise<any> {
     return this.request("POST", "/v1/execute/preflight", { source_code: sourceCode, language_id: languageId });
+  }
+
+  /**
+   * Execute with the Eschaton/Thanaton/Mnemon routing contract:
+   * safe source stays in-process, OS-level source goes to a Thanaton microVM,
+   * and DBMS work with dbBackend="mnemon" goes to a real Mnemon database.
+   */
+  async executeRouted(params: RoutedExecutionOptions): Promise<RoutedExecutionResult> {
+    const languageId = params.languageId ?? 71;
+    const verdict = await this.preflightCheck(params.sourceCode, languageId);
+
+    if (!verdict || verdict.allowed === false || verdict.verdict === "blocked") {
+      const backend = verdict?.recommended_backend ?? "thanaton_microvm";
+      if (backend !== "thanaton_microvm") {
+        throw new EschatonError(`unsupported routing backend ${backend}`);
+      }
+      let thanaton = params.thanatonClient;
+      if (!thanaton) {
+        const { ThanatonClient } = await import("./client.js");
+        thanaton = new ThanatonClient({ apiKey: this.apiKey });
+      }
+      const result = await thanaton.runCode({
+        code: params.sourceCode,
+        language: this.thThanatonLanguage(languageId),
+      });
+      return { routedTo: "thanaton_microvm", preflight: verdict, result };
+    }
+
+    const suite = params.suite ?? "Apex";
+    if (suite.toLowerCase() === "dbms" && (params.dbBackend ?? "").toLowerCase() === "mnemon") {
+      if (!params.tenantId) {
+        throw new EschatonError("tenantId is required when dbBackend='mnemon'");
+      }
+      let mnemon = params.mnemonClient;
+      if (!mnemon) {
+        const { MnemonClient } = await import("./mnemon.js");
+        mnemon = new MnemonClient({ apiKey: this.apiKey });
+      }
+      const result = await mnemon.query(params.tenantId, params.sql ?? params.sourceCode);
+      return { routedTo: "mnemon", preflight: verdict, result };
+    }
+
+    const result = await this.executeSuite({
+      sourceCode: params.sourceCode,
+      languageId,
+      suite,
+      testCases: params.testCases,
+    });
+    return { routedTo: "eschaton", preflight: verdict, result };
+  }
+
+  private thThanatonLanguage(languageId: number): string {
+    return ({
+      50: "c", 201: "c", 221: "c",
+      54: "cpp", 202: "cpp", 222: "cpp",
+      71: "python", 204: "python",
+      205: "java", 214: "java", 218: "java",
+      206: "javascript", 207: "javascript",
+      209: "go", 210: "rust", 208: "csharp",
+      211: "php", 216: "ruby", 212: "bash",
+    } as Record<number, string>)[languageId] ?? "python";
   }
 
   /**

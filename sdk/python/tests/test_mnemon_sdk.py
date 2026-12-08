@@ -16,27 +16,13 @@ def test_mnemon_init():
     assert headers["X-API-Key"] == "nephis_live_test123"
 
 
-@patch("requests.post")
-def test_schema_diff(mock_post):
-    mock_resp = MagicMock()
-    mock_resp.ok = True
-    mock_resp.json.return_value = {
-        "diff": "ALTER TABLE users ADD COLUMN phone text;",
-        "migration_ddl": "ALTER TABLE users ADD COLUMN phone text;",
-    }
-    mock_post.return_value = mock_resp
-
+def test_schema_diff():
     client = MnemonClient(api_key="test-key")
-    res = client.schema_diff("tenant1", "feat_branch", parent_branch="main")
-
-    assert "ALTER TABLE" in res["diff"]
-    mock_post.assert_called_once()
-    args, kwargs = mock_post.call_args
-    assert "v1/projects/tenant1/branches/feat_branch/diff" in args[0]
-    assert kwargs["json"] == {}
+    with pytest.raises(MnemonException, match="not enabled"):
+        client.schema_diff("tenant1", "feat_branch", parent_branch="main")
 
 
-@patch("requests.post")
+@patch("mnemon.client._session.post")
 def test_reset_branch(mock_post):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -54,33 +40,19 @@ def test_reset_branch(mock_post):
     assert kwargs["json"] == {}
 
 
-@patch("requests.post")
-def test_time_travel(mock_post):
-    mock_resp = MagicMock()
-    mock_resp.ok = True
-    mock_resp.json.return_value = {
-        "status": "ok",
-        "branch_name": "backup_point",
-    }
-    mock_post.return_value = mock_resp
-
+def test_time_travel():
     client = MnemonClient(api_key="test-key")
-    res = client.time_travel("tenant1", "backup_point", "2026-11-13T10:00:00Z")
-
-    assert res["branch_name"] == "backup_point"
-    mock_post.assert_called_once()
-    args, kwargs = mock_post.call_args
-    assert "v1/projects/tenant1/branches/time-travel" in args[0]
-    assert kwargs["json"] == {"branch_name": "backup_point", "target_time": "2026-11-13T10:00:00Z"}
+    with pytest.raises(MnemonException, match="not enabled"):
+        client.time_travel("tenant1", "backup_point", "2026-11-13T10:00:00Z")
 
 
 def test_search_fails_explicitly_without_provider_endpoint():
     client = MnemonClient(api_key="test-key")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(MnemonException, match="not enabled"):
         client.search("tenant1", "documents", "test query", columns=["id", "title"])
 
 
-@patch("requests.put")
+@patch("mnemon.client._session.put")
 def test_storage_put(mock_put):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -96,7 +68,7 @@ def test_storage_put(mock_put):
     assert "storage/v1/tenant1/main/object/avatar.png" in args[0]
 
 
-@patch("requests.get")
+@patch("mnemon.client._session.get")
 def test_storage_get(mock_get):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -112,7 +84,7 @@ def test_storage_get(mock_get):
     assert "storage/v1/tenant1/main/object/avatar.png" in args[0]
 
 
-@patch("requests.get")
+@patch("mnemon.client._session.get")
 def test_rest_query(mock_get):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -129,8 +101,8 @@ def test_rest_query(mock_get):
     assert "rest/v1/tenant1/users" in args[0]
 
 
-@patch("requests.post")
-@patch("requests.get")
+@patch("mnemon.client._session.post")
+@patch("mnemon.client._session.get")
 def test_lethe_cdc(mock_get, mock_post):
     # Mock CDC publish
     mock_post_resp = MagicMock()
@@ -160,8 +132,8 @@ def test_lethe_cdc(mock_get, mock_post):
     assert stats["active_subscribers"] == 1
 
 
-@patch("requests.post")
-@patch("requests.get")
+@patch("mnemon.client._session.post")
+@patch("mnemon.client._session.get")
 def test_pitr_and_snapshots(mock_get, mock_post):
     client = MnemonClient(api_key="test-key")
 
@@ -193,19 +165,13 @@ def test_pitr_and_snapshots(mock_get, mock_post):
     tl = client.get_pitr_timelines("prj_1")
     assert tl["timeline"]["retention_days"] == 7
 
-    # 4. PITR Restore
-    mock_post_restore = MagicMock()
-    mock_post_restore.ok = True
-    mock_post_restore.json.return_value = {"status": "restored", "recovered_branch_id": "br_rec_1"}
-    mock_post.return_value = mock_post_restore
-
-    rec = client.restore_pitr("prj_1", "pitr_branch", 0x16B0000)
-    assert rec["status"] == "restored"
-    assert rec["recovered_branch_id"] == "br_rec_1"
+    # 4. PITR Restore (gated capability)
+    with pytest.raises(MnemonException, match="not enabled"):
+        client.restore_pitr("prj_1", "pitr_branch", 0x16B0000)
 
 
-@patch("requests.post")
-@patch("requests.get")
+@patch("mnemon.client._session.post")
+@patch("mnemon.client._session.get")
 def test_mnemon_admin_and_scaling(mock_get, mock_post):
     client = MnemonClient(api_url="http://localhost:9090", api_key="test-admin")
 
@@ -252,7 +218,7 @@ def test_mnemon_admin_and_scaling(mock_get, mock_post):
     assert "10.0.0.0/8" in res["ip_allowlist"]["allowed_ips"]
 
 
-@patch("requests.post")
+@patch("mnemon.client._session.post")
 def test_branch_database_uses_supported_project_route(mock_post):
     client = MnemonClient(api_url="http://localhost:9090", api_key="test-key")
     mock_post.return_value.ok = True
@@ -276,11 +242,11 @@ def test_branch_database_uses_supported_project_route(mock_post):
 
     with pytest.raises(NotImplementedError):
         client.branch_database(tenant_id="prj_1", new_branch="pii", mask_pii=True)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(MnemonException, match="not enabled"):
         client.merge_branch(tenant_id="prj_1", branch_id="feat")
 
 
-@patch("requests.post")
+@patch("mnemon.client._session.post")
 def test_query_uses_project_scoped_sql_route_and_rejects_fake_time_travel(mock_post):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -291,13 +257,13 @@ def test_query_uses_project_scoped_sql_route_and_rejects_fake_time_travel(mock_p
     assert result.output == '[{"answer":1}]'
     assert result.duration_ms == 2.0
     args, kwargs = mock_post.call_args
-    assert args[0] == "http://localhost:9090/v1/projects/prj_1/sql"
-    assert kwargs["json"] == {"query": "SELECT 1"}
+    assert args[0] == "http://localhost:9090/v1/tenants/sql"
+    assert kwargs["json"] == {"tenant_id": "prj_1", "query": "SELECT 1"}
     with pytest.raises(NotImplementedError):
         client.query("prj_1", "SELECT 1", as_of_lsn="0/1")
 
 
-@patch("requests.post")
+@patch("mnemon.client._session.post")
 def test_create_database_uses_project_route_without_invented_connection_string(mock_post):
     mock_resp = MagicMock()
     mock_resp.ok = True
@@ -307,8 +273,8 @@ def test_create_database_uses_project_route_without_invented_connection_string(m
     result = client.create_database("tenant_a")
     assert "connection_string" not in result
     args, kwargs = mock_post.call_args
-    assert args[0] == "http://localhost:9090/v1/projects"
-    assert kwargs["json"] == {"name": "tenant_a", "tenant_id": "tenant_a", "region": "us-east-1"}
+    assert args[0] == "http://localhost:9090/v1/tenants/provision"
+    assert kwargs["json"] == {"tenant_id": "tenant_a", "engine": "postgres", "memory_mb": 512, "vcpus": 2}
 
 
 def test_live_tenant_database_listing():

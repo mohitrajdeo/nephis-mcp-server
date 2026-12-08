@@ -206,38 +206,6 @@ export interface WALRewindResult {
   message: string;
 }
 
-export interface MultiverseTimeline {
-  branch_id: number;
-  scenario: string;
-  seed: number;
-  passed: boolean;
-  split_brain_risk: boolean;
-  duration_ms: number;
-  report?: {
-    total_packets: number;
-    dropped_packets: number;
-    delayed_packets: number;
-    split_brain_risk: boolean;
-  };
-}
-
-export interface MultiverseForkResult {
-  total_timelines: number;
-  passed_count: number;
-  failed_count: number;
-  fork_latency_ms: number;
-  master_seed: number;
-  branches: MultiverseTimeline[];
-}
-
-export interface VirtualClockStatus {
-  current_ticks: number;
-  drift_ns: number;
-  virtual_epoch: string;
-  master_seed: number;
-  tick_latency_ns: number;
-}
-
 export interface TwoPhasePromoteResult {
   status: "COMMITTED" | "ABORTED";
   promoted_branch_id: string;
@@ -296,10 +264,10 @@ export interface ExecuteSuiteOptions {
   sourceCode: string;
   languageId?: number;
   /**
-   * Execution suite. Note: "Omni" is deprecated/degraded.
-   * Prefer "Apex" (hard-isolated multi-core) or "Void" (sub-4ms in-memory microkernel).
+   * Execution suite. Note: "Apex" is deprecated/degraded.
+   * Prefer "Apex" (hard-isolated multi-core) or "Void" ( in-memory microkernel).
    */
-  suite?: "Apex" | "Void" | "Complexity" | "Sanitizer" | "MemoryProfile" | "FileIO" | "DBMS" | "SpecialJudge" | "Omni" | string;
+  suite?: "Apex" | "Void" | "Complexity" | "Sanitizer" | "MemoryProfile" | "FileIO" | "DBMS" | "SpecialJudge" | string;
   testCases?: TestCaseSpec[];
   /** Supported database engines: postgres, mysql, mariadb, mongodb, redis, sqlite, qdrant */
   database?: DatabaseEngine;
@@ -436,8 +404,8 @@ export interface SpecialJudgeResult {
 export interface BatchExecuteOptions {
   sourceCode: string;
   tests: TestCaseSpec[];
-  /** Execution suite: defaults to "Apex". "Omni" is deprecated. */
-  suite?: "Apex" | "Void" | "Omni" | string;
+  /** Execution suite: defaults to "Apex". "Apex" is deprecated. */
+  suite?: "Apex" | "Void" | string;
   languageId?: number;
   idempotencyKey?: string;
 }
@@ -445,35 +413,6 @@ export interface BatchExecuteOptions {
 export interface BatchExecuteResult {
   Results: TestCaseResult[];
   Error?: string;
-}
-
-// -------------------------------------------------------------
-// Live Socket & MicroVM Migration Types (Acheron / sockmig)
-// -------------------------------------------------------------
-
-export interface LiveMigrateOptions {
-  /** Target node IP or hostname to migrate the process/socket to */
-  targetNode: string;
-  /** Source node IP or hostname (defaults to local / current node) */
-  sourceNode?: string;
-  /** Process ID of the guest or workload to migrate */
-  pid: number;
-  /** Specific socket file descriptor to checkpoint and hand over (optional) */
-  socketFd?: number;
-  /** Dry-run inspection without cutting over active connections */
-  dryRun?: boolean;
-}
-
-export interface LiveMigrateResult {
-  success: boolean;
-  status: string;
-  duration_ms: number;
-  source_node: string;
-  target_node: string;
-  pid: number;
-  socket_fd?: number;
-  bytes_transferred?: number;
-  error?: string;
 }
 
 // -------------------------------------------------------------
@@ -662,12 +601,26 @@ export interface ProjectMetricsResult {
 export interface SandboxTelemetryResult {
   sandbox_id: string;
   tenant_id: string;
-  status: string;
-  timings?: {
-    stage_us: number;
-    boot_us: number;
-    exec_us: number;
+  source: string;
+  observed_events: number;
+  status: string | null;
+  timings: {
+    stage_us: number | null;
+    boot_us: number | null;
+    init_us: number | null;
+    exec_us: number | null;
+    flush_us: number | null;
+    total_duration_us: number | null;
   };
+  timings_source: string;
+  compute: {
+    vcpu_cores_allocated: number;
+    max_memory_mb: number;
+    peak_memory_mb: number | null;
+    io_read_bytes: number | null;
+    io_write_bytes: number | null;
+  };
+  quota_source: string;
   cpu_percent?: number;
   rss_bytes?: number;
   network_rx_bytes?: number;
@@ -683,4 +636,150 @@ export interface ClusterMetricsResult {
   pps: number;
   active_sandboxes: number;
   engine_score: number;
+}
+
+// ============================================================================
+// Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Node Mesh
+// ============================================================================
+
+export type RuntimeProfileMode = "warm_pool" | "elastic";
+
+export interface PrewarmCohortOptions {
+  cohortId?: string;
+  name?: string;
+  count: number;
+  template?: string;
+  runtime?: string;
+  dbEngine?: string;
+  profile?: RuntimeProfileMode;
+  externalIds?: string[];
+  webhookUrl?: string;
+  webhookSecret?: string;
+  idempotencyKey?: string;
+}
+
+export interface CohortSlot {
+  slot_id: string;
+  index: number;
+  external_id?: string;
+  sandbox_id?: string;
+  slug: string;
+  thanaton_node?: string;
+  preview_url?: string;
+  preview_token?: string;
+  branch_id?: string;
+  db_engine?: string;
+  mnemon_node?: string;
+  db_uri?: string;
+  state: string;
+  error?: string;
+}
+
+export interface CohortRecord {
+  cohort_id: string;
+  tenant_id: string;
+  name: string;
+  profile: string;
+  template: string;
+  runtime: string;
+  db_engine?: string;
+  count: number;
+  ready_count: number;
+  failed_count: number;
+  state: "PROVISIONING" | "READY" | "DEGRADED" | "TORN_DOWN" | string;
+  created_at: string;
+  slots: CohortSlot[];
+}
+
+export interface CohortFleetSlot extends CohortSlot {
+  live_metrics: Record<string, any> | null;
+}
+
+export interface CohortFleetResult {
+  cohort_id: string;
+  profile: string;
+  state: string;
+  slots: CohortFleetSlot[];
+}
+
+export interface CohortTeardownResult {
+  cohort_id: string;
+  state: string;
+  errors?: string[] | null;
+}
+
+export interface SubmitJobOptions {
+  cohortId?: string;
+  externalId?: string;
+  kind?: "code" | "dbms" | "api";
+  targetUrl?: string;
+  payload?: any;
+  webhookUrl?: string;
+  webhookSecret?: string;
+  idempotencyKey?: string;
+}
+
+export interface SubmitJobResult {
+  job_id: string;
+  status: string;
+}
+
+export interface GradingJob {
+  job_id: string;
+  tenant_id?: string;
+  cohort_id?: string;
+  external_id?: string;
+  kind: string;
+  status: "QUEUED" | "RUNNING" | "PASSED" | "FAILED" | string;
+  target_url?: string;
+  payload?: any;
+  stdout?: string;
+  stderr?: string;
+  exit_code: number;
+  duration_ms: number;
+  score: number;
+  error?: string;
+  created_at: string;
+  started_at?: string;
+  completed_at?: string;
+}
+
+export interface JobsLeaderboardResult {
+  cohort_id: string;
+  total: number;
+  leaderboard: GradingJob[];
+}
+
+export interface RuntimeProfile {
+  profile: RuntimeProfileMode | string;
+  idle_sleep_sec: number;
+  lock_packages: boolean;
+  grading_queue?: boolean;
+  updated_at?: string;
+}
+
+export interface SetRuntimeProfileResult {
+  profile: RuntimeProfile;
+  cohort_id?: string;
+  node_results: Array<Record<string, any>>;
+}
+
+export interface MeshNode {
+  node_id: string;
+  kind: "thanaton" | "mnemon" | "eschaton" | string;
+  vcn_addr: string;
+  free_ram_mb?: number;
+  active_slots?: number;
+  cpu_pct?: number;
+  last_seen?: string;
+}
+
+export interface SlotLiveMetricsResult {
+  project_id?: string;
+  pid?: number;
+  state: string;
+  pss_bytes?: number;
+  pss_mb?: number;
+  cpu_pct?: number;
+  [key: string]: any;
 }

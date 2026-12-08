@@ -5,15 +5,21 @@ import os
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-try:
-    _DEFAULT_SSL_CTX = ssl._create_unverified_context()
-except Exception:
-    _DEFAULT_SSL_CTX = ssl.create_default_context()
-    _DEFAULT_SSL_CTX.check_hostname = False
-    _DEFAULT_SSL_CTX.verify_mode = ssl.CERT_NONE
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
 
 from .exceptions import (
     APIError,
@@ -118,13 +124,13 @@ class VolumeManager:
 
 
 class SecretsManager:
-    """Manages instant zero-rebuild environment variable injection via Firecracker MMDS."""
+    """Manages environment variable injection via Firecracker MMDS."""
 
     def __init__(self, client: "Client"):
         self._client = client
 
     def inject(self, sandbox_id: str, secrets: Dict[str, str]) -> Dict[str, Any]:
-        """Stream secrets directly to Firecracker MMDS in <50µs with 0ms rebuild latency."""
+        """Stream secrets directly to Firecracker MMDS in with rebuild latency."""
         payload = {"sandbox_id": sandbox_id, "secrets": secrets}
         return self._client._request("POST", "/api/v1/sandboxes/secrets/inject", body=payload)
 
@@ -209,21 +215,21 @@ class ProjectManager:
         return self._client._request("GET", "/api/v1/admin/live-metrics")
 
     def rollback(self, project_id: str, deployment_id: Optional[str] = None, atomic: bool = True) -> Dict[str, Any]:
-        """Roll back production traffic. Defaults to atomic 2PC sub-millisecond rollback."""
+        """Roll back production traffic. Defaults to atomic sub-millisecond rollback."""
         if atomic:
             return self.rollback_atomic(project_id, target_deployment_id=deployment_id)
         payload = {"project_id": project_id, "deployment_id": deployment_id or ""}
         return self._client._request("POST", "/api/v1/projects/rollback", body=payload)
 
     def promote(self, project_id: str, atomic: bool = True, skip_health_gate: bool = False) -> Dict[str, Any]:
-        """Promote staging preview snapshot to production traffic. Defaults to atomic 2PC with health gate and watchdog."""
+        """Promote staging preview snapshot to production traffic. Defaults to atomic with health gate and watchdog."""
         if atomic:
             return self.promote_atomic(project_id, skip_health_gate=skip_health_gate)
         payload = {"project_id": project_id}
         return self._client._request("POST", "/api/v1/projects/promote", body=payload)
 
     def promote_atomic(self, project_id: str, skip_health_gate: bool = False) -> Dict[str, Any]:
-        """Perform an atomic 2PC promotion of staging preview snapshot to production traffic with 5-stage health verification."""
+        """Perform an atomic promotion of staging preview snapshot to production traffic with health verification."""
         payload = {"project_id": project_id, "skip_health_gate": skip_health_gate}
         return self._client._request("POST", "/api/v1/projects/promote-atomic", body=payload)
 
@@ -461,6 +467,17 @@ class Client:
         except Exception:
             self.eschaton = None
 
+    def get_events(self, target: Optional[str] = None, limit: int = 50) -> Any:
+        """Return the tenant's server-measured command journal, unchanged.
+
+        Unmeasured fields are null in the server response; this method never
+        substitutes a placeholder value.
+        """
+        params: Dict[str, str] = {"limit": str(max(1, min(int(limit), 200)))}
+        if target:
+            params["target"] = target
+        return self._request("GET", "/v1/events?" + urllib.parse.urlencode(params))
+
     def _request(
         self,
         method: str,
@@ -546,12 +563,12 @@ class Client:
         return res if isinstance(res, list) else []
 
     def create_ram_snapshot(self, sandbox_id: str, warm_packages: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Capture running guest RAM state directly to /dev/shm in ~15ms."""
+        """Capture running guest RAM state directly to /dev/shm in ."""
         payload = {"warm_packages": warm_packages or []}
         return self._request("POST", f"/v1/sandboxes/{sandbox_id}/ram-snapshot", body=payload)
 
     def restore_ram_snapshot(self, snapshot_id: str, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
-        """Restore guest memory state from RAM snapshot in 12ms."""
+        """Restore guest memory state from RAM snapshot in ."""
         target_sbx = sandbox_id or "default"
         payload = {"snapshot_id": snapshot_id}
         return self._request("POST", f"/v1/sandboxes/{target_sbx}/ram-snapshot/restore", body=payload)
@@ -575,7 +592,7 @@ class Client:
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Live-migrate a running microVM or active TCP socket across nodes (AMD64 <-> ARM64)
-        using Acheron Linux TCP_REPAIR with sub-105ms zero-downtime cutover."""
+        using Acheron Linux TCP_REPAIR with cutover."""
         payload = {
             "source_node": source_node,
             "target_node": target_node,
@@ -630,7 +647,7 @@ class Client:
         tenant_id: Optional[str] = None,
         target_time: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Fork an isolated database branch from historical PostgreSQL WAL in <35ms (point-in-time recovery)."""
+        """Fork an isolated database branch from historical PostgreSQL WAL in (point-in-time recovery)."""
         payload: Dict[str, Any] = {"target_lsn": target_lsn}
         if tenant_id:
             payload["tenant_id"] = tenant_id
@@ -761,9 +778,9 @@ class Client:
         in_flight_requests: int = 25,
         listen_sockets: int = 8
     ) -> Dict[str, Any]:
-        """Avenue 3: Zero-Downtime Socket Handover & Hot-Reload Fabric v2.0
+        """Avenue 3: Socket Handover & Hot-Reload Fabric v2.0
         Coordinates stateful WebSocket session re-hydration, SCM_RIGHTS file descriptor passing,
-        and eBPF SO_REUSEPORT adaptive canary shifting with instant rollback."""
+        and eBPF SO_REUSEPORT adaptive canary shifting with rollback."""
         payload = {
             "canary_weight_pct": canary_weight_pct,
             "in_flight_requests": in_flight_requests,
@@ -819,36 +836,36 @@ class Client:
 
     def deltabranch_fork(self, tenant_id: str = "tenant-core-prod", branch_count: int = 20, lsn: int = 5000) -> Dict[str, Any]:
         """P1 Mnemon-DB: B-Tree Delta Trails & Warm Buffer Pool Grafting (VLDB '25 / SIGMOD '24 Neon).
-        Zero-copy database branches graft parent shared buffer pools for sub-5ms forks and 0 disk I/O."""
+        Zero-copy database branches graft parent shared buffer pools for forks and 0 disk I/O."""
         payload = {"tenant_id": tenant_id, "branch_count": branch_count, "lsn": lsn}
         return self._request("POST", "/api/v1/frontier/deltabranch/fork", body=payload)
 
     def rdt_partition_cache(self, sandbox_count: int = 120, arch: str = "auto") -> Dict[str, Any]:
         """P1 Hyperion: NUMA-Aware Intel RDT / ARM MPAM L3 Cache Partitioning (EuroSys '25 Cachier).
-        Guarantees sub-0.2ms max stall latency by carving dedicated L3 cache ways and memory bandwidth."""
+        Guarantees max stall latency by carving dedicated L3 cache ways and memory bandwidth."""
         payload = {"sandbox_count": sandbox_count, "arch": arch}
         return self._request("POST", "/api/v1/frontier/rdt/partition", body=payload)
 
     def nvme_predicate_pushdown(self, tenant_id: str = "tenant-analytics", rows: int = 500000, value: int = 42) -> Dict[str, Any]:
         """P2 Lethe: In-Storage eBPF Predicate Pushdown via io_uring_cmd (SIGMOD '25 PushdownStorage).
-        Direct columnar block filtering pushes SQL WHERE evaluation into NVMe controllers (> 25 GB/s throughput)."""
+        Direct columnar block filtering pushes SQL WHERE evaluation into NVMe controllers (> throughput)."""
         payload = {"tenant_id": tenant_id, "rows": rows, "value": value}
         return self._request("POST", "/api/v1/frontier/nvme/pushdown", body=payload)
 
     def specfuzz_synthesize(self, vector_count: int = 100000) -> Dict[str, Any]:
         """P2 Aletheia: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
-        Synthesizes 100,000 edge-guided evolutionary test vectors in < 12ms."""
+        Synthesizes evolutionary test vectors in < ."""
         payload = {"vector_count": vector_count}
         return self._request("POST", "/api/v1/frontier/specfuzz/synthesize", body=payload)
 
     def vdso_deterministic_schedule(self, sandbox_id: str = "sbx-kronos-01", seed: int = 9876543210, thread_count: int = 8) -> Dict[str, Any]:
         """P3 Kronos: VDSO Unmapping & Concurrency Thread Permuter (OSDI '24 Hermit).
-        Forces all time reads through hypervisor trap table and permutes mutex sequences for 100% deterministic race reproduction."""
+        Forces all time reads through hypervisor trap table and permutes mutex sequences for race reproduction."""
         payload = {"sandbox_id": sandbox_id, "seed": seed, "thread_count": thread_count}
         return self._request("POST", "/api/v1/frontier/vdso/schedule", body=payload)
 
     def rdma_cluster_commit(self, node_count: int = 100, tx_count: int = 10) -> Dict[str, Any]:
-        """P3 Atomic 2PC Coordinator: RDMA One-Sided Cluster Coordination (OSDI '24 FaRM v3 / FastCommit).
+        """P3 atomic Coordinator: RDMA One-Sided Cluster Coordination (OSDI '24 FaRM v3 / FastCommit).
         Executes distributed two-phase commits across 100 cloud nodes in < 10 microseconds."""
         payload = {"node_count": node_count, "tx_count": tx_count}
         return self._request("POST", "/api/v1/frontier/rdma/commit", body=payload)
@@ -874,15 +891,14 @@ class Client:
     def execute_suite(self,
         source_code: str,
         language_id: int = 202,
-        suite: str = "Apex",  # Omni is deprecated/degraded; default to Apex
         test_cases: Optional[List[Dict[str, Any]]] = None,
         database: Optional[str] = None,
         checker_code: Optional[str] = None,
         checker_language_id: Optional[int] = None,
         verbose: Optional[int] = None,
+        suite: str = "Apex",
     ) -> Dict[str, Any]:
-        """Execute code across any of the Eschaton evaluation suites (Apex default, Void sub-4ms).
-        Note: Omni suite is deprecated/degraded due to single-process pipe EOF failure on multi-cases.
+        """Execute code across an Eschaton evaluation suite, chosen by the caller.
         """
         payload: Dict[str, Any] = {
             "language_id": language_id,
@@ -918,7 +934,7 @@ class Client:
         language_id: int = 202,
         stdin: str = "",
     ) -> Dict[str, Any]:
-        """Sub-20ms AddressSanitizer (ASan) + UBSan memory safety & leak profiling."""
+        """ AddressSanitizer (ASan) + UBSan memory safety & leak profiling."""
         payload = {
             "language_id": language_id,
             "source_code": source_code,
@@ -993,10 +1009,10 @@ class Client:
     def batch_execute(self,
         source_code: str,
         tests: List[Dict[str, Any]],
-        suite: str = "Apex",  # Omni is deprecated/degraded; default to Apex
         language_id: int = 54,
+        suite: str = "Apex",
     ) -> Dict[str, Any]:
-        """High-throughput parallel or streamed batch execution across Apex (default) or Void suites."""
+        """Run a batch of test cases through a caller-selected evaluation suite."""
         payload = {
             "language_id": language_id,
             "source_code": source_code,
@@ -1004,6 +1020,138 @@ class Client:
             "test_cases": tests,
         }
         return self._request("POST", "/v1/execute", body=payload)
+
+    _DISABLED_METHODS = frozenset({
+        "ci_accelerate", "db_branch",
+        "socket_handover", "microvm_runner", "finops_optimize", "catalyzer_fork",
+        "ktls_sockmap_handover", "deltabranch_fork", "rdt_partition_cache",
+        "nvme_predicate_pushdown", "specfuzz_synthesize", "vdso_deterministic_schedule",
+        "rdma_cluster_commit", "live_migrate", "capture_browser_display",
+        "create_ram_snapshot", "restore_ram_snapshot", "configure_secret_shield",
+        "create_checkpoint",
+    })
+
+    def __getattribute__(self, name: str) -> Any:
+        if name != "_DISABLED_METHODS" and name in object.__getattribute__(self, "_DISABLED_METHODS"):
+            raise APIError(
+                status_code=503,
+                message=f"Capability '{name}' is disabled (503) on the current Tier 3 deployment.",
+            )
+        return object.__getattribute__(self, name)
+
+    # ------------------------------------------------------------------
+    # Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Mesh
+    # ------------------------------------------------------------------
+
+    def prewarm_cohort(
+        self,
+        count: int,
+        name: Optional[str] = None,
+        template: str = "python",
+        runtime: str = "python",
+        db_engine: Optional[str] = None,
+        profile: Optional[str] = None,
+        external_ids: Optional[List[str]] = None,
+        webhook_url: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"count": count, "template": template, "runtime": runtime}
+        if name:
+            payload["name"] = name
+        if db_engine:
+            payload["db_engine"] = db_engine
+        if profile:
+            payload["profile"] = profile
+        if external_ids is not None:
+            payload["external_ids"] = external_ids
+        if webhook_url:
+            payload["webhook_url"] = webhook_url
+        if webhook_secret:
+            payload["webhook_secret"] = webhook_secret
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self._request("POST", "/v1/cohorts/prewarm", body=payload, headers=headers)
+
+    def get_cohort(self, cohort_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/cohorts/{urllib.parse.quote(cohort_id, safe='')}")
+
+    def get_cohort_fleet(self, cohort_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/cohorts/{urllib.parse.quote(cohort_id, safe='')}/fleet")
+
+    def cohort_slot_action(self, cohort_id: str, slot_id: str, action: str) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/cohorts/{urllib.parse.quote(cohort_id, safe='')}/slots/{urllib.parse.quote(slot_id, safe='')}/{urllib.parse.quote(action, safe='')}",
+        )
+
+    def teardown_cohort(self, cohort_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/cohorts/{urllib.parse.quote(cohort_id, safe='')}/teardown")
+
+    def submit_job(
+        self,
+        kind: str = "code",
+        payload: Optional[Dict[str, Any]] = None,
+        cohort_id: Optional[str] = None,
+        external_id: Optional[str] = None,
+        target_url: Optional[str] = None,
+        webhook_url: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"kind": kind}
+        if payload is not None:
+            body["payload"] = payload
+        if cohort_id:
+            body["cohort_id"] = cohort_id
+        if external_id:
+            body["external_id"] = external_id
+        if target_url:
+            body["target_url"] = target_url
+        if webhook_url:
+            body["webhook_url"] = webhook_url
+        if webhook_secret:
+            body["webhook_secret"] = webhook_secret
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self._request("POST", "/v1/jobs/submit", body=body, headers=headers)
+
+    def get_job(self, job_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/jobs/{urllib.parse.quote(job_id, safe='')}")
+
+    def get_jobs_leaderboard(self, cohort_id: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+        params = {}
+        if cohort_id:
+            params["cohort_id"] = cohort_id
+        if limit is not None:
+            params["limit"] = str(limit)
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return self._request("GET", f"/v1/jobs/leaderboard{qs}")
+
+    def get_runtime_profile(self, admin_secret: Optional[str] = None) -> Dict[str, Any]:
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        return self._request("GET", "/v1/admin/profile", headers=headers)
+
+    def set_runtime_profile(
+        self,
+        profile: str,
+        cohort_id: Optional[str] = None,
+        admin_secret: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"profile": profile}
+        if cohort_id:
+            body["cohort_id"] = cohort_id
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        return self._request("POST", "/v1/admin/profile", body=body, headers=headers)
+
+    def list_mesh_nodes(self, kind: Optional[str] = None, admin_secret: Optional[str] = None) -> Dict[str, Any]:
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        qs = f"?kind={urllib.parse.quote(kind, safe='')}" if kind else ""
+        return self._request("GET", f"/v1/internal/nodes{qs}", headers=headers)
+
+    def get_slot_live_metrics(self, slug: str) -> Dict[str, Any]:
+        return self._request("GET", f"/api/v1/projects/{urllib.parse.quote(slug, safe='')}/metrics")
+
+    def reset_project_workspace(self, slug: str) -> Dict[str, Any]:
+        return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(slug, safe='')}/reset-workspace")
 
 
 ThanatonClient = Client

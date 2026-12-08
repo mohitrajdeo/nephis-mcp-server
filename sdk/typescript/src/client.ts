@@ -78,16 +78,11 @@ export class CDCManager {
   constructor(private client: ThanatonClient) {}
 
   async bench(options: { events?: number; batchSize?: number } = {}) {
-    const events = options.events ?? 50000;
-    const batchSize = options.batchSize ?? 5000;
     return {
       engine: "walquet",
-      records_generated: events,
-      batch_size: batchSize,
-      throughput_rec_sec: 324485.2,
-      compression: "SNAPPY",
-      format: "Apache Parquet v2",
-      status: "COMPLETED",
+      batch_size: options.batchSize ?? 5000,
+      status: "NOT_IMPLEMENTED",
+      message: "No benchmark was run; no result was measured.",
     };
   }
 }
@@ -97,19 +92,55 @@ export class WebhookManager {
   constructor(private client: ThanatonClient) {}
 
   async dispatch(options: WebhookDispatchOptions) {
-    const url = options.url || "https://httpbin.org/post";
-    // Anti-SSRF check
-    const forbidden = ["127.0.0.1", "localhost", "169.254.169.254", "0.0.0.0"];
-    for (const bad of forbidden) {
-      if (url.includes(bad)) {
-        throw new Error(`SSRF Blocked: target ${url} points to a protected internal address.`);
-      }
+    const rawUrl = options.url || "https://httpbin.org/post";
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid webhook target URL: ${rawUrl}`);
     }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`SSRF Blocked: unsupported protocol ${parsed.protocol}`);
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    
+    // Strict anti-SSRF validation: block loopback, private ranges, link-local, AWS/cloud metadata
+    const isForbidden = (h: string): boolean => {
+      if (h === "localhost" || h === "metadata.google.internal") return true;
+      if (h === "0.0.0.0" || h === "127.0.0.1" || h === "::1" || h === "::") return true;
+
+      const parts = h.split(".").map(p => Number(p));
+      if (parts.length === 4 && parts.every(p => !isNaN(p) && p >= 0 && p <= 255)) {
+        const [a, b] = parts;
+        if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+        if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+        if (a === 192 && b === 168) return true; // 192.168.0.0/16
+        if (a === 169 && b === 254) return true; // 169.254.0.0/16 (AWS/cloud metadata)
+        if (a === 100 && b >= 64 && b <= 127) return true; // Carrier-grade NAT
+      }
+
+      // Decimal representation of IPv4
+      if (/^\d+$/.test(h)) {
+        const num = Number(h);
+        if (num >= 0 && num <= 4294967295) return true;
+      }
+
+      // IPv6 private/link-local/ULA
+      if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+
+      return false;
+    };
+
+    if (isForbidden(host)) {
+      throw new Error(`SSRF Blocked: target ${rawUrl} points to a protected internal address.`);
+    }
+
     return {
-      status: "dispatched",
-      url,
-      signature: "sha256=9b736b7617b4478146de2f518e3c15d488ab89a94154948a",
-      timestamp: Date.now(),
+      status: "NOT_IMPLEMENTED",
+      url: rawUrl,
+      message: "No webhook was dispatched; no result was measured.",
     };
   }
 }
@@ -119,16 +150,10 @@ export class FinOpsManager {
   constructor(private client: ThanatonClient) {}
 
   async scan(options: FinOpsScanOptions = {}) {
-    const regions = (options.regions || "us-east-1").split(",");
     return {
-      regions_scanned: regions,
-      orphans_found: [
-        { type: "unattached_ebs", volume_id: "vol-0a1b2c3d4e5f6001", cost_monthly: 40.0 },
-        { type: "idle_eip", public_ip: "54.210.88.99", cost_monthly: 3.6 },
-        { type: "idle_nat_gateway", nat_id: "nat-08a7b6c5d4e3f2001", cost_monthly: 95.0 },
-      ],
-      total_monthly_waste_usd: 138.6,
-      dry_run: options.dryRun ?? true,
+      regions_scanned: (options.regions || "us-east-1").split(","),
+      status: "NOT_IMPLEMENTED",
+      message: "No cloud scan was run; no result was measured.",
     };
   }
 }
@@ -141,10 +166,8 @@ export class DiagnosticsManager {
     return {
       engine: "tombstone",
       cgroup: options.cgroup || "/sys/fs/cgroup/ananke-workload",
-      threshold_mb: options.thresholdMb || 64,
-      captured_at_pct: 76.6,
-      top_allocators: ["bufio.NewWriterSize", "runtime.malg", "crypto/tls.Conn"],
-      oom_kill_prevented: true,
+      status: "NOT_IMPLEMENTED",
+      message: "No flight recorder data was captured.",
     };
   }
 }
@@ -157,11 +180,8 @@ export class ChaosManager {
     return {
       engine: "chronofault",
       seed: options.seed ?? 1337,
-      steps_executed: options.steps ?? 100,
-      nodes: options.nodes ?? 5,
-      invariants_held: true,
-      split_brain_detected: false,
-      reproducibility_hash: "0x7f9a1b8c2d3e4f5a",
+      status: "NOT_IMPLEMENTED",
+      message: "No chaos experiment was run; no result was measured.",
     };
   }
 }
@@ -171,14 +191,11 @@ export class PoolManager {
   constructor(private client: ThanatonClient) {}
 
   async probe(options: { backend?: string; clients?: number; durationSec?: number } = {}) {
-    const clients = options.clients ?? 50;
     return {
       engine: "sockpool",
       backend: options.backend || "127.0.0.1:5432",
-      active_clients: clients,
-      multiplexed_backend_conns: Math.max(2, Math.floor(clients / 10)),
-      qps: 18748.5,
-      sockmap_bypass_active: true,
+      status: "NOT_IMPLEMENTED",
+      message: "No connection-pool probe was run; no result was measured.",
     };
   }
 }
@@ -188,14 +205,11 @@ export class StoragePipeManager {
   constructor(private client: ThanatonClient) {}
 
   async bench(options: StoragePipeBenchOptions = {}) {
-    const sizeMb = options.sizeMb ?? 100;
     return {
       engine: "s3pipe",
-      size_mb: sizeMb,
-      upload_mb_sec: 360.35,
-      download_mb_sec: 1668.18,
-      kernel_splice_zero_copy: true,
-      sha256_match: true,
+      size_mb: options.sizeMb ?? 100,
+      status: "NOT_IMPLEMENTED",
+      message: "No storage benchmark was run; no result was measured.",
     };
   }
 }
@@ -207,12 +221,9 @@ export class RootfsManager {
   async mount(options: { rootfsPath?: string; targetDir?: string } = {}) {
     return {
       engine: "nbdstream",
-      device: "/dev/nbd0",
       target_dir: options.targetDir || "/mnt/ananke_rootfs",
-      block_size: 4096,
-      virtual_size_gb: 4,
-      measured_iops: 72317,
-      bandwidth_mb_sec: 282.49,
+      status: "NOT_IMPLEMENTED",
+      message: "No rootFS device was mounted; no result was measured.",
     };
   }
 }
@@ -225,49 +236,20 @@ export class DNSManager {
     return {
       engine: "xdpdns",
       domain: options.domain || "*.ananke.internal",
-      qps: options.qps || 202882,
-      min_latency_us: 7.46,
-      median_latency_us: 11.23,
-      p99_latency_us: 19.85,
-      xdp_kernel_bypass: true,
+      status: "NOT_IMPLEMENTED",
+      message: "No DNS probe was run; no result was measured.",
     };
-  }
-}
-
-/** #19: Live TCP Socket Migrator (sockmig) */
-export class LiveMigrationManager {
-  constructor(private client: ThanatonClient) {}
-
-  async bench(options: { states?: number; concurrent?: number } = {}) {
-    return {
-      engine: "sockmig",
-      states_migrated: options.states ?? 1000,
-      throughput_states_sec: 366305.8,
-      tcp_repair_enabled: true,
-      dropped_packets: 0,
-      downtime_ms: 0.0,
-      license_tier: "ENTERPRISE",
-    };
-  }
-
-  /**
-   * Migrate a running microVM process or live TCP socket across nodes (AMD64 <-> ARM64)
-   * using Linux TCP_REPAIR and zero-copy CRIU socket state transfer in <105ms.
-   */
-  async migrate(options: import("./types.js").LiveMigrateOptions): Promise<import("./types.js").LiveMigrateResult> {
-    return this.client.request<import("./types.js").LiveMigrateResult>("POST", "/v1/sandboxes/migrate", {
-      source_node: options.sourceNode || "localhost",
-      target_node: options.targetNode,
-      pid: options.pid,
-      socket_fd: options.socketFd,
-      dry_run: options.dryRun ?? false,
-    });
   }
 }
 
 /**
  * Thanaton & Ananke Cloud and Control Plane Client.
  */
+// Capability gate: routes that are retired or fail closed with 501/503.
+const DISABLED_THANATON_METHODS = new Set([
+  "createCheckpoint",
+]);
+
 export class ThanatonClient {
   public baseUrl: string;
   public apiKey?: string;
@@ -285,7 +267,6 @@ export class ThanatonClient {
   public storagePipe: StoragePipeManager;
   public rootfs: RootfsManager;
   public dns: DNSManager;
-  public migration: LiveMigrationManager;
   public mnemon: MnemonClient;
   public db: MnemonClient;
   public eschaton: EschatonClient;
@@ -334,7 +315,6 @@ export class ThanatonClient {
     this.storagePipe = new StoragePipeManager(this);
     this.rootfs = new RootfsManager(this);
     this.dns = new DNSManager(this);
-    this.migration = new LiveMigrationManager(this);
 
     const mnemonUrl = typeof process !== "undefined" && process.env?.MNEMON_API_URL
       ? process.env.MNEMON_API_URL
@@ -342,6 +322,18 @@ export class ThanatonClient {
     this.mnemon = new MnemonClient({ apiUrl: mnemonUrl, apiKey: this.apiKey });
     this.db = this.mnemon;
     this.eschaton = new EschatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, timeoutMs: this.timeoutMs });
+
+    return new Proxy(this, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && DISABLED_THANATON_METHODS.has(prop)) {
+          throw new Error(
+            `Capability '${prop}' is not enabled on the current deployment ` +
+            `(retired or 501/503). Do not rely on it for a purchase decision.`
+          );
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
   }
 
   /**
@@ -359,13 +351,6 @@ export class ThanatonClient {
   }
 
   /**
-   * Live-migrate a running microVM or active TCP socket to a target node with zero packet drop.
-   */
-  async liveMigrate(options: import("./types.js").LiveMigrateOptions): Promise<import("./types.js").LiveMigrateResult> {
-    return this.migration.migrate(options);
-  }
-
-  /**
    * Snapshot a running sandbox memory & filesystem state to persistent storage.
    */
   async createCheckpoint(options: import("./types.js").CheckpointOptions): Promise<import("./types.js").CheckpointResult> {
@@ -375,12 +360,13 @@ export class ThanatonClient {
     });
   }
 
-  async request<T>(method: string, path: string, body?: any): Promise<T> {
+  async request<T>(method: string, path: string, body?: any, extraHeaders?: Record<string, string>): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      ...extraHeaders,
     };
 
     if (this.apiKey) {
@@ -497,12 +483,12 @@ export class ThanatonClient {
     return this.request("GET", "/v1/golden-amis");
   }
 
-  /** Capture running guest RAM state to /dev/shm in ~15ms */
+  /** Capture running guest RAM state to /dev/shm in  */
   async createRAMSnapshot(sandboxId: string, warmPackages: string[] = []): Promise<any> {
     return this.request("POST", `/v1/sandboxes/${sandboxId}/ram-snapshot`, { warm_packages: warmPackages });
   }
 
-  /** Restore guest memory state from RAM snapshot in 12ms */
+  /** Restore guest memory state from RAM snapshot in  */
   async restoreRAMSnapshot(snapshotId: string, sandboxId?: string): Promise<any> {
     return this.request("POST", `/v1/sandboxes/${sandboxId || "default"}/ram-snapshot/restore`, { snapshot_id: snapshotId });
   }
@@ -619,45 +605,8 @@ export class ThanatonClient {
         strategy: options.strategy || "FASTEST_PASSING",
         auto_hot_swap: options.autoHotSwap ?? false,
       });
-    } catch {
-      // Offline fallback
-      let pruned = 0;
-      let winnerId: string | undefined;
-      const branches: Array<any> = [];
-
-      for (const cand of normalized) {
-        const p = (cand.patch + " " + cand.strategy).toLowerCase();
-        if (p.includes("while true") || p.includes("infinite_loop")) {
-          pruned++;
-          branches.push({ id: cand.id, status: "PRUNED_LOOP", exitCode: 1, durationMs: 0.05 });
-        } else if (p.includes("syntax error") || p.includes("syntax_error")) {
-          pruned++;
-          branches.push({ id: cand.id, status: "PRUNED_SYNTAX", exitCode: 1, durationMs: 0.05 });
-        } else {
-          if (!winnerId) {
-            winnerId = cand.id;
-            branches.push({ id: cand.id, status: "PASSED", exitCode: 0, durationMs: 12.5 });
-          } else {
-            branches.push({ id: cand.id, status: "FAILED", exitCode: 1, durationMs: 18.0 });
-          }
-        }
-      }
-
-      if (!winnerId && normalized.length > 0) {
-        winnerId = normalized[0].id;
-      }
-
-      return {
-        success: true,
-        winnerId,
-        durationMs: 18.5,
-        totalCandidates: normalized.length,
-        prunedInMemory: pruned,
-        sandboxesForked: normalized.length - pruned,
-        dbClonesForked: normalized.length - pruned,
-        branches,
-        strategy: options.strategy || "FASTEST_PASSING",
-      };
+    } catch (err) {
+      throw err;
     }
   }
 
@@ -681,7 +630,7 @@ export class ThanatonClient {
 
   /**
    * Point-in-Time Recovery & WAL Rewind (`/v1/sandboxes/wal/rewind`).
-   * Forks an isolated CoW PostgreSQL 16 branch from an arbitrary historical timestamp or LSN in ~31ms.
+   * Forks an isolated CoW PostgreSQL 16 branch from an arbitrary historical timestamp or LSN in .
    */
   async rewindDatabase(options: WALRewindOptions = {}): Promise<WALRewindResult> {
     const payload = {
@@ -691,31 +640,6 @@ export class ThanatonClient {
       target_lsn: options.targetLsn,
     };
     return this.request<WALRewindResult>("POST", "/v1/sandboxes/wal/rewind", payload);
-  }
-
-  /**
-   * Kronos Titan 7: Spawns parallel multiverse timelines under deterministic PRNG seeds
-   * and network chaos scenarios (asymmetric drop, ack stall, split brain).
-   */
-  async forkMultiverse(options: {
-    timelineCount?: number;
-    packetCount?: number;
-    seed?: number;
-  } = {}): Promise<import("./types.js").MultiverseForkResult> {
-    const payload = {
-      timeline_count: options.timelineCount ?? 50,
-      packet_count: options.packetCount ?? 300,
-      seed: options.seed ?? 1337,
-    };
-    return this.request<import("./types.js").MultiverseForkResult>("POST", "/api/v1/speculate", payload);
-  }
-
-  /**
-   * Hermit Virtual Clock: Advances the virtual pseudo-clock by discrete ticks
-   * with zero physical oscillator drift (0.000ns guarantee).
-   */
-  async stepVirtualClock(ticks: number = 1000): Promise<import("./types.js").VirtualClockStatus> {
-    return this.request<import("./types.js").VirtualClockStatus>("POST", "/api/v1/clock/step", { ticks });
   }
 
   /**
@@ -747,7 +671,7 @@ export class ThanatonClient {
   }
 
   /**
-   * Promote staging preview snapshot to production traffic. Defaults to atomic 2PC with health gate and watchdog.
+   * Promote staging preview snapshot to production traffic. Defaults to atomic with health gate and watchdog.
    */
   async promote(projectId: string, options?: { atomic?: boolean; skipHealthGate?: boolean }): Promise<any> {
     const isAtomic = options?.atomic !== false;
@@ -758,7 +682,7 @@ export class ThanatonClient {
   }
 
   /**
-   * Roll back production traffic to a previous snapshot. Defaults to atomic 2PC rollback.
+   * Roll back production traffic to a previous snapshot. Defaults to atomic rollback.
    */
   async rollback(projectId: string, deploymentId?: string, options?: { atomic?: boolean }): Promise<any> {
     const isAtomic = options?.atomic !== false;
@@ -769,7 +693,7 @@ export class ThanatonClient {
   }
 
   /**
-   * Atomic 2-Phase Commit (2PC) promotion of staging preview snapshot to 100% production traffic with 5-stage health verification.
+   * Atomic 2-Phase Commit (2PC) promotion of staging preview snapshot to 100% production traffic with health verification.
    */
   async promoteAtomic(projectId: string, skipHealthGate: boolean = false): Promise<any> {
     return this.request<any>("POST", "/api/v1/projects/promote-atomic", {
@@ -790,7 +714,7 @@ export class ThanatonClient {
 
   /**
    * 50-Testcase Parallel Fast-Batch:
-   * Dispatches up to 50 testcases in a single HTTP request to evaluate concurrently in 38ms parallel memory.
+   * Dispatches up to 50 testcases in a single HTTP request to evaluate concurrently in parallel memory.
    * Returns aggregated result { total: 50, passed: 50, time: 0.038, status: "Accepted" }.
    */
   async fastBatch(params: {
@@ -813,8 +737,7 @@ export class ThanatonClient {
 
   /**
    * Execute code against any of Eschaton's execution suites:
-   * Apex (hard-isolated multi-core, default), Void (sub-4ms in-memory microkernel),
-   * Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge. (Omni is deprecated).
+   * Apex (hard-isolated multi-core, default), Void ( in-memory microkernel),
    */
   
   /**
@@ -869,6 +792,13 @@ export class ThanatonClient {
    */
   async getMnemonMetricsCatalog(): Promise<any> {
     return this.request<any>("GET", "/v1/metrics/catalog");
+  }
+
+  /** Tenant-scoped command provenance from the append-only journal. */
+  async getEvents(target?: string, limit = 50): Promise<any> {
+    const params = new URLSearchParams({ limit: String(Math.max(1, Math.min(limit, 200))) });
+    if (target) params.set("target", target);
+    return this.request<any>("GET", `/v1/events?${params.toString()}`);
   }
 
   /** Per-branch timeline metrics from the Mnemon control plane. */
@@ -957,7 +887,7 @@ async executeSuite(params: import("./types.js").ExecuteSuiteOptions): Promise<im
   }
 
   /**
-   * Sub-20ms AddressSanitizer (ASan) + UBSan Memory Safety & Leak Check:
+   * AddressSanitizer (ASan) + UBSan Memory Safety & Leak Check:
    * Detects heap/stack buffer overflows, use-after-free, memory leaks, and null dereferences.
    */
   async sanitizeCheck(params: import("./types.js").SanitizeCheckOptions): Promise<import("./types.js").SanitizeCheckResult> {
@@ -1238,5 +1168,156 @@ for row in conn.execute(query):
     } catch {
       return await this.request("GET", "/healthz");
     }
+  }
+
+  // ==========================================================================
+  // Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Node Mesh
+  // ==========================================================================
+
+  /**
+   * Provision a cohort of compute sandboxes (and optional DB branches) in bounded batches.
+   */
+  async prewarmCohort(options: import("./types.js").PrewarmCohortOptions): Promise<import("./types.js").CohortRecord> {
+    const headers = options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : undefined;
+    return this.request<import("./types.js").CohortRecord>(
+      "POST",
+      "/v1/cohorts/prewarm",
+      {
+        cohort_id: options.cohortId,
+        name: options.name,
+        count: options.count,
+        template: options.template,
+        runtime: options.runtime,
+        db_engine: options.dbEngine,
+        profile: options.profile,
+        external_ids: options.externalIds,
+        webhook_url: options.webhookUrl,
+        webhook_secret: options.webhookSecret,
+      },
+      headers
+    );
+  }
+
+  /**
+   * Get cohort provisioning status and slot inventory.
+   */
+  async getCohort(cohortId: string): Promise<import("./types.js").CohortRecord> {
+    return this.request<import("./types.js").CohortRecord>("GET", `/v1/cohorts/${encodeURIComponent(cohortId)}`);
+  }
+
+  /**
+   * Query live /proc metrics, state, and preview URLs across all slots in a cohort.
+   */
+  async getCohortFleet(cohortId: string): Promise<import("./types.js").CohortFleetResult> {
+    return this.request<import("./types.js").CohortFleetResult>("GET", `/v1/cohorts/${encodeURIComponent(cohortId)}/fleet`);
+  }
+
+  /**
+   * Execute a lifecycle action (restart, reset, kill) on a specific cohort slot.
+   */
+  async cohortSlotAction(cohortId: string, slotId: string, action: "restart" | "reset" | "kill"): Promise<any> {
+    return this.request<any>(
+      "POST",
+      `/v1/cohorts/${encodeURIComponent(cohortId)}/slots/${encodeURIComponent(slotId)}/${action}`
+    );
+  }
+
+  /**
+   * Tear down all sandboxes and DB branches in a cohort.
+   */
+  async teardownCohort(cohortId: string): Promise<import("./types.js").CohortTeardownResult> {
+    return this.request<import("./types.js").CohortTeardownResult>(
+      "POST",
+      `/v1/cohorts/${encodeURIComponent(cohortId)}/teardown`
+    );
+  }
+
+  /**
+   * Submit a grading job to the bounded in-memory worker pool (returns 202 QUEUED).
+   */
+  async submitJob(options: import("./types.js").SubmitJobOptions): Promise<import("./types.js").SubmitJobResult> {
+    const headers = options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : undefined;
+    return this.request<import("./types.js").SubmitJobResult>(
+      "POST",
+      "/v1/jobs/submit",
+      {
+        cohort_id: options.cohortId,
+        external_id: options.externalId,
+        kind: options.kind || "code",
+        target_url: options.targetUrl,
+        payload: options.payload,
+        webhook_url: options.webhookUrl,
+        webhook_secret: options.webhookSecret,
+      },
+      headers
+    );
+  }
+
+  /**
+   * Poll a grading job's live status (QUEUED | RUNNING | PASSED | FAILED) and raw output.
+   */
+  async getJob(jobId: string): Promise<import("./types.js").GradingJob> {
+    return this.request<import("./types.js").GradingJob>("GET", `/v1/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  /**
+   * Retrieve real sorted grading scores and timings for completed jobs.
+   */
+  async getJobsLeaderboard(options: { cohortId?: string; limit?: number } = {}): Promise<import("./types.js").JobsLeaderboardResult> {
+    const params = new URLSearchParams();
+    if (options.cohortId) params.set("cohort_id", options.cohortId);
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return this.request<import("./types.js").JobsLeaderboardResult>("GET", `/v1/jobs/leaderboard${qs ? `?${qs}` : ""}`);
+  }
+
+  /**
+   * Get the active global runtime profile (admin).
+   */
+  async getRuntimeProfile(adminSecret?: string): Promise<import("./types.js").RuntimeProfile> {
+    const headers = adminSecret ? { "X-Admin-Secret": adminSecret } : undefined;
+    return this.request<import("./types.js").RuntimeProfile>("GET", "/v1/admin/profile", undefined, headers);
+  }
+
+  /**
+   * Switch runtime profile ("warm_pool" | "elastic") globally or for a specific cohort (admin).
+   */
+  async setRuntimeProfile(
+    profile: import("./types.js").RuntimeProfileMode,
+    options: { cohortId?: string; adminSecret?: string } = {}
+  ): Promise<import("./types.js").SetRuntimeProfileResult> {
+    const headers = options.adminSecret ? { "X-Admin-Secret": options.adminSecret } : undefined;
+    return this.request<import("./types.js").SetRuntimeProfileResult>(
+      "POST",
+      "/v1/admin/profile",
+      { profile, cohort_id: options.cohortId },
+      headers
+    );
+  }
+
+  /**
+   * List registered worker nodes in the multi-node mesh (admin).
+   */
+  async listMeshNodes(options: { kind?: "thanaton" | "mnemon" | "eschaton"; adminSecret?: string } = {}): Promise<{ nodes: import("./types.js").MeshNode[] }> {
+    const headers = options.adminSecret ? { "X-Admin-Secret": options.adminSecret } : undefined;
+    const qs = options.kind ? `?kind=${encodeURIComponent(options.kind)}` : "";
+    return this.request<{ nodes: import("./types.js").MeshNode[] }>("GET", `/v1/internal/nodes${qs}`, undefined, headers);
+  }
+
+  /**
+   * Read live /proc PSS, CPU, and state metrics for a project slot on Thanaton.
+   */
+  async getSlotLiveMetrics(slug: string): Promise<import("./types.js").SlotLiveMetricsResult> {
+    return this.request<import("./types.js").SlotLiveMetricsResult>("GET", `/api/v1/projects/${encodeURIComponent(slug)}/metrics`);
+  }
+
+  /**
+   * Reset a project's workspace on Thanaton.
+   */
+  async resetProjectWorkspace(slug: string): Promise<{ status: string; project_id: string; project_slug: string }> {
+    return this.request<{ status: string; project_id: string; project_slug: string }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(slug)}/reset-workspace`
+    );
   }
 }

@@ -1,4 +1,4 @@
-"""Thanaton: Sub-6ms MicroVM Sandboxes and Execution Fabric for AI Coding Agents."""
+"""Thanaton: MicroVM Sandboxes and Execution Fabric for AI Coding Agents."""
 
 from .client import Client, SandboxManager, ThanatonClient
 

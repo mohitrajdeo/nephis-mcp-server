@@ -1,6 +1,6 @@
 /**
  * @nephis/sdk & nephis - Official TypeScript & Node.js SDK
- * Sub-6ms KVM MicroVM Sandboxes, Zero-Copy Database Branching, and Execution Fabric for AI Coding Agents.
+ * KVM MicroVM Sandboxes, Zero-Copy Database Branching, and Execution Fabric for AI Coding Agents.
  */
 
 export {
@@ -17,7 +17,6 @@ export {
   StoragePipeManager,
   RootfsManager,
   DNSManager,
-  LiveMigrationManager,
 } from "./client.js";
 
 export { Sandbox } from "./sandbox.js";
@@ -94,8 +93,6 @@ export type {
   SpecialJudgeResult,
   BatchExecuteOptions,
   BatchExecuteResult,
-  LiveMigrateOptions,
-  LiveMigrateResult,
   UnifiedKeyType,
   TenantAuthContext,
   RLSPolicyOptions,

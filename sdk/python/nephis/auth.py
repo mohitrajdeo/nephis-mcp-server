@@ -9,8 +9,22 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import ssl
 import uuid
 from pathlib import Path
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
 from typing import Any, Dict, Optional
 
 CANONICAL_BASE_URL = "https://nephis.theeducode.com"
@@ -91,7 +105,7 @@ def compute_hardware_signature() -> str:
 
 
 def solve_pow(challenge_nonce: str, machine_signature: str, difficulty: int = 4) -> str:
-    """Solve Hashcash difficulty (finding solution_nonce in <600ms)."""
+    """Solve Hashcash difficulty (finding solution_nonce in )."""
     target_prefix = "0" * max(1, difficulty)
     for i in range(10_000_000):
         sol = str(i)
@@ -172,7 +186,7 @@ def bootstrap_agent_key(base_url: Optional[str] = None) -> Dict[str, Any]:
         method="GET",
     )
 
-    with urllib.request.urlopen(ch_req, timeout=15) as resp:
+    with urllib.request.urlopen(ch_req, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
         ch_data = json.loads(resp.read().decode("utf-8"))
 
     nonce = ch_data.get("nonce")
@@ -211,7 +225,7 @@ def bootstrap_agent_key(base_url: Optional[str] = None) -> Dict[str, Any]:
         method="POST",
     )
 
-    with urllib.request.urlopen(claim_req, timeout=15) as resp:
+    with urllib.request.urlopen(claim_req, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
         claim_data = json.loads(resp.read().decode("utf-8"))
 
     api_key = claim_data.get("api_key")

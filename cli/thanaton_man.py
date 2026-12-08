@@ -1,4 +1,4 @@
-"""Exhaustive Linux-style Manual (man) provider for Thanaton CLI.
+﻿"""Exhaustive Linux-style Manual (man) provider for Thanaton CLI.
 
 Provides rich, copy-pasteable command examples, argument semantics,
 default values, credit economics, and machine-readable JSON schemas
@@ -26,14 +26,14 @@ def colorize(text: str, code: str) -> str:
 GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize("User Manual", DIM)}                     {colorize("THANATON(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    thanaton - Sovereign sub-6ms hardware KVM MicroVM orchestration CLI
+    thanaton - Hardware KVM MicroVM orchestration CLI
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("thanaton", GREEN)} [{colorize("OPTIONS", CYAN)}] {colorize("COMMAND", BOLD)} [{colorize("ARGS...", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
     {colorize("Thanaton", BOLD)} provides hardware-assisted KVM microVM sandboxes for autonomous
-    AI coding agents, sub-6ms cold boot latency, scale-to-zero stasis (0.0% CPU,
+    AI coding agents, provider-measured cold boot latency, scale-to-zero stasis (0% idle CPU,
     $0.00 idle RAM burn), AST delta caching, and atomic project rollouts.
 
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
@@ -67,23 +67,24 @@ GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize(
     {colorize("billing", GREEN)}      Manage credits, quotas, and wallet balance
     {colorize("whoami", GREEN)}       Display active authentication session and credit balance
     {colorize("man", GREEN)}          Display Linux-style manual pages for any command
+    {colorize("metrics", GREEN)}      Provider fleet metrics with value, unit, timestamp and source
 
 {colorize("GLOBAL OPTIONS", BOLD)}
     {colorize("-h, --help", CYAN)}    Show summary CLI help and options
     {colorize("--json", CYAN)}        Output deterministic machine-readable JSON for AI parsers
 
 {colorize("CREDIT ECONOMICS RATE CARD", BOLD)}
-    • 1 Credit = $0.00020 USD ($1.00 USD = 5,000 Credits)
-    • MicroVM Cold Boot:      5.0 Credits ($0.0010)
-    • Active vCPU Minute:     1.0 Credit / min ($0.00020)
-    • Scale-to-Zero Stasis:   0.0 Credits ($0.0000 - 100% Free Idle)
-    • Golden AMI Registry:    0.0 Credits to inspect (Free)
-    • RAM Snapshot Capture:   2.0 Credits ($0.00040)
-    • RAM Snapshot Restore:   1.0 Credit ($0.00020)
-    • eBPF Secret Shield:     1.0 Credit activation / 0 Credits monitoring
-    • Headless Display Frame: 1.0 Credit / frame / 5 Credits/hr CDP stream
-    • AST Cache Hit:          0.2 Credits ($0.00004)
-    • Snapshot Capture/Rest:  2.0 Credits ($0.00040)
+    â€¢ 1 Credit = $0.00020 USD ($1.00 USD = 5,000 Credits)
+    â€¢ MicroVM Cold Boot:      5.0 Credits ($0.0010)
+    â€¢ Active vCPU Minute:     1.0 Credit / min ($0.00020)
+    â€¢ Scale-to-Zero Stasis:   0.0 Credits ($0.0000 - 100% Free Idle)
+    â€¢ Golden AMI Registry:    0.0 Credits to inspect (Free)
+    â€¢ RAM Snapshot Capture:   2.0 Credits ($0.00040)
+    â€¢ RAM Snapshot Restore:   1.0 Credit ($0.00020)
+    â€¢ eBPF Secret Shield:     1.0 Credit activation / 0 Credits monitoring
+    â€¢ Headless Display Frame: 1.0 Credit / frame / 5 Credits/hr CDP stream
+    â€¢ AST Cache Hit:          0.2 Credits ($0.00004)
+    â€¢ Snapshot Capture/Rest:  2.0 Credits ($0.00040)
 
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
     {colorize("NEPHIS_API_KEY", YELLOW)}     Primary API authentication key
@@ -183,10 +184,10 @@ COMMAND_MANS = {
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--runtime {microvm,silicon,node,python}", BOLD)}
         Virtualization substrate:
-        • microvm: Hardware KVM with custom Linux kernel (default)
-        • silicon: Lightweight isolated process sandbox
-        • node: Pre-warmed Node.js runtime isolate
-        • python: Pre-warmed Python 3.11 data science isolate
+        â€¢ microvm: Hardware KVM with custom Linux kernel (default)
+        â€¢ silicon: Lightweight isolated process sandbox
+        â€¢ node: Pre-warmed Node.js runtime isolate
+        â€¢ python: Pre-warmed Python 3.11 data science isolate
 
     {colorize("--memory-mb MB", BOLD)}
         Guest RAM allocation in MiB.
@@ -350,8 +351,8 @@ COMMAND_MANS = {
     thanaton ramsnap restore ramsnap-1794886000018 --sandbox-id sbx-kvm-new
 
 {colorize("CREDIT COST", BOLD)}
-    • 2.0 Credits ($0.00040 USD) per snapshot capture.
-    • 1.0 Credit ($0.00020 USD) per snapshot restore.
+    â€¢ 2.0 Credits ($0.00040 USD) per snapshot capture.
+    â€¢ 1.0 Credit ($0.00020 USD) per snapshot restore.
 """,
 
     "shield": f"""{colorize("THANATON-SHIELD(1)", BOLD)}             {colorize("User Manual", DIM)}            {colorize("THANATON-SHIELD(1)", BOLD)}
@@ -394,9 +395,42 @@ COMMAND_MANS = {
     thanaton display sbx-kvm-9f82d1 --out screenshot.jpg
 
 {colorize("CREDIT COST", BOLD)}
-    • 1.0 Credit ($0.00020 USD) per screenshot capture frame.
-    • 5.0 Credits ($0.0010 USD) per hour of live CDP interactive session streaming.
-"""
+    â€¢ 1.0 Credit ($0.00020 USD) per screenshot capture frame.
+    â€¢ 5.0 Credits ($0.0010 USD) per hour of live CDP interactive session streaming.
+""",
+
+    "metrics": f"""
+
+{colorize("THANATON-METRICS(1)", BOLD)}         {colorize("User Manual", DIM)}        {colorize("THANATON-METRICS(1)", BOLD)}
+
+
+
+{colorize("NAME", BOLD)}
+    thanaton-metrics - Query fleet metrics with value, unit, timestamp and source
+
+{colorize("SYNOPSIS", BOLD)}
+    {colorize("thanaton metrics", GREEN)} {colorize("SCOPE", YELLOW)}
+
+{colorize("SCOPES", BOLD)}
+    overview       Organizations, projects, deployments; guest_vms and idle_cost
+                   are null/stale when the provider does not return them
+    projects       Per-project state, runtime, resources and deployment counts
+    deployments    Build duration, snapshot size, status and node ID
+    snapshots      Volume snapshot size, state and rootfs hash
+
+{colorize("OUTPUT CONTRACT", BOLD)}
+    Every measured value carries value, unit, observed_at, source and stale.
+    Missing values are null with stale=true, never generated measurements.
+
+{colorize("AUTH", BOLD)}
+    Reads ~/.thanaton/config.json or NEPHIS_API_KEY / THANATON_API_KEY.
+
+{colorize("EXAMPLES FOR AI AGENTS", BOLD)}
+    thanaton metrics overview
+    thanaton metrics deployments
+""",
+
+
 }
 
 

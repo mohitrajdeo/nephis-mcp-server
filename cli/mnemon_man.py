@@ -68,6 +68,7 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     {colorize("slow-queries", GREEN)} Inspect slow query diagnostics and shared-buffer hit rates
     {colorize("snapshot", GREEN)}     Manage point-in-time database cluster snapshots
     {colorize("promote", GREEN)}      Promote preview branch to primary production root zero-downtime
+    {colorize("metrics", GREEN)}      Provider metrics with value, unit, timestamp and source
     {colorize("freeze", GREEN)}       Freeze database into 0.0% CPU scale-to-zero stasis
     {colorize("resume", GREEN)}       Wake database cluster from stasis in <200µs
     {colorize("man", GREEN)}          Display Linux-style manual pages for any command
@@ -443,6 +444,35 @@ COMMAND_MANS = {
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon cdc stream prod-db --table users --action INSERT
     mnemon cdc stats prod-db
+""",
+
+    "metrics": f"""{colorize("MNEMON-METRICS(1)", BOLD)}           {colorize("User Manual", DIM)}          {colorize("MNEMON-METRICS(1)", BOLD)}
+
+{colorize("NAME", BOLD)}
+    mnemon-metrics - Query provider metrics with value, unit, timestamp and source
+
+{colorize("SYNOPSIS", BOLD)}
+    {colorize("mnemon metrics", GREEN)} {colorize("SCOPE", YELLOW)} [{colorize("--project-id", CYAN)} {colorize("ID", YELLOW)}]
+
+{colorize("SCOPES", BOLD)}
+    catalog       Inventory counts: projects, branches and snapshots
+    branches      Per-branch timeline ID, LSN, state, age_seconds and created_at
+    snapshots     Snapshot size_mb, LSN and created_at
+    project       Measured values for one project (requires --project-id)
+
+{colorize("OUTPUT CONTRACT", BOLD)}
+    Every measured value carries value, unit, observed_at, source and stale.
+    A value the provider did not return is null with stale=true. It is never
+    rendered as a measured zero or a generated sample.
+
+{colorize("AUTH", BOLD)}
+    Reads NEPHIS_API_KEY, MNEMON_API_KEY or ~/.mnemon/config.json.
+    The gateway binds tenant-scoped calls to the tenant behind the key.
+
+{colorize("EXAMPLES FOR AI AGENTS", BOLD)}
+    mnemon metrics catalog
+    mnemon metrics branches
+    mnemon metrics project --project-id mn_prj_example
 """,
 
     "promote": f"""{colorize("MNEMON-PROMOTE(1)", BOLD)}             {colorize("User Manual", DIM)}            {colorize("MNEMON-PROMOTE(1)", BOLD)}

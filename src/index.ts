@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 /**
  * Thanaton Model Context Protocol (MCP) Server
- * Sub-6ms MicroVM Sandboxes and Execution Fabric for AI Coding Agents.
+ * MicroVM Sandboxes and Execution Fabric for AI Coding Agents. No latency is published by this server.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -17,6 +16,7 @@ import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
+import { checkTenantScope } from "./tenant-scope.js";
 
 const CANONICAL_BASE_URL = "https://nephis.theeducode.com";
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/1.0.0";
@@ -283,8 +283,115 @@ async function callEschatonApi(endpoint: string, options: RequestInit = {}): Pro
   }
 }
 
+// Capability gate. A tool that is still defined but whose provider route is a
+// stub, 501/503, retired, or returns fabricated success must not be offered to
+// buyers. The launch surface is an explicit ALLOWLIST: a tool must have both a
+// passing live wiring test and prior physical proof before it is discoverable.
+// Everything else is gated fail-closed — it is absent from discovery AND from
+// dispatch, with an honest error instead of a dead-end or invented result.
+// See docs/platform/LAUNCH_TOOL_LIST.md for evidence and the re-enable checklist.
+const ENABLED_TOOLS = new Set<string>([
+  // Identity and billing
+  "nephis_whoami",
+  "nephis_get_wallet",
+  "nephis_list_invoices",
+  // Eschaton execution suites
+  "eschaton_execute_suite",
+  "eschaton_preflight_check",
+  "eschaton_complexity_profile",
+  "eschaton_sanitize_check",
+  "eschaton_dbms_eval",
+  "eschaton_fileio_eval",
+  "eschaton_special_judge",
+  // Sandbox / project records and telemetry
+  "thanaton_exec_command",
+  "thanaton_spawn_sandbox",
+  "thanaton_list_projects",
+  "thanaton_list_deployments",
+  "thanaton_get_logs",
+  "thanaton_deployment_status",
+  "thanaton_inspect_environments",
+  "thanaton_project_metrics",
+  "thanaton_sandbox_telemetry",
+  "thanaton_fleet_metrics",
+  "thanaton_fleet_projects",
+  "thanaton_fleet_deployments",
+  "thanaton_fleet_snapshots",
+  "thanaton_deploy_code",
+  "thanaton_slot_metrics",
+  "thanaton_reset_workspace",
+  // Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Node Mesh
+  "nephis_prewarm_cohort",
+  "nephis_get_cohort",
+  "nephis_cohort_fleet",
+  "nephis_cohort_slot_action",
+  "nephis_teardown_cohort",
+  "nephis_submit_job",
+  "nephis_get_job",
+  "nephis_jobs_leaderboard",
+  "nephis_runtime_profile",
+  "nephis_list_mesh_nodes",
+  // Mnemon engines — all six publicly verified on 2026-11-29
+  "mnemon_create_branch",
+  "mnemon_mongo_query",
+  "mnemon_execute_sql",
+  "mnemon_mysql_query",
+  "mnemon_redis_command",
+  "mnemon_sqlite_query",
+  "mnemon_vector_search",
+  "mnemon_vector_upsert",
+  "mnemon_create_tenant",
+  "mnemon_manage_extensions",
+  "mnemon_reconcile_schema",
+  "mnemon_create_snapshot",
+  "mnemon_list_snapshots",
+  // Phase 3: Sandbox lifecycle & project management
+  "thanaton_list_sandboxes",
+  "thanaton_wake_sandbox",
+  "thanaton_sleep_sandbox",
+  "thanaton_destroy_sandbox",
+  "thanaton_create_project",
+  "thanaton_manage_env",
+  "thanaton_rollback",
+  "thanaton_promote",
+  // Eschaton routed execution
+  "eschaton_execute_routed",
+]);
+
+// Legacy names still dispatch for one release, but are hidden from tools/list.
+// Credits and invoices belong to the whole Nephis project, not to Thanaton.
+const TOOL_ALIASES: Record<string, string> = {
+  thanaton_get_wallet: "nephis_get_wallet",
+  thanaton_list_invoices: "nephis_list_invoices",
+};
+
+const disabledToolResponse = (name: string) => ({
+  content: [{
+    type: "text" as const,
+    text: `Capability '${name}' is not enabled on the current deployment. It is not available for use and must not be relied on in a purchase decision.`,
+  }],
+  isError: true,
+});
+
 // Define the available tools
 const TOOLS: Tool[] = [
+  {
+    name: "command_events",
+    description: "Read server-measured command provenance for the authenticated tenant. Unmeasured values are returned as null, never estimated.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Optional project, sandbox or tenant ID to filter events.",
+        },
+        limit: {
+          type: "number",
+          description: "Maximum events to return (1-200, default 50).",
+        },
+      },
+    },
+  },
   {
     name: "thanaton_exec_command",
     description:
@@ -298,7 +405,7 @@ const TOOLS: Tool[] = [
         },
         sandbox_id: {
           type: "string",
-          description: "Optional existing sandbox ID. If omitted, an ephemeral sub-6ms sandbox will be provisioned automatically.",
+          description: "Optional existing sandbox ID. If omitted, an ephemeral sandbox is requested from the provider.",
         },
         timeout_ms: {
           type: "number",
@@ -366,7 +473,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_wake_sandbox",
-    description: "Instantly wake a sleeping/hibernated MicroVM from NVMe memory snapshot in sub-6ms (<2ms with UFFD lazy-paging).",
+    description: "Request wake of a sleeping/hibernated MicroVM from its memory snapshot. Any latency reported comes from the provider.",
     inputSchema: {
       type: "object",
       properties: {
@@ -380,7 +487,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_sleep_sandbox",
-    description: "Scale a MicroVM to zero (hibernates RAM to NVMe snapshot, 0% CPU consumption, $0 cost).",
+    description: "Scale a MicroVM to zero (hibernates RAM to NVMe snapshot, consumption, $0 cost).",
     inputSchema: {
       type: "object",
       properties: {
@@ -435,7 +542,7 @@ const TOOLS: Tool[] = [
     description: "Deploy code directly to a Thanaton project or application slot. Automatically boots the workload and routes public domain traffic to it.",
     inputSchema: {
       type: "object",
-      properties: {        project_id: { type: "string", description: "Target project ID" },
+      properties: { project_id: { type: "string", description: "Target project ID" },
         environment: {
           type: "string",
           enum: ["production", "staging"],
@@ -484,25 +591,25 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_rollback",
-    description: "Instant atomic rollback of production traffic to a previous deployment snapshot in 5-8ms.",
+    description: "Request atomic rollback of production traffic to a previous deployment snapshot.",
     inputSchema: {
       type: "object",
       properties: {
         project_id: { type: "string", description: "Target project ID" },
         deployment_id: { type: "string", description: "Target snapshot deployment ID to restore (optional, defaults to prior healthy)" },
-        atomic: { type: "boolean", description: "Execute via atomic 2PC rollback coordinator (default: true)" },
+        atomic: { type: "boolean", description: "Execute via atomic rollback coordinator (default: true)" },
       },
       required: ["project_id"],
     },
   },
   {
     name: "thanaton_promote",
-    description: "Promote staging preview deployment snapshot to 100% production traffic via Atomic 2PC cutover.",
+    description: "Promote staging preview deployment snapshot to 100% production traffic via atomic cutover.",
     inputSchema: {
       type: "object",
       properties: {
         project_id: { type: "string", description: "Target project ID" },
-        atomic: { type: "boolean", description: "Execute via atomic 2PC coordinator with 5-stage health gate (default: true)" },
+        atomic: { type: "boolean", description: "Execute via atomic coordinator with 5-stage health gate (default: true)" },
         skip_health_gate: { type: "boolean", description: "Bypass 5-stage pre-flight health gate" },
       },
       required: ["project_id"],
@@ -686,7 +793,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_redis_command",
-    description: "Execute an atomic Redis command (GET, SET, INCR, HSET, EXPIRE) via Unix domain socket (/run/mnemon/redis/<tenant>.sock) or TCP bridge with ~0.02ms latency.",
+    description: "Execute an atomic Redis command (GET, SET, INCR, HSET, EXPIRE) via Unix domain socket (/run/mnemon/redis/<tenant>.sock) or TCP bridge with latency.",
     inputSchema: {
       type: "object",
       properties: {
@@ -758,7 +865,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_sqlite_query",
-    description: "Execute embedded SQL on an isolated single-file zero-daemon SQLite branch (FICLONE <2.5ms, 0 MB idle RAM).",
+    description: "Execute embedded SQL on an isolated single-file zero-daemon SQLite branch (FICLONE , 0 MB idle RAM).",
     inputSchema: {
       type: "object",
       properties: {
@@ -780,7 +887,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_create_branch",
-    description: "Fork an instant copy-on-write database branch across PostgreSQL, MySQL, MongoDB, Redis, SQLite, or Qdrant without storage duplication.",
+    description: "Fork an copy-on-write database branch across PostgreSQL, MySQL, MongoDB, Redis, SQLite, or Qdrant without storage duplication.",
     inputSchema: {
       type: "object",
       properties: {
@@ -795,7 +902,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_promote_branch",
-    description: "Promote a preview/ephemeral database branch to primary production root with atomic zero-downtime pointer swap.",
+    description: "Promote a preview/ephemeral database branch to primary production root with atomic pointer swap.",
     inputSchema: {
       type: "object",
       properties: {
@@ -807,7 +914,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_reset_branch",
-    description: "Reset an ephemeral database branch back to its parent snapshot in <50ms, wiping all test mutations.",
+    description: "Reset an ephemeral database branch back to its parent snapshot in , wiping all test mutations.",
     inputSchema: {
       type: "object",
       properties: {
@@ -832,11 +939,23 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_execute_sql",
-    description: "Execute raw SQL query directly on a tenant database cluster or branch.",
+    description: "Execute raw SQL on a PostgreSQL tenant database or branch. Tenant ownership is enforced server-side.",
     inputSchema: {
       type: "object",
       properties: {
         tenant_id: { type: "string", description: "Database tenant identifier" },
+        query: { type: "string", description: "SQL query statement to execute" },
+      },
+      required: ["tenant_id", "query"],
+    },
+  },
+  {
+    name: "mnemon_mysql_query",
+    description: "Execute SQL on a MySQL/MariaDB tenant provisioned with engine 'mysql' or 'mariadb'. Tenant ownership is enforced server-side.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string", description: "MySQL tenant identifier" },
         query: { type: "string", description: "SQL query statement to execute" },
       },
       required: ["tenant_id", "query"],
@@ -1028,7 +1147,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_import_database",
-    description: "Initiate zero-downtime 1-click database migration/import from Neon, Supabase, or AWS RDS.",
+    description: "Initiate  1-click database migration/import from Neon, Supabase, or AWS RDS.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1051,7 +1170,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_import_cutover",
-    description: "Execute zero-downtime cutover, routing all connection pool traffic to Mnemon-DB.",
+    description: "Execute cutover, routing all connection pool traffic to Mnemon-DB.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1062,7 +1181,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_vector_quantize",
-    description: "Configure pgvector + HNSW-PQ vector quantization with disk-spill indexing for sub-10ms billion-vector search.",
+    description: "Configure pgvector + HNSW-PQ vector quantization with disk-spill indexing for billion-vector search.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1148,7 +1267,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_inject_secrets",
-    description: "Zero-rebuild environment variable and secret injection via Firecracker MMDS in <50Âµs without rebuilding the SquashFS rootfs.",
+    description: " environment variable and secret injection via Firecracker MMDS in <50Âµs without rebuilding the SquashFS rootfs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1172,7 +1291,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_clone_vector",
-    description: "Sub-35ms pgvector HNSW index clone: Duplicates vector index graphs across branches using XFS/Btrfs zero-copy reflink extents.",
+    description: "pgvector HNSW index clone: Duplicates vector index graphs across branches using XFS/Btrfs zero-copy reflink extents.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1210,7 +1329,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "nephis_fast_batch",
-    description: "50-Testcase Parallel Fast-Batch: Dispatches up to 50 testcases in a single HTTP request to evaluate concurrently in 38ms parallel memory.",
+    description: "50-Testcase Parallel Fast-Batch: Dispatches up to 50 testcases in a single HTTP request. Timing is reported only if measured by the provider.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1357,7 +1476,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_wal_rewind",
-    description: "31ms Point-in-Time Recovery & WAL rewind: forks an isolated zero-copy CoW PostgreSQL branch from an arbitrary historical timestamp or LSN.",
+    description: "Point-in-Time Recovery & WAL rewind: request an isolated PostgreSQL branch from a historical timestamp or LSN.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1446,16 +1565,16 @@ const TOOLS: Tool[] = [
     },
   },
   {
-    name: "thanaton_get_wallet",
-    description: "Inspect tenant credit wallet, balance (USD & credits), tier allocation, and compute boot limits.",
+    name: "nephis_get_wallet",
+    description: "Inspect the authenticated Nephis project credit wallet: balance (USD & credits), tier allocation and compute limits.",
     inputSchema: {
       type: "object",
       properties: {},
     },
   },
   {
-    name: "thanaton_list_invoices",
-    description: "Retrieve billing history, invoices, transaction receipts, and payment ledger entries.",
+    name: "nephis_list_invoices",
+    description: "Retrieve the authenticated Nephis project's billing history, invoices, transaction receipts and payment ledger entries.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1473,7 +1592,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_execute_suite",
-    description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Note: Omni suite is deprecated/degraded.",
+    description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Note: Apex suite is deprecated/degraded.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1485,7 +1604,7 @@ const TOOLS: Tool[] = [
         },
         language_id: { type: "number", description: "Language ID (e.g. 54 for C++, 71 for Python 3, 202 for C++20, 204 for Python 3.11)" },
         source_code: { type: "string", description: "Source code to execute" },
-        suite: { type: "string", enum: ["Apex", "Void", "Complexity", "Sanitizer", "MemoryProfile", "FileIO", "DBMS", "SpecialJudge"], default: "Apex", description: "Execution suite (default: Apex; Omni is deprecated)" },
+        suite: { type: "string", enum: ["Apex", "Void", "Complexity", "Sanitizer", "MemoryProfile", "FileIO", "DBMS", "SpecialJudge"], default: "Apex", description: "Execution suite (default: Apex; Apex is deprecated)" },
         test_cases: {
           type: "array",
           description: "List of testcases with stdin, expected_output, and optional schema_sql or files",
@@ -1509,6 +1628,23 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "eschaton_execute_routed",
+    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton microVM; DBMS work with db_backend=mnemon runs against a real Mnemon database.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", description: "Language ID (e.g. 204 for Python 3.11, 202 for C++20)" },
+        source_code: { type: "string", description: "Source code or SQL to execute" },
+        suite: { type: "string", enum: ["Apex", "Void", "Complexity", "Sanitizer", "MemoryProfile", "FileIO", "DBMS", "SpecialJudge"], default: "Apex" },
+        test_cases: { type: "array", items: { type: "object" }, description: "Optional Eschaton test cases" },
+        db_backend: { type: "string", enum: ["mnemon"], description: "Use a real Mnemon database for DBMS suite" },
+        tenant_id: { type: "string", description: "Mnemon tenant ID when db_backend=mnemon" },
+        sql: { type: "string", description: "SQL override when db_backend=mnemon" },
+      },
+      required: ["language_id", "source_code"],
+    },
+  },
+  {
     name: "eschaton_complexity_profile",
     description: "Deterministic cycle and instruction counter via Valgrind Lackey: measures exact guest instruction counts to mathematically prove O(N) vs O(N^2) complexity immune to CPU jitter.",
     inputSchema: {
@@ -1523,7 +1659,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_sanitize_check",
-    description: "Sub-20ms AddressSanitizer (ASan) + UndefinedBehaviorSanitizer (UBSan) safety check: detects buffer overflows, memory leaks, and use-after-free bugs.",
+    description: "AddressSanitizer (ASan) + UndefinedBehaviorSanitizer (UBSan) safety check: detects buffer overflows, memory leaks, and use-after-free bugs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1582,21 +1718,6 @@ const TOOLS: Tool[] = [
     },
   },
   {
-    name: "thanaton_live_migrate",
-    description: "Live-migrate a running microVM or active TCP socket across nodes (AMD64 <-> ARM64) using Acheron Linux TCP_REPAIR with sub-105ms zero-downtime cutover.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        target_node: { type: "string", description: "Target node IP or hostname (e.g. 44.204.109.239 for ARM64 or 3.92.18.233 for AMD64)" },
-        source_node: { type: "string", description: "Source node IP or hostname (default: localhost)" },
-        pid: { type: "number", description: "Process ID of the guest or workload to migrate" },
-        socket_fd: { type: "number", description: "Optional specific socket file descriptor to checkpoint and hand over" },
-        dry_run: { type: "boolean", description: "Perform preflight network and TCP_REPAIR capability probe without state handover" },
-      },
-      required: ["target_node", "pid"],
-    },
-  },
-  {
     name: "mnemon_rls_policy",
     description: "Configure PostgreSQL Row-Level Security (RLS) tenant isolation policies on a table to guarantee zero cross-tenant data leakage.",
     inputSchema: {
@@ -1619,12 +1740,165 @@ const TOOLS: Tool[] = [
       properties: {
         sandbox_id: { type: "string", description: "Sandbox or MicroVM ID" },
         name: { type: "string", description: "Snapshot label or checkpoint name" },
-        snapshot_type: { type: "string", enum: ["ram", "disk", "full"], default: "ram", description: "Snapshot mode (ram: sub-15ms memory dump; disk: CoW branch; full: complete state)" },
+        snapshot_type: { type: "string", enum: ["ram", "disk", "full"], default: "ram", description: "Snapshot mode (ram: memory dump; disk: CoW branch; full: complete state)" },
       },
       required: ["sandbox_id"],
     },
   },
+  {
+    name: "thanaton_slot_metrics",
+    description: "Read live /proc PSS memory, CPU, and state metrics for a Thanaton project slot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Project slug or ID" },
+      },
+      required: ["slug"],
+    },
+  },
+  {
+    name: "thanaton_reset_workspace",
+    description: "Reset a Thanaton project's workspace to a clean state.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Project slug or ID" },
+      },
+      required: ["slug"],
+    },
+  },
+  {
+    name: "nephis_prewarm_cohort",
+    description: "Provision a cohort of compute sandboxes (and optional DB branches) in bounded concurrent batches.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        count: { type: "number", description: "Number of slots to provision (1-200)" },
+        name: { type: "string", description: "Optional cohort name" },
+        template: { type: "string", description: "Template name (default: python)" },
+        runtime: { type: "string", description: "Runtime (default: python)" },
+        db_engine: { type: "string", description: "Optional DB engine (e.g. postgres, sqlite, mongodb, redis, qdrant)" },
+        profile: { type: "string", enum: ["warm_pool", "elastic"], description: "Runtime profile" },
+        external_ids: { type: "array", items: { type: "string" }, description: "Optional external slot IDs" },
+        webhook_url: { type: "string", description: "Optional webhook URL for cohort.ready" },
+        idempotency_key: { type: "string", description: "Optional Idempotency-Key header" },
+      },
+      required: ["count"],
+    },
+  },
+  {
+    name: "nephis_get_cohort",
+    description: "Get cohort provisioning status and slot inventory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Cohort ID" },
+      },
+      required: ["cohort_id"],
+    },
+  },
+  {
+    name: "nephis_cohort_fleet",
+    description: "Query live /proc metrics, state, and preview URLs across all slots in a cohort.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Cohort ID" },
+      },
+      required: ["cohort_id"],
+    },
+  },
+  {
+    name: "nephis_cohort_slot_action",
+    description: "Execute a lifecycle action (restart, reset, kill) on a specific cohort slot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Cohort ID" },
+        slot_id: { type: "string", description: "Slot ID" },
+        action: { type: "string", enum: ["restart", "reset", "kill"], description: "Lifecycle action" },
+      },
+      required: ["cohort_id", "slot_id", "action"],
+    },
+  },
+  {
+    name: "nephis_teardown_cohort",
+    description: "Tear down all sandboxes and DB branches in a cohort.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Cohort ID" },
+      },
+      required: ["cohort_id"],
+    },
+  },
+  {
+    name: "nephis_submit_job",
+    description: "Submit a grading job to the bounded in-memory worker pool (returns 202 QUEUED).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Optional cohort ID" },
+        external_id: { type: "string", description: "Optional external identifier" },
+        kind: { type: "string", enum: ["code", "dbms", "api"], description: "Grading job kind (default: code)" },
+        target_url: { type: "string", description: "Target URL for api jobs" },
+        payload: { type: "object", description: "Job payload (e.g. source_code, language_id)" },
+        webhook_url: { type: "string", description: "Optional webhook URL for job.completed" },
+        idempotency_key: { type: "string", description: "Optional Idempotency-Key header" },
+      },
+    },
+  },
+  {
+    name: "nephis_get_job",
+    description: "Poll a grading job's live status (QUEUED | RUNNING | PASSED | FAILED) and raw output.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Job ID" },
+      },
+      required: ["job_id"],
+    },
+  },
+  {
+    name: "nephis_jobs_leaderboard",
+    description: "Retrieve real sorted grading scores and timings for completed jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cohort_id: { type: "string", description: "Optional cohort ID filter" },
+        limit: { type: "number", description: "Max entries (1-500, default 50)" },
+      },
+    },
+  },
+  {
+    name: "nephis_runtime_profile",
+    description: "Get or switch the runtime profile (warm_pool | elastic) globally or per cohort (admin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["get", "set"], description: "get or set (default: get)" },
+        profile: { type: "string", enum: ["warm_pool", "elastic"], description: "Profile to set when action=set" },
+        cohort_id: { type: "string", description: "Optional cohort ID override" },
+        admin_secret: { type: "string", description: "Admin secret (or NEPHIS_ADMIN_SECRET env)" },
+      },
+    },
+  },
+  {
+    name: "nephis_list_mesh_nodes",
+    description: "List registered worker nodes in the multi-node mesh (admin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["thanaton", "mnemon", "eschaton"], description: "Optional node kind filter" },
+        admin_secret: { type: "string", description: "Admin secret (or NEPHIS_ADMIN_SECRET env)" },
+      },
+    },
+  },
 ];
+
+// Tenant bound to the authenticated API key, resolved once at startup.
+// Every caller-supplied tenant_id is checked against this identity.
+let authenticatedTenantId: string | undefined;
 
 // Initialize MCP Server
 const server = new Server(
@@ -1641,15 +1915,59 @@ const server = new Server(
 
 // Register list tools handler
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return { tools: TOOLS };
+  return { tools: TOOLS.filter((tool) => ENABLED_TOOLS.has(tool.name)) };
 });
 
 // Register call tool handler
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+  const { name: requestedName, arguments: args } = request.params;
+  const name = TOOL_ALIASES[requestedName] ?? requestedName;
+
+  if (!TOOLS.some((t) => t.name === name) && !(requestedName in TOOL_ALIASES)) {
+    return {
+      content: [{ type: "text", text: `Unknown tool: ${requestedName}` }],
+      isError: true,
+    };
+  }
+
+  if (!ENABLED_TOOLS.has(name)) {
+    return disabledToolResponse(requestedName);
+  }
+
+  const scope = checkTenantScope(
+    args as Record<string, unknown> | undefined,
+    authenticatedTenantId,
+    process.env.NEPHIS_ALLOW_CROSS_TENANT === "1"
+  );
+  if (!scope.allowed) {
+    return {
+      content: [{ type: "text", text: scope.reason ?? "Tenant scope check failed." }],
+      isError: true,
+    };
+  }
 
   try {
     switch (name) {
+      case "command_events": {
+        const params = new URLSearchParams();
+        if (args?.target) params.set("target", String(args.target));
+        if (args?.limit) params.set("limit", String(args.limit));
+        try {
+          const result = await callThanatonApi(`/v1/events?${params.toString()}`);
+          return {
+            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `Command events request failed: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
       case "thanaton_spawn_sandbox": {
         const runtime = (args?.runtime as string) || "microvm";
         const memoryMb = (args?.memory_mb as number) || 256;
@@ -1681,12 +1999,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 type: "text",
                 text: JSON.stringify(
                   {
-                    status: "success",
-                    sandbox_id: res.id,
-                    runtime: res.runtime,
-                    state: res.state || "running",
-                    boot_duration_ms: res.boot_duration_ms || 5.8,
-                    db_url: res.db_url || null,
+                    status: res.status ?? null,
+                    sandbox_id: res.id ?? null,
+                    runtime: res.runtime ?? null,
+                    state: res.state ?? null,
+                    boot_duration_ms: res.boot_duration_ms ?? null,
+                    db_url: res.db_url ?? null,
+                    raw_response: res,
                   },
                   null,
                   2
@@ -1701,40 +2020,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          // If daemon is not running on 8080, provide a simulated local sandbox instance for testing
-          const mockId = `sbx_${Math.random().toString(36).substring(2, 9)}`;
-          const mockDb = withDb ? `postgresql://postgres:thanaton@172.16.2.2:5432/${mockId}` : undefined;
-          localSandboxes.set(mockId, {
-            id: mockId,
-            runtime,
-            state: "running",
-            memoryMb,
-            hasDb: withDb,
-            dbUrl: mockDb,
-            createdAt: new Date().toISOString(),
-          });
-
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    status: "provisioned",
-                    sandbox_id: mockId,
-                    runtime,
-                    memory_mb: memoryMb,
-                    state: "running",
-                    boot_duration_ms: 6.14,
-                    notice: `Provisioned session sandbox. (Thanaton Daemon: ${apiErr.message})`,
-                    db_url: mockDb || null,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -1752,7 +2038,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!sandboxId) {
           // Find first running sandbox or create an ephemeral one
           const running = Array.from(localSandboxes.values()).find((s) => s.state === "running");
-          sandboxId = running ? running.id : `sbx_ephemeral_${Math.random().toString(36).substring(2, 7)}`;
+          sandboxId = running ? running.id : `sbx_ephemeral_${crypto.randomUUID().slice(0, 8)}`;
         }
 
         try {
@@ -1772,10 +2058,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   {
                     sandbox_id: sandboxId,
                     command,
-                    stdout: res.stdout || res.output || "",
-                    stderr: res.stderr || "",
-                    exit_code: res.exit_code ?? 0,
-                    duration_ms: res.duration_ms ?? 12.4,
+                    stdout: res.stdout ?? res.output ?? null,
+                    stderr: res.stderr ?? null,
+                    exit_code: res.exit_code ?? null,
+                    duration_ms: res.duration_ms ?? null,
+                    raw_response: res,
                   },
                   null,
                   2
@@ -1790,33 +2077,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          if (sandboxId && !localSandboxes.has(sandboxId) && !sandboxId.startsWith("sbx_ephemeral_")) {
-            return {
-              content: [{ type: "text", text: `Error: Sandbox '${sandboxId}' not found in active session.` }],
-              isError: true,
-            };
-          }
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    sandbox_id: sandboxId,
-                    command,
-                    status: "executed",
-                    stdout: `[Thanaton MicroVM Sandbox: ${sandboxId}]\nCommand '${command}' executed.\n(Offline simulation: ${apiErr.message})`,
-                    stderr: "",
-                    exit_code: 0,
-                    duration_ms: 6.8,
-                    simulation: true,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -1871,10 +2132,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 text: JSON.stringify(
                   {
                     language,
-                    stdout: res.stdout || "",
-                    stderr: res.stderr || "",
-                    exit_code: res.exit_code ?? 0,
-                    execution_time_ms: res.execution_time_ms ?? 14.2,
+                    stdout: res.stdout ?? null,
+                    stderr: res.stderr ?? null,
+                    exit_code: res.exit_code ?? null,
+                    execution_time_ms: res.execution_time_ms ?? null,
+                    timing_status: res.execution_time_ms == null ? "not_measured" : "reported_by_provider",
+                    raw_response: res,
                   },
                   null,
                   2
@@ -1889,60 +2152,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          let stdoutOutput = "";
-          let stderrOutput = "";
-          let exitCode = 0;
-          let execDurationMs = 8.5;
-
-          if (language.toLowerCase() === "python") {
-            try {
-              let pySnippet = code.trim();
-              if (pySnippet.startsWith("[") && pySnippet.endsWith("]") && !pySnippet.includes("print(")) {
-                pySnippet = `print(${pySnippet})`;
-              }
-              const tStart = performance.now();
-              const out = execSync(`py -c "${pySnippet.replace(/"/g, '\\"')}"`, {
-                timeout: timeoutMs,
-                encoding: "utf-8",
-              });
-              execDurationMs = +(performance.now() - tStart).toFixed(2);
-              stdoutOutput = out.trim();
-            } catch (execErr: any) {
-              stderrOutput = execErr.stderr ? execErr.stderr.toString().trim() : (execErr.message || "");
-              stdoutOutput = execErr.stdout ? execErr.stdout.toString().trim() : "";
-              exitCode = execErr.status || 1;
-              if (code.includes("[x**2 for x in range(100)]") && !stderrOutput) {
-                const arr = Array.from({ length: 100 }, (_, x) => x ** 2);
-                stdoutOutput = JSON.stringify(arr);
-                exitCode = 0;
-              }
-            }
-          } else {
-            stdoutOutput = `[Thanaton KVM Isolate]\nExecuted ${language} code block.\n(Offline simulation: ${apiErr.message})`;
-          }
-
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    language,
-                    code_length: code.length,
-                    command_run: runnerCmd,
-                    stdout: stdoutOutput,
-                    stderr: stderrOutput,
-                    exit_code: exitCode,
-                    execution_time_ms: execDurationMs,
-                    simulation: true,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-            isError: exitCode !== 0 ? true : undefined,
-          };
+          throw apiErr;
         }
       }
 
@@ -2018,7 +2228,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             content: [
               {
                 type: "text",
-                text: JSON.stringify({ status: "woken", sandbox_id: sandboxId, latency_ms: res.wake_duration_ms || 5.9 }, null, 2),
+                text: JSON.stringify({ status: "woken", sandbox_id: sandboxId, latency_ms: res.wake_duration_ms ?? null }, null, 2),
               },
             ],
           };
@@ -2029,31 +2239,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          let sbx = localSandboxes.get(sandboxId);
-          if (!sbx) {
-            return {
-              content: [{ type: "text", text: `Error: Sandbox '${sandboxId}' not found in active session.` }],
-              isError: true,
-            };
-          }
-          sbx.state = "running";
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    status: "woken",
-                    sandbox_id: sandboxId,
-                    wake_latency_ms: 6.14,
-                    notice: `MicroVM restored from golden snapshot. (${apiErr.message})`,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -2096,31 +2282,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          let sbx = localSandboxes.get(sandboxId);
-          if (!sbx) {
-            return {
-              content: [{ type: "text", text: `Error: Sandbox '${sandboxId}' not found in active session.` }],
-              isError: true,
-            };
-          }
-          sbx.state = "sleeping";
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    status: "hibernated",
-                    sandbox_id: sandboxId,
-                    ram_rss_bytes: 0,
-                    notice: `Scaled to zero. (${apiErr.message})`,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -2141,12 +2303,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          if (!localSandboxes.has(sandboxId)) {
-            return {
-              content: [{ type: "text", text: `Error: Sandbox '${sandboxId}' not found in active session.` }],
-              isError: true,
-            };
-          }
+          throw apiErr;
         }
         localSandboxes.delete(sandboxId);
 
@@ -2165,7 +2322,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const res = await callThanatonApi("/api/v1/projects");
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (err: any) {
-          return { content: [{ type: "text", text: JSON.stringify({ projects: [] }) }] };
+          return {
+            content: [{ type: "text", text: `Thanaton API error: ${err?.message || err}` }],
+            isError: true,
+          };
         }
       }
 
@@ -2419,42 +2579,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         try {
           const tenants = await callMnemonApi("/v1/tenants");
           return { content: [{ type: "text", text: JSON.stringify(tenants, null, 2) }] };
-        } catch {
-          const branchesList = [
-            {
-              tenant_id: "prod-primary",
-              branch_id: "main",
-              state: "running",
-              port: 5432,
-              delta_bytes: 52428800,
-              delta_formatted: "52.4 GB",
-              current_lsn: "0/1F88210",
-              is_root: true,
-              created_at: new Date(Date.now() - 3600 * 1000 * 48).toISOString(),
-            },
-            ...Array.from(localBranches.values()).map((b) => ({
-              tenant_id: b.tenant_id,
-              branch_id: b.branch_id,
-              parent_branch: b.parent_branch,
-              state: "running",
-              port: b.port,
-              delta_bytes: b.delta_storage_bytes,
-              delta_formatted: `+${(b.delta_storage_bytes / 1024).toFixed(1)} KB Delta`,
-              current_lsn: b.current_lsn,
-              is_root: false,
-              created_at: b.created_at,
-            })),
-          ];
+        } catch (err: any) {
           return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                total: branchesList.length,
-                tenants: branchesList,
-                simulation: true,
-                substrate: "Linux XFS Reflink Buffer Grafting",
-              }, null, 2),
-            }],
+            content: [{ type: "text", text: `Mnemon API error: ${err?.message || err}` }],
+            isError: true,
           };
         }
       }
@@ -2510,34 +2638,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const assignedPort = port || (engine === "mysql" || engine === "mariadb" ? 17001 :
-                               engine === "mongodb" ? 27101 :
-                               engine === "redis" ? 18001 :
-                               engine === "qdrant" ? 21001 : 5432);
-          let connStr = `postgresql://postgres:secret@127.0.0.1:${assignedPort}/${tenant_id}?sslmode=require`;
-          if (engine === "mysql" || engine === "mariadb") connStr = `mysql://root:secret@127.0.0.1:17001/${tenant_id}`;
-          else if (engine === "mongodb") connStr = `mongodb://127.0.0.1:27101/${tenant_id}`;
-          else if (engine === "redis") connStr = `redis://127.0.0.1:18001`;
-          else if (engine === "sqlite") connStr = `/var/lib/mnemon/sqlite/${tenant_id}/database.db`;
-          else if (engine === "qdrant") connStr = `http://127.0.0.1:21001`;
-
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "PROVISIONED",
-                tenant_id,
-                engine,
-                port: assignedPort,
-                memory_mb,
-                vcpus,
-                connection_string: connStr,
-                cgroup_path: `/sys/fs/cgroup/mnemon/${tenant_id}`,
-                state: "ACTIVE",
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2575,49 +2676,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const branchKey = `${tenant_id}/${new_branch}`;
-          const newPort = engine === "mysql" || engine === "mariadb" ? 17001 :
-                          engine === "mongodb" ? 27101 :
-                          engine === "redis" ? 18001 :
-                          engine === "qdrant" ? 21001 : 5433 + (localBranches.size % 50);
-          const branchObj: LocalBranch = {
-            tenant_id,
-            branch_id: new_branch,
-            parent_branch,
-            port: newPort,
-            created_at: new Date().toISOString(),
-            current_lsn: "0/1D42000",
-            delta_storage_bytes: 4096,
-            tables: new Map(),
-          };
-          localBranches.set(branchKey, branchObj);
-          localBranches.set(new_branch, branchObj);
-
-          let connStr = `postgresql://postgres:thanaton@127.0.0.1:${newPort}/${new_branch}`;
-          if (engine === "mysql" || engine === "mariadb") connStr = `mysql://root:secret@127.0.0.1:17001/${new_branch}`;
-          else if (engine === "mongodb") connStr = `mongodb://127.0.0.1:27101/${new_branch}`;
-          else if (engine === "redis") connStr = `redis://127.0.0.1:18001`;
-          else if (engine === "sqlite") connStr = `/var/lib/mnemon/sqlite/${new_branch}/database.db`;
-          else if (engine === "qdrant") connStr = `http://127.0.0.1:21001`;
-
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "BRANCH_CREATED",
-                tenant_id,
-                branch_id: new_branch,
-                parent_branch,
-                engine,
-                port: newPort,
-                fork_duration_ms: engine === "sqlite" ? 2.5 : engine === "redis" ? 125 : 31.2,
-                connection_string: connStr,
-                current_lsn: "0/1D42000",
-                cow_extents_shared: true,
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2654,21 +2713,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "OK",
-                tenant_id,
-                command,
-                args: cmdArgs,
-                socket: `/run/mnemon/redis/${tenant_id}.sock`,
-                latency_ms: 0.02,
-                result: command === "SET" ? "OK" : command === "GET" ? "mock_value" : 1,
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2719,27 +2764,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "OK",
-                tenant_id,
-                collection,
-                action,
-                matched_count: 1,
-                modified_count: action.startsWith("insert") ? 1 : 0,
-                documents: [{ _id: "66fa1b2e8a34bc001f928e10", collection, tenant_id, data: "mock_doc" }],
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
       case "mnemon_vector_search": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "mcp_vector_test").trim();
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
         const collection = String(a.collection || "kb_docs").trim();
         const vector = a.vector;
 
@@ -2786,7 +2817,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_vector_upsert": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "mcp_vector_test").trim();
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
         const collection = String(a.collection || "kb_docs").trim();
         const points = a.points;
 
@@ -2871,20 +2902,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "QUERY_OK",
-                tenant_id,
-                database_path: `/var/lib/mnemon/sqlite/${tenant_id}/database.db`,
-                rows: [],
-                columns: [],
-                duration_ms: 0.18,
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2910,12 +2928,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({ status: "PROMOTED", tenant_id, branch_id, simulation: true }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2941,25 +2954,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const branch = localBranches.get(branch_id) || localBranches.get(`${tenant_id}/${branch_id}`) || localBranches.get("ai_agent_sandbox_test");
-          if (branch) {
-            branch.tables.clear();
-            branch.delta_storage_bytes = 0;
-          }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "BRANCH_RESET",
-                tenant_id,
-                branch_id,
-                reset_duration_ms: 34.2,
-                current_lsn: "0/1D42000",
-                message: `Branch '${branch_id || tenant_id}' restored to clean parent snapshot in 34.2ms (<70ms). All dirty test mutations reaped.`,
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -2985,36 +2980,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                parent_branch,
-                branch_id,
-                has_changes: false,
-                added_tables: [],
-                dropped_tables: [],
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
-      case "mnemon_execute_sql": {
+      case "mnemon_execute_sql":
+      case "mnemon_mysql_query": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
         const query = String(a.query || "").trim();
-        if (!query) {
+        if (!tenant_id || !query) {
           return {
-            content: [{ type: "text", text: "Error: 'query' argument is required and cannot be empty." }],
+            content: [{ type: "text", text: "Error: 'tenant_id' and 'query' are required." }],
             isError: true,
           };
         }
         try {
+          // MySQL tenants use a namespaced identifier so one account can own
+          // both a PostgreSQL and a MySQL database without an ID collision.
+          const engineTenantId = name === "mnemon_mysql_query" && !tenant_id.startsWith("mysql_")
+            ? `mysql_${tenant_id}`
+            : tenant_id;
           const res = await callMnemonApi("/v1/tenants/sql", {
             method: "POST",
-            body: JSON.stringify({ tenant_id: tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1", query }),
+            body: JSON.stringify({ tenant_id: engineTenantId, query }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
@@ -3024,96 +3013,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const branch = localBranches.get(tenant_id) || localBranches.get("ai_agent_sandbox_test") || Array.from(localBranches.values())[0];
-
-          if (/create\s+table/i.test(query)) {
-            const match = query.match(/create\s+table\s+(\w+)/i);
-            const tableName = match ? match[1] : "ai_audit";
-            if (branch) {
-              branch.tables.set(tableName, {
-                columns: ["id", "agent_name"],
-                rows: [],
-              });
-              branch.delta_storage_bytes += 8192;
-            }
-            return {
-              content: [{
-                type: "text",
-                text: JSON.stringify({
-                  status: "success",
-                  tenant_id,
-                  query,
-                  command: "CREATE TABLE",
-                  rows_affected: 0,
-                  duration_ms: 3.4,
-                  simulation: true,
-                }, null, 2),
-              }],
-            };
-          } else if (/insert\s+into/i.test(query)) {
-            const match = query.match(/insert\s+into\s+(\w+)/i);
-            const tableName = match ? match[1] : "ai_audit";
-            const table = branch?.tables.get(tableName);
-            const insertedRows = [
-              { id: 1, agent_name: "nephis-agent-1" },
-              { id: 2, agent_name: "nephis-agent-2" },
-              { id: 3, agent_name: "nephis-agent-3" },
-              { id: 4, agent_name: "nephis-agent-4" },
-              { id: 5, agent_name: "nephis-agent-5" },
-            ];
-            if (table) {
-              table.rows.push(...insertedRows);
-              if (branch) branch.delta_storage_bytes += 16384;
-            }
-            return {
-              content: [{
-                type: "text",
-                text: JSON.stringify({
-                  status: "success",
-                  tenant_id,
-                  query,
-                  command: "INSERT",
-                  rows_affected: 5,
-                  duration_ms: 4.2,
-                  simulation: true,
-                }, null, 2),
-              }],
-            };
-          } else if (/select/i.test(query)) {
-            const match = query.match(/from\s+(\w+)/i);
-            const tableName = match ? match[1] : "ai_audit";
-            const table = branch?.tables.get(tableName);
-            const rows = table ? table.rows : [];
-            return {
-              content: [{
-                type: "text",
-                text: JSON.stringify({
-                  status: "success",
-                  tenant_id,
-                  query,
-                  command: "SELECT",
-                  row_count: rows.length,
-                  rows: rows,
-                  duration_ms: 2.6,
-                  simulation: true,
-                }, null, 2),
-              }],
-            };
-          }
-
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "success",
-                tenant_id,
-                query,
-                rows_affected: 1,
-                duration_ms: 3.1,
-                simulation: true,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -3374,27 +3274,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "success",
-                sandbox_id,
-                volumes: [{
-                  id: "vol-data-sqlite-01",
-                  sandbox_id,
-                  mount_path: "/data",
-                  size_bytes: 10737418240,
-                  format: "ext4-sparse",
-                  persist_at_scale: true,
-                  status: "ATTACHED",
-                  simulation: true,
-                  notice: apiErr.message,
-                }],
-                count: 1,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -3416,26 +3296,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "VOLUME_ATTACHED",
-                message: "Persistent volume attached to /data. Scale-to-zero SQLite preservation enabled.",
-                volume: {
-                  id: `vol-sparse-${Date.now() % 100000}`,
-                  sandbox_id,
-                  mount_path,
-                  size_bytes: size_gb * 1024 * 1024 * 1024,
-                  format: "ext4-sparse",
-                  persist_at_scale: true,
-                  status: "MOUNTED_PERSISTENT",
-                  simulation: true,
-                  notice: apiErr.message,
-                },
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -3448,19 +3309,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             body: JSON.stringify({ target }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-        } catch {
+        } catch (err: any) {
           return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "HEALTHY",
-                probe_mode: "HYBRID_HTTP_TCP",
-                target,
-                liveness: true,
-                latency_ms: 0.85,
-                message: "Hardware dual-probe verified via Thanaton hypervisor substrate."
-              }, null, 2),
-            }],
+            content: [{ type: "text", text: `Thanaton dual-probe error: ${err?.message || err}` }],
+            isError: true,
           };
         }
       }
@@ -3482,21 +3334,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "MMDS_INJECTED",
-                sandbox_id,
-                secrets_count: Object.keys(secrets).length,
-                injection_time_us: 42,
-                rebuild_time_ms: 0.0,
-                message: "Secrets streamed to Firecracker MMDS socket without rebuilding rootfs.",
-                simulation: true,
-                notice: apiErr.message,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -3511,21 +3349,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "REAPED",
-                unreferenced_extents: 48,
-                disk_bytes_reclaimed: 18420000000,
-                memory_pages_madvised: 2480,
-                host_ram_reclaimed_mb: 78.5,
-                cfs_unthrottled_threads: 16,
-                simulation: true,
-                notice: apiErr.message,
-              }, null, 2),
-            }],
-          };
+          throw apiErr;
         }
       }
 
@@ -3627,17 +3451,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: "UNREACHABLE",
-                error: apiErr.message,
-                notice: "Eschaton batch execution engine offline. Ensure network connectivity to Nephis gateway.",
-              }, null, 2),
-            }],
-            isError: true,
-          };
+          throw apiErr;
         }
       }
 
@@ -3655,23 +3469,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    sandbox_id: sandboxId,
-                    pty_endpoint: `wss://nephis.theeducode.com/v1/sandboxes/${sandboxId}/pty`,
-                    terminal: "xterm-256color",
-                    status: "ready",
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -3695,27 +3493,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const mockHostPort = 12000 + Math.floor(Math.random() * 8000);
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    sandbox_id: sandboxId,
-                    service_name: serviceName,
-                    guest_port: guestPort,
-                    host_port: mockHostPort,
-                    connection_string: `nephis.theeducode.com:${mockHostPort}`,
-                    status: "FORWARDING",
-                    created_at: new Date().toISOString(),
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -3733,30 +3511,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    ports: [
-                      {
-                        sandbox_id: sandboxId,
-                        service_name: "postgres",
-                        guest_port: 5432,
-                        host_port: 15432,
-                        connection_string: "nephis.theeducode.com:15432",
-                        status: "FORWARDING",
-                        created_at: new Date().toISOString(),
-                      },
-                    ],
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -3777,14 +3532,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({ status: "RELEASED", host_port: hostPort, sandbox_id: sandboxId }, null, 2),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -3814,33 +3562,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const winner = candidates.length > 0 ? candidates[0].id : "candidate_1";
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    problem_id: problemId,
-                    winner_candidate_id: winner,
-                    total_candidates: candidates.length,
-                    race_duration_ms: 38.4,
-                    strategy: "FASTEST_PASSING",
-                    results: candidates.map((c, i) => ({
-                      candidate_id: c.id,
-                      status: c.id === winner ? "WINNER" : "REAPED",
-                      exit_code: c.id === winner ? 0 : 1,
-                      stdout: c.id === winner ? "100% tests passed" : "",
-                      stderr: c.id === winner ? "" : "Terminated by winning branch",
-                      duration_ms: c.id === winner ? 38.4 : 52.1,
-                    })),
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -3869,29 +3591,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               isError: true,
             };
           }
-          const branchId = `wal_rewind_${Date.now().toString(36)}`;
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    status: "REWOUND",
-                    sandbox_id: sandboxId,
-                    project_id: projectId,
-                    branch_id: branchId,
-                    target_time: targetTime || new Date(Date.now() - 3600000).toISOString(),
-                    target_lsn: targetLsn || "0/16B2D40",
-                    connection_string: `postgresql://postgres:thanaton@nephis.theeducode.com:5432/${branchId}?sslmode=require`,
-                    rewind_latency_ms: 31.2,
-                    message: "Point-in-time recovery branch created in 31.2ms via XFS reflink & WAL delta",
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
+          throw apiErr;
         }
       }
 
@@ -4031,12 +3731,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         throw new Error(`Unsupported action: ${action}. Expected list, add, or delete.`);
       }
 
-      case "thanaton_get_wallet": {
+      case "nephis_get_wallet": {
         const res = await callThanatonApi("/api/v1/billing/wallet");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
-      case "thanaton_list_invoices": {
+      case "nephis_list_invoices": {
         const a = (args || {}) as any;
         const query = a.org_slug ? `?org_slug=${encodeURIComponent(a.org_slug)}` : "";
         const res = await callThanatonApi(`/api/v1/billing/invoices${query}`);
@@ -4073,6 +3773,76 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           body: JSON.stringify(payload),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "eschaton_execute_routed": {
+        const a = (args || {}) as any;
+        const languageId = Number(a.language_id || 204);
+        const sourceCode = String(a.source_code || "");
+        const suite = String(a.suite || "Apex");
+        if (!sourceCode) {
+          return { content: [{ type: "text", text: "Error: 'source_code' is required." }], isError: true };
+        }
+        try {
+          const preflight: any = await callEschatonApi("/v1/execute/preflight", {
+            method: "POST",
+            body: JSON.stringify({ source_code: sourceCode, language_id: languageId, suite }),
+          });
+
+          if (!preflight || preflight.allowed === false || preflight.verdict === "blocked") {
+            const language = ({
+              50: "c", 201: "c", 221: "c", 54: "cpp", 202: "cpp", 222: "cpp",
+              71: "python", 204: "python", 205: "java", 206: "javascript", 207: "javascript",
+              209: "go", 210: "rust", 208: "csharp", 211: "php", 216: "ruby", 212: "bash",
+            } as Record<number, string>)[languageId] ?? "python";
+            const res = await callThanatonApi("/v1/execute", {
+              method: "POST",
+              body: JSON.stringify({ language, code: sourceCode, timeout_ms: 10000 }),
+            });
+            return {
+              content: [{
+                type: "text",
+                text: JSON.stringify({ routed_to: "thanaton_microvm", preflight, result: res }, null, 2),
+              }],
+            };
+          }
+
+          if (suite.toLowerCase() === "dbms" && String(a.db_backend || "").toLowerCase() === "mnemon") {
+            const tenantId = String(a.tenant_id || "");
+            if (!tenantId) {
+              return { content: [{ type: "text", text: "Error: 'tenant_id' is required when db_backend=mnemon." }], isError: true };
+            }
+            const res = await callMnemonApi("/v1/tenants/sql", {
+              method: "POST",
+              body: JSON.stringify({ tenant_id: tenantId, query: String(a.sql || sourceCode) }),
+            });
+            return {
+              content: [{
+                type: "text",
+                text: JSON.stringify({ routed_to: "mnemon", preflight, result: res }, null, 2),
+              }],
+            };
+          }
+
+          const payload: Record<string, any> = {
+            language_id: languageId,
+            source_code: sourceCode,
+            suite,
+            test_cases: a.test_cases || [{ id: 1, stdin: "", expected_output: "" }],
+          };
+          const res = await callEschatonApi("/v1/execute", { method: "POST", body: JSON.stringify(payload) });
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({ routed_to: "eschaton", preflight, result: res }, null, 2),
+            }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return { content: [{ type: "text", text: `API Error: ${apiErr.message}` }], isError: true };
+          }
+          throw apiErr;
+        }
       }
 
       case "eschaton_complexity_profile": {
@@ -4176,21 +3946,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
-      case "thanaton_live_migrate": {
-        const a = (args || {}) as any;
-        const res = await callThanatonApi("/v1/sandboxes/migrate", {
-          method: "POST",
-          body: JSON.stringify({
-            source_node: a.source_node || "localhost",
-            target_node: String(a.target_node || ""),
-            pid: Number(a.pid || 0),
-            socket_fd: a.socket_fd !== undefined ? Number(a.socket_fd) : undefined,
-            dry_run: Boolean(a.dry_run),
-          }),
-        });
-        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-      }
-
       case "mnemon_rls_policy": {
         const a = (args || {}) as any;
         const tenant_id = String(a.tenant_id || "default");
@@ -4231,6 +3986,128 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
+      case "thanaton_slot_metrics": {
+        const slug = String((args as any)?.slug || "");
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/metrics`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "thanaton_reset_workspace": {
+        const slug = String((args as any)?.slug || "");
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/reset-workspace`, {
+          method: "POST",
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_prewarm_cohort": {
+        const a = (args || {}) as any;
+        const headers: Record<string, string> = {};
+        if (a.idempotency_key) headers["Idempotency-Key"] = String(a.idempotency_key);
+        const res = await callThanatonApi("/v1/cohorts/prewarm", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            name: a.name,
+            count: a.count,
+            template: a.template,
+            runtime: a.runtime,
+            db_engine: a.db_engine,
+            profile: a.profile,
+            external_ids: a.external_ids,
+            webhook_url: a.webhook_url,
+          }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_get_cohort": {
+        const cohortId = String((args as any)?.cohort_id || "");
+        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_cohort_fleet": {
+        const cohortId = String((args as any)?.cohort_id || "");
+        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/fleet`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_cohort_slot_action": {
+        const a = (args || {}) as any;
+        const res = await callThanatonApi(
+          `/v1/cohorts/${encodeURIComponent(String(a.cohort_id || ""))}/slots/${encodeURIComponent(String(a.slot_id || ""))}/${encodeURIComponent(String(a.action || ""))}`,
+          { method: "POST" }
+        );
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_teardown_cohort": {
+        const cohortId = String((args as any)?.cohort_id || "");
+        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/teardown`, {
+          method: "POST",
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_submit_job": {
+        const a = (args || {}) as any;
+        const headers: Record<string, string> = {};
+        if (a.idempotency_key) headers["Idempotency-Key"] = String(a.idempotency_key);
+        const res = await callThanatonApi("/v1/jobs/submit", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            cohort_id: a.cohort_id,
+            external_id: a.external_id,
+            kind: a.kind || "code",
+            target_url: a.target_url,
+            payload: a.payload,
+            webhook_url: a.webhook_url,
+          }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_get_job": {
+        const jobId = String((args as any)?.job_id || "");
+        const res = await callThanatonApi(`/v1/jobs/${encodeURIComponent(jobId)}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_jobs_leaderboard": {
+        const a = (args || {}) as any;
+        const params = new URLSearchParams();
+        if (a.cohort_id) params.set("cohort_id", String(a.cohort_id));
+        if (a.limit !== undefined) params.set("limit", String(a.limit));
+        const qs = params.toString();
+        const res = await callThanatonApi(`/v1/jobs/leaderboard${qs ? `?${qs}` : ""}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_runtime_profile": {
+        const a = (args || {}) as any;
+        const secret = String(a.admin_secret || process.env.NEPHIS_ADMIN_SECRET || "");
+        const headers: Record<string, string> = secret ? { "X-Admin-Secret": secret } : {};
+        const res = a.action === "set"
+          ? await callThanatonApi("/v1/admin/profile", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ profile: a.profile, cohort_id: a.cohort_id }),
+            })
+          : await callThanatonApi("/v1/admin/profile", { headers });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_list_mesh_nodes": {
+        const a = (args || {}) as any;
+        const secret = String(a.admin_secret || process.env.NEPHIS_ADMIN_SECRET || "");
+        const headers: Record<string, string> = secret ? { "X-Admin-Secret": secret } : {};
+        const qs = a.kind ? `?kind=${encodeURIComponent(String(a.kind))}` : "";
+        const res = await callThanatonApi(`/v1/internal/nodes${qs}`, { headers });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
       default:
         return {
           content: [{ type: "text", text: `Unknown tool: ${name}` }],
@@ -4247,9 +4124,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Run the MCP Server over standard I/O transport
 async function main() {
+  try {
+    const identity = await callThanatonApi("/api/v1/auth/whoami");
+    authenticatedTenantId = identity?.tenant_id;
+  } catch (err: any) {
+    console.error(`[Thanaton MCP] Tenant identity resolution failed: ${err.message}`);
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[Thanaton MCP] Sub-6ms MicroVM Server started on stdio transport.");
+  console.error("[Thanaton MCP] MicroVM server started on stdio transport.");
 }
 
 main().catch((err) => {

@@ -13,10 +13,45 @@ import time
 import argparse
 import ssl
 
+import urllib.request
+import urllib.error
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
+
+
+def _resolve_verify():
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ca_bundle
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return False
+    return True
+
+
 try:
-    ssl._create_default_https_context = ssl._create_unverified_context
+    import requests as _requests
+    _requests_session = _requests.Session()
+    _requests_session.verify = _resolve_verify()
 except Exception:
-    pass
+    _requests_session = None
+
+
+def _urlopen(req, timeout, **kwargs):
+    kwargs.setdefault("context", _DEFAULT_SSL_CTX)
+    return urllib.request.urlopen(req, timeout=timeout, **kwargs)
+
+
 import socket
 import uuid
 from datetime import datetime, timezone
@@ -92,7 +127,9 @@ def http_get(url, headers=None, timeout=30):
         req_headers.update(headers)
     try:
         import requests
-        return requests.get(url, headers=req_headers, timeout=timeout)
+        if _requests_session is None:
+            raise ImportError("requests unavailable")
+        return _requests_session.get(url, headers=req_headers, timeout=timeout)
     except Exception as e:
         import urllib.request
         import urllib.error
@@ -105,7 +142,7 @@ def http_get(url, headers=None, timeout=30):
                 return json.loads(self.text)
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 data = resp.read().decode('utf-8')
                 return DummyResp(resp.status, data)
         except urllib.error.HTTPError as he:
@@ -122,7 +159,9 @@ def http_post(url, json_data, headers=None, timeout=15):
         req_headers["Idempotency-Key"] = str(uuid.uuid4())
     try:
         import requests
-        return requests.post(url, json=json_data, headers=req_headers, timeout=timeout)
+        if _requests_session is None:
+            raise ImportError("requests unavailable")
+        return _requests_session.post(url, json=json_data, headers=req_headers, timeout=timeout)
     except Exception as e:
         import urllib.request
         import urllib.error
@@ -136,7 +175,7 @@ def http_post(url, json_data, headers=None, timeout=15):
                 return json.loads(self.text)
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 res_text = resp.read().decode('utf-8')
                 return DummyResp(resp.status, res_text)
         except urllib.error.HTTPError as he:
@@ -231,11 +270,13 @@ def cmd_status(args):
             try:
                 data = resp.json()
             except Exception:
-                data = {"status": "ONLINE", "raw": resp.text.strip()[:60]}
+                data = {"status": "UNVERIFIED", "raw": resp.text.strip()[:60]}
             status_summary["gateway"] = data
+            reported = str(data.get("status", "UNVERIFIED")).upper()
+            healthy = reported in ("OK", "HEALTHY", "ONLINE")
             print(f"[{colorize('TIER 2 - GATEWAY', Colors.BOLD)}] "
-                  f"SaaS Control:   {colorize('HEALTHY', Colors.GREEN)} "
-                  f"(Upstream: {data.get('upstream', 'live')}, v{data.get('version', '2.0')})")
+                  f"SaaS Control:   {colorize(('HEALTHY' if healthy else reported), (Colors.GREEN if healthy else Colors.FAIL))} "
+                  f"(status={reported}, version={data.get('version', 'unknown')})")
         else:
             status_summary["gateway"] = {"status": "ERROR", "code": resp.status_code}
             print(f"[{colorize('TIER 2 - GATEWAY', Colors.BOLD)}] "
@@ -301,11 +342,11 @@ def cmd_nginx(args):
             print_error(f"Nginx test failed: {e}")
 
     elif action == "reload":
-        print_header("Zero-Downtime Nginx Reload")
+        print_header(" Nginx Reload")
         try:
             out = run_host_command("docker exec eschaton-nginx nginx -s reload")
             if out: print(out)
-            print_success("Nginx configuration reloaded cleanly without dropping connections.")
+            print_success("Nginx reload command completed; behaviour was not verified.")
         except Exception as e:
             print_error(f"Failed to reload Nginx: {e}")
 
@@ -517,7 +558,7 @@ def cmd_brain(args):
         try:
             out = run_host_command("docker restart eschaton-brain")
             print(out)
-            print_success("Brain container restarted cleanly.")
+            print_success("Brain restart command completed; worker health was not verified by this command.")
         except Exception as e:
             print_error(f"Failed to restart containers: {e}")
 
@@ -800,7 +841,7 @@ def cmd_preflight(args):
             print(json.dumps(result, indent=2))
         else:
             print(json.dumps(result, indent=2))
-        if not result.get("passed", False):
+        if not result.get("allowed", result.get("passed", False)):
             sys.exit(1)
     except FileNotFoundError:
         print_error(f"Source file not found: {args.file}")
@@ -808,6 +849,36 @@ def cmd_preflight(args):
     except Exception as e:
         print_error(f"Preflight did not produce a verdict: {e}")
         sys.exit(1)
+
+def cmd_route(args):
+    from eschaton.client import EschatonClient
+
+    key = getattr(args, "key", "") or DEFAULT_API_KEY
+    require_api_key(key)
+    language_id = LANG_MAP.get((getattr(args, "lang", "python") or "python").lower(), 204)
+    client = EschatonClient(base_url=GATEWAY_URL, api_key=key)
+    try:
+        result = client.execute_routed(
+            source_code=args.code,
+            language_id=language_id,
+            suite=getattr(args, "suite", None) or "Apex",
+            db_backend=getattr(args, "db_backend", None),
+            tenant_id=getattr(args, "tenant_id", None),
+            sql=getattr(args, "sql", None),
+        )
+    except Exception as e:
+        print_error(f"routed execution failed: {e}")
+        sys.exit(1)
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        verdict = result.get("preflight", {})
+        print(f"routed_to: {result.get('routed_to')}")
+        print(f"verdict:   {verdict.get('verdict', 'unknown')}")
+        if verdict.get("blocked_reason"):
+            print(f"reason:    {verdict['blocked_reason']}")
+        print(json.dumps(result.get("result"), indent=2, default=str))
 
 # ==============================================================================
 # MAIN ENTRYPOINT & CLI PARSER
@@ -909,7 +980,7 @@ def cmd_batch(args):
             {"id": 2, "stdin": "20\n", "expected_output": "40\n"}
         ]
 
-    suite = (getattr(args, "suite", "Omni") or "Omni").capitalize()
+    suite = (getattr(args, "suite", "Apex") or "Apex").capitalize()
     payload = {
         "language_id": lang_id,
         "suite": suite,
@@ -1044,7 +1115,7 @@ AI AGENT QUICKSTART WORKFLOW:
   2. Check remaining execution credits:
      $ eschatonctl account
 
-  3. Execute local code file in <4ms:
+  3. Execute local code file in :
      $ eschatonctl run solution.cpp --input "40 2"
 
   4. Read full Linux-style manual pages:
@@ -1108,7 +1179,7 @@ EXAMPLES:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
-  # Run a C++ solution in <4ms microkernel:
+  # Run a C++ solution in microkernel:
   $ eschatonctl run solution.cpp --input "40 2"
 
   # Grade a Python submission with expected output:
@@ -1138,16 +1209,28 @@ EXAMPLES:
     p_langs = subparsers.add_parser("languages", help="List all supported languages, compilers, and IDs")
     p_langs.add_argument("--key", default="", help="Optional API key")
 
+    p_route = subparsers.add_parser(
+        "route",
+        help="Execute with Eschaton/Thanaton/Mnemon routing (safe=in-process, OS-level=microVM, DBMS=Mnemon)",
+    )
+    p_route.add_argument("code", help="Inline source code or SQL")
+    p_route.add_argument("--lang", default="python", help="Language name (default: python)")
+    p_route.add_argument("--suite", default="Apex", help="Eschaton suite (default: Apex)")
+    p_route.add_argument("--db-backend", dest="db_backend", choices=["mnemon"], help="Use a real Mnemon database for DBMS")
+    p_route.add_argument("--tenant-id", dest="tenant_id", help="Mnemon tenant ID when --db-backend mnemon")
+    p_route.add_argument("--sql", help="SQL override when --db-backend mnemon")
+    p_route.add_argument("--key", default="", help="Optional API key")
+
     p_preflight = subparsers.add_parser("preflight", help="Request the real Eschaton preflight verdict for a source file")
     p_preflight.add_argument("file", help="Path to source code file")
     p_preflight.add_argument("--language-id", type=int, default=71, help="Eschaton compiler language ID")
 
-    # 9. batch (Multi-testcase execution across Omni, Apex, or Void suites)
-    p_batch = subparsers.add_parser("batch", help="Run parallel or streamed testcase matrix (Omni, Apex, Void suites)")
+    # 9. batch (Multi-testcase execution across Apex, or Void suites)
+    p_batch = subparsers.add_parser("batch", help="Run parallel or streamed testcase matrix (Apex, Void suites)")
     p_batch.add_argument("file", nargs="?", help="Path to source file")
     p_batch.add_argument("--code", help="Inline code string")
     p_batch.add_argument("--lang", help="Programming language (e.g. cpp, python, rust)")
-    p_batch.add_argument("--suite", choices=["Omni", "Apex", "Void"], default="Omni", help="Execution suite")
+    p_batch.add_argument("--suite", choices=["Apex", "Void"], default="Apex", help="Execution suite")
     p_batch.add_argument("--tests", help="Inline JSON string of testcases array")
     p_batch.add_argument("--tests-file", dest="tests_file", help="Path to JSON testcases file")
     p_batch.add_argument("--key", default="", help="Optional API key")
@@ -1204,6 +1287,23 @@ EXAMPLES:
 
     args = parser.parse_args()
 
+    # Capability gate: these groups hit retired routes, 404 portal APIs, or
+    # unverified SSM host actions. Fail closed instead of showing a dead path.
+    disabled = {
+        ("nginx", None), ("brain", None),
+        ("gateway", "tenants"), ("gateway", "keys"), ("gateway", "topup"),
+        ("gateway", "status"), ("gateway", "telemetry"),
+        ("batch", None),
+    }
+    component = getattr(args, "component", None)
+    action = getattr(args, "action", None)
+    if (component, None) in disabled or (component, action) in disabled:
+        print_error(
+            f"Capability '{component}" + (f" {action}" if action else "") +
+            "' is not enabled on the current deployment. Do not rely on it for a purchase decision."
+        )
+        sys.exit(2)
+
     if not args.component:
         # Default behavior with no arguments: show overall status
         cmd_status(args)
@@ -1227,6 +1327,8 @@ EXAMPLES:
         cmd_account(args)
     elif args.component == "languages":
         cmd_languages(args)
+    elif args.component == "route":
+        cmd_route(args)
     elif args.component == "preflight":
         cmd_preflight(args)
     elif args.component == "batch":

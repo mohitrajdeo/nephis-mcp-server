@@ -33,43 +33,43 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
 
 {colorize("DESCRIPTION", BOLD)}
     {colorize("Eschaton", BOLD)} is the sovereign high-throughput code evaluation fabric.
-    Features the <4ms Void microkernel, 50-test parallel fan-out (Apex engine in 38ms),
+    Features the Void microkernel, 50-test parallel fan-out (Apex engine in ),
     Valgrind memory leak profiling, empirical Big-O complexity benchmarking,
     and ephemeral in-memory PostgreSQL 16 / MySQL 8.4 database sandboxes.
 
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
     1. Inspect Supported Compilers: {colorize("eschatonctl languages", GREEN)}
     2. Check Tenant Credits:        {colorize("eschatonctl account", GREEN)}
-    3. Run Code File (<4ms):         {colorize("eschatonctl run solution.cpp --input \"10 20\"", GREEN)}
+    3. Run Code File ():         {colorize("eschatonctl run solution.cpp --input \"10 20\"", GREEN)}
     4. 50-Test Parallel Batch:      {colorize("eschatonctl batch solution.cpp --tests-file testcases.json", GREEN)}
     5. Big-O Complexity Benchmark:  {colorize("eschatonctl complexity solution.cpp --input 1000", GREEN)}
     6. Memory Leak Sanitization:    {colorize("eschatonctl sanitize solution.cpp", GREEN)}
     7. Ephemeral SQL Sandbox:       {colorize("eschatonctl dbms solution.py --database postgres", GREEN)}
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
-    {colorize("run", GREEN)}           Execute local source file (C++, Rust, Python, Go, Java, Zig, TS)
-    {colorize("exec", GREEN)}          Submit inline code string to live cluster in real-time
-    {colorize("batch", GREEN)}         Evaluate up to 50 test cases concurrently in 38ms (Apex fanout)
-    {colorize("complexity", GREEN)}    Deterministic hardware instruction counting & Big-O analyzer
-    {colorize("sanitize", GREEN)}      ASan + UBSan memory safety, leak, and buffer overflow profiling
-    {colorize("dbms", GREEN)}          Automated SQL database grading with ephemeral schema injection
-    {colorize("fileio", GREEN)}        Filesystem sandbox grading with input and output files
+    {colorize("run", GREEN)} Execute local source file (C++, Rust, Python, Go, Java, Zig, TS)
+    {colorize("exec", GREEN)} Submit inline code string to live cluster in real-time
+    {colorize("batch", GREEN)} Evaluate up to 50 test cases concurrently in (Apex fanout)
+    {colorize("complexity", GREEN)} Deterministic hardware instruction counting & Big-O analyzer
+    {colorize("sanitize", GREEN)} ASan + UBSan memory safety, leak, and buffer overflow profiling
+    {colorize("dbms", GREEN)} Automated SQL database grading with ephemeral schema injection
+    {colorize("fileio", GREEN)} Filesystem sandbox grading with input and output files
     {colorize("special-judge", GREEN)} Custom validator / test checker evaluation
-    {colorize("account", GREEN)}       Inspect tenant credits, tier, and rate limit status
-    {colorize("languages", GREEN)}     List all 15+ supported compilers, versions, and language IDs
-    {colorize("status", GREEN)}        Comprehensive health check across edge proxy, gateway, and brain
-    {colorize("gateway", GREEN)}       Tier 2: SaaS Gateway, tenant governance & credit top-ups
-    {colorize("brain", GREEN)}         Tier 3: Compiler Microkernel & Worker Fleet status
-    {colorize("nginx", GREEN)}         Tier 1: Nginx Edge Proxy & SSL Management
-    {colorize("man", GREEN)}           Display Linux-style manual pages for any command
+    {colorize("account", GREEN)} Inspect tenant credits, tier, and rate limit status
+    {colorize("languages", GREEN)} List all 15+ supported compilers, versions, and language IDs
+    {colorize("status", GREEN)} Comprehensive health check across edge proxy, gateway, and brain
+    {colorize("gateway", GREEN)} Tier 2: SaaS Gateway, tenant governance & credit top-ups
+    {colorize("brain", GREEN)} Tier 3: Compiler Microkernel & Worker Fleet status
+    {colorize("nginx", GREEN)} Tier 1: Nginx Edge Proxy & SSL Management
+    {colorize("man", GREEN)} Display Linux-style manual pages for any command
 
 {colorize("GLOBAL OPTIONS", BOLD)}
-    {colorize("-h, --help", CYAN)}     Show summary CLI help and options
-    {colorize("--json", CYAN)}         Output deterministic machine-readable JSON for AI parsers
+    {colorize("-h, --help", CYAN)} Show summary CLI help and options
+    {colorize("--json", CYAN)} Output deterministic machine-readable JSON for AI parsers
 
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
-    {colorize("NEPHIS_API_KEY", YELLOW)}      Primary API authentication key
-    {colorize("ESCHATON_API_URL", YELLOW)}    Custom gateway URL (default: https://nephis.theeducode.com)
+    {colorize("NEPHIS_API_KEY", YELLOW)} Primary API authentication key
+    {colorize("ESCHATON_API_URL", YELLOW)} Custom gateway URL (default: https://nephis.theeducode.com)
 
 {colorize("MORE INFORMATION", BOLD)}
     Run {colorize("eschatonctl man <command>", GREEN)} for detailed argument documentation,
@@ -110,7 +110,7 @@ COMMAND_MANS = {
 
     {colorize("--suite SUITE", BOLD)}
         Execution suite engine:
-        • Void: <4ms ultra-fast microkernel (default for C/C++)
+        • Void: ultra-fast microkernel (default for C/C++)
         • Apex: High concurrency parallel runner (Judge0 drop-in)
         • Valgrind: Memory leak & buffer overflow instrumenter
         • Complexity: Empirical hardware Big-O asymptotic analyzer
@@ -120,7 +120,7 @@ COMMAND_MANS = {
         Output raw, machine-readable JSON containing time, memory, stdout, and status.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
-    {colorize("# Example 1: Run C++ solution in <4ms with stdin", DIM)}
+    {colorize("# Example 1: Run C++ solution in with stdin", DIM)}
     eschatonctl run solution.cpp --input "40 2"
 
     {colorize("# Example 2: Grade Python submission against expected output", DIM)}
@@ -156,7 +156,7 @@ COMMAND_MANS = {
     "batch": f"""{colorize("ESCHATONCTL-BATCH(1)", BOLD)}            {colorize("User Manual", DIM)}            {colorize("ESCHATONCTL-BATCH(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    eschatonctl-batch - Evaluate up to 50 test cases concurrently in 38ms (Apex fanout)
+    eschatonctl-batch - Evaluate up to 50 test cases concurrently in (Apex fanout)
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("eschatonctl batch", GREEN)} [{colorize("FILE", YELLOW)}] [{colorize("--code", CYAN)} {colorize("CODE", YELLOW)}] [{colorize("--tests-file", CYAN)} {colorize("JSON_FILE", YELLOW)}]
@@ -164,8 +164,8 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Evaluates a solution against up to 50 distinct test cases simultaneously.
-    Instead of serial execution (50 x 50ms = 2500ms), Eschaton fans out across
-    dedicated hypervisor worker threads in 38ms total batch wall time.
+    Instead of serial execution (50 x  = ), Eschaton fans out across
+    dedicated hypervisor worker threads in total batch wall time.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--tests-file JSON_FILE", BOLD)}
@@ -222,7 +222,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Instantiates an ephemeral in-memory PostgreSQL 16, MySQL 8.4, or SQLite database
-    in <80ms. Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
+    in . Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
     and completely tears down the database sandbox upon completion.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
@@ -307,6 +307,6 @@ def print_man_page(command: str = None) -> None:
         print(COMMAND_MANS[cmd_key])
     else:
         print(f"[!] No manual entry found for 'eschatonctl {command}'.", file=sys.stderr)
-        print(f"    Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
-        print(f"    Run 'eschatonctl man' for general overview.", file=sys.stderr)
+        print(f" Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
+        print(f" Run 'eschatonctl man' for general overview.", file=sys.stderr)
         sys.exit(1)

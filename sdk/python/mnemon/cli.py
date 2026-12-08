@@ -11,10 +11,15 @@ import urllib.parse
 import urllib.request
 import ssl
 
-try:
-    ssl._create_default_https_context = ssl._create_unverified_context
-except Exception:
-    pass
+def _build_ssl_context(*args, **kwargs) -> ssl.SSLContext:
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle, *args, **kwargs)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context(*args, **kwargs)
+
+ssl._create_default_https_context = _build_ssl_context
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -100,7 +105,7 @@ def request(method: str, path: str, body: Optional[Dict[str, Any]] = None, exit_
         if not exit_on_error:
             raise
         print(f"[!] Cannot connect to Mnemon-DB daemon at {url}: {e.reason}", file=sys.stderr)
-        print("    Ensure 'mnemon-daemon' or 'nephis-gateway' is running.", file=sys.stderr)
+        print(" Ensure 'mnemon-daemon' or 'nephis-gateway' is running.", file=sys.stderr)
         sys.exit(1)
 
 
@@ -227,18 +232,18 @@ def cmd_create(args):
     print_table(headers, rows)
     if claim_token and claim_token != "-":
         print(f"\n[INFO] Anonymous Database Created! Claim ownership to your account via:")
-        print(f"     mnemon claim {args.tenant_id} {claim_token}")
+        print(f" mnemon claim {args.tenant_id} {claim_token}")
 
 
 def cmd_freeze(args):
     res = request("POST", f"/v1/tenants/freeze?tenant={urllib.parse.quote(args.tenant_id)}")
-    print(f"[+] Tenant '{args.tenant_id}' frozen in Cgroups v2 (0.0% CPU usage).")
+    print(f"[+] Tenant '{args.tenant_id}' frozen in Cgroups v2 ( usage).")
 
 
 def cmd_resume(args):
     res = request("POST", f"/v1/tenants/unfreeze?tenant={urllib.parse.quote(args.tenant_id)}")
     dur = res.get("duration_ms", 0.0)
-    print(f"[+] Tenant '{args.tenant_id}' resumed in {dur:.2f}ms (<200us target).")
+    print(f"[+] Tenant '{args.tenant_id}' resumed in {dur:.2f}ms ( target).")
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +259,7 @@ def cmd_diff(args):
     diff = res.get("diff", "")
     migration = res.get("migration_ddl", "")
     if not diff.strip():
-        print("[OK] No schema differences detected between branches.")
+        print("[UNVERIFIED] Diff endpoint returned no diff data; this does NOT mean the branches are identical.")
     else:
         print("=== Schema Diff ===")
         print(diff)
@@ -285,7 +290,7 @@ def cmd_time_travel(args):
     dur = res.get("duration_ms", 0.0)
     print(f"[OK] Time-travel branch '{branch_id}' created at {args.time} in {dur:.2f}ms.")
     if res.get("database_url"):
-        print(f"    DATABASE_URL: {res['database_url']}")
+        print(f" DATABASE_URL: {res['database_url']}")
 
 
 def cmd_search(args):
@@ -302,7 +307,7 @@ def cmd_search(args):
     rows = res.get("rows", [])
     print(f"[OK] Search complete — engine: {mode}")
     if isinstance(rows, list):
-        print(f"    Returned {len(rows)} row(s):")
+        print(f" Returned {len(rows)} row(s):")
         import json as _json
         for row in rows:
             print("   ", _json.dumps(row))
@@ -320,9 +325,9 @@ def cmd_branch(args):
         "target_lsn": args.lsn,
         "engine": engine,
     }
-    print(f"[*] Creating instant {engine.upper()} CoW reflink branch '{args.new_branch}' from '{args.parent}'...")
+    print(f"[*] Creating {engine.upper()} CoW reflink branch '{args.new_branch}' from '{args.parent}'...")
     res = request("POST", "/v1/tenants/branch", body=payload)
-    print(f"[+] Branch '{res.get('branch_id')}' ({engine}) created at timeline {res.get('timeline_id')} in <10ms!")
+    print(f"[+] Branch '{res.get('branch_id')}' ({engine}) created at timeline {res.get('timeline_id')} in !")
 
 
 def cmd_branches(args):
@@ -409,12 +414,12 @@ def cmd_stats(args):
             freeze_state = "RUNNING"
             mem_str = "0.00 MB"
             peak_str = "0.00 MB"
-            cpu_str = "0.00 ms"
+            cpu_str = ""
             pids_str = "1"
 
             if cg and isinstance(cg, dict):
                 is_frozen = cg.get("frozen", False) or cg.get("state") == "PAUSED" or raw_state in ("PAUSED", "FROZEN")
-                freeze_state = "FROZEN (0% CPU)" if is_frozen else "RUNNING"
+                freeze_state = "FROZEN ()" if is_frozen else "RUNNING"
                 mem_bytes = cg.get("memory_bytes", 0)
                 peak_bytes = cg.get("memory_peak_bytes", 0)
                 cpu_usec = cg.get("cpu_usage_usec", 0)
@@ -426,7 +431,7 @@ def cmd_stats(args):
                 pids_str = str(pids_val) if pids_val else "-"
             else:
                 if raw_state in ("PAUSED", "FROZEN"):
-                    freeze_state = "FROZEN (0% CPU)"
+                    freeze_state = "FROZEN ()"
                 elif raw_state in ("ACTIVE", "RUNNING"):
                     freeze_state = "RUNNING"
 
@@ -467,10 +472,10 @@ def cmd_whoami(args):
         data = request("GET", "/v1/auth/whoami")
 
     print("==================================================================")
-    print("   MNEMON CONTROL PLANE: IDENTITY & RESOURCE LIMITS               ")
+    print(" MNEMON CONTROL PLANE: IDENTITY & RESOURCE LIMITS               ")
     print("==================================================================")
     if data.get("status") == "anonymous":
-        print("Status:          ANONYMOUS (Hacker Free Tier)")
+        print("Status: ANONYMOUS (Hacker Free Tier)")
         print("Memory Limit:    256 MB (Cgroup v2 boundary)")
     else:
         acct_id = data.get("account_id") or data.get("tenant_id", "anonymous")
@@ -618,17 +623,17 @@ def cmd_reconcile(args):
     can_merge = res.get("can_auto_merge", False)
     status_icon = "YES" if can_merge else "NO"
     print(f"[{status_icon}] 3-Way Schema Reconciliation: '{branch}' -> '{target}'")
-    print(f"    Safety Verdict:     {verdict}")
-    print(f"    Can Auto-Merge:     {'YES (Zero Downtime)' if can_merge else 'NO (Conflicts Blocked)'}")
-    print(f"    Estimated Lock Ms:  {res.get('estimated_lock_ms', 0)}ms")
+    print(f" Safety Verdict:     {verdict}")
+    print(f" Can Auto-Merge:     {'YES (Zero Downtime)' if can_merge else 'NO (Conflicts Blocked)'}")
+    print(f" Estimated Lock Ms:  {res.get('estimated_lock_ms', 0)}ms")
 
     conflicts = res.get("conflicts", [])
     if conflicts:
         print("\n=== Detected Schema Conflicts ===")
         for c in conflicts:
             print(f"  * [{c.get('type')}] Table: {c.get('table')}, Column: {c.get('column', '-')}")
-            print(f"    Description: {c.get('description')}")
-            print(f"    Resolution:  {c.get('resolution')}")
+            print(f" Description: {c.get('description')}")
+            print(f" Resolution:  {c.get('resolution')}")
 
     if res.get("generated_ddl"):
         print("\n=== Generated Reconciled Migration DDL ===")
@@ -647,7 +652,7 @@ def cmd_advisor(args):
     print(f"Project ID:              {res.get('project_id', project_id)}")
     print(f"Circuit Breaker Active:  {res.get('circuit_breaker_active')}")
     print(f"Statement Timeout:       {res.get('statement_timeout_ms')}ms (10s hard kill)")
-    print(f"Slow Query Tax Rate:     {res.get('slow_query_tax_rate_cr_per_s')} Credits/sec (>100ms CPU)")
+    print(f"Slow Query Tax Rate:     {res.get('slow_query_tax_rate_cr_per_s')} Credits/sec (> CPU)")
     print(f"Queries Analyzed:        {res.get('queries_analyzed')}\n")
 
     slow = res.get("slow_queries_detected", [])
@@ -672,40 +677,40 @@ def cmd_advisor(args):
         print("\nAutomated Index Recommendations:")
         for r in recs:
             print(f"  * Table: {r.get('table')}, Column: {r.get('column')} ({r.get('index_type')})")
-            print(f"    Speedup: {r.get('estimated_speedup')}")
-            print(f"    Reason:  {r.get('reason')}")
-            print(f"    DDL:     {r.get('suggested_ddl')}\n")
+            print(f" Speedup: {r.get('estimated_speedup')}")
+            print(f" Reason:  {r.get('reason')}")
+            print(f" DDL:     {r.get('suggested_ddl')}\n")
 
 
 def cmd_import(args):
-    """Zero-downtime 1-click database importer from Neon/Supabase."""
+    """ 1-click database importer from Neon/Supabase."""
     project_id = args.project_id
     if args.action == "start":
         payload = {"source_url": args.source}
         res = request("POST", f"/v1/projects/{urllib.parse.quote(project_id)}/import", body=payload)
-        print(f"[OK] Zero-Downtime Import Initiated for '{project_id}':")
-        print(f"    Import ID:        {res.get('import_id')}")
-        print(f"    Source Host:      {res.get('source_host')}")
-        print(f"    Phase:            {res.get('phase')}")
-        print(f"    Progress:         {res.get('progress_pct')}%")
-        print(f"    Tables Synced:    {res.get('tables_completed')} / {res.get('tables_total')}")
-        print(f"    Rows Transferred: {res.get('rows_transferred'):,}")
-        print(f"    Replication Lag:  {res.get('replication_lag_ms')}ms")
-        print(f"    Message:          {res.get('message')}")
+        print(f"[OK] Import Initiated for '{project_id}':")
+        print(f" Import ID:        {res.get('import_id')}")
+        print(f" Source Host:      {res.get('source_host')}")
+        print(f" Phase:            {res.get('phase')}")
+        print(f" Progress:         {res.get('progress_pct')}%")
+        print(f" Tables Synced:    {res.get('tables_completed')} / {res.get('tables_total')}")
+        print(f" Rows Transferred: {res.get('rows_transferred'):,}")
+        print(f" Replication Lag:  {res.get('replication_lag_ms')}ms")
+        print(f" Message:          {res.get('message')}")
     elif args.action == "status":
         res = request("GET", f"/v1/projects/{urllib.parse.quote(project_id)}/import/status")
         print(f"[OK] Import Status for '{project_id}':")
-        print(f"    Phase:            {res.get('phase')}")
-        print(f"    Progress:         {res.get('progress_pct')}%")
-        print(f"    Replication Lag:  {res.get('replication_lag_ms')}ms")
-        print(f"    Cutover Direct:   {res.get('cutover_direct_url')}")
-        print(f"    Cutover Pooled:   {res.get('cutover_pooled_url')}")
+        print(f" Phase:            {res.get('phase')}")
+        print(f" Progress:         {res.get('progress_pct')}%")
+        print(f" Replication Lag:  {res.get('replication_lag_ms')}ms")
+        print(f" Cutover Direct:   {res.get('cutover_direct_url')}")
+        print(f" Cutover Pooled:   {res.get('cutover_pooled_url')}")
     elif args.action == "cutover":
         res = request("POST", f"/v1/projects/{urllib.parse.quote(project_id)}/import/cutover")
         print(f"[OK] Cutover Complete! {res.get('message')}")
-        print(f"    Cutover Latency:  {res.get('cutover_time_ms')}ms")
-        print(f"    Direct URL:       {res.get('direct_connection')}")
-        print(f"    Pooled URL:       {res.get('pooled_connection')}")
+        print(f" Cutover Latency:  {res.get('cutover_time_ms')}ms")
+        print(f" Direct URL:       {res.get('direct_connection')}")
+        print(f" Pooled URL:       {res.get('pooled_connection')}")
 
 
 def cmd_quantize(args):
@@ -721,22 +726,22 @@ def cmd_quantize(args):
         }
         res = request("POST", f"/v1/projects/{urllib.parse.quote(project_id)}/vector/quantize", body=payload)
         print(f"[OK] Vector Quantization Configured for '{project_id}':")
-        print(f"    Table.Column:      {res.get('table')}.{res.get('column')}")
-        print(f"    Dimensions:        {res.get('dimensions')}")
-        print(f"    Type:              {res.get('quantization_type')} (PQ M={res.get('pq_m_subvectors')})")
-        print(f"    Compression Ratio: {res.get('compression_ratio')}")
-        print(f"    Memory Footprint:  {res.get('initial_ram_kb'):,} KB -> {res.get('compressed_ram_kb'):,} KB")
-        print(f"    Estimated Recall:  {res.get('estimated_recall')}")
-        print(f"    Generated DDL:     {res.get('index_ddl')}")
+        print(f" Table.Column:      {res.get('table')}.{res.get('column')}")
+        print(f" Dimensions:        {res.get('dimensions')}")
+        print(f" Type:              {res.get('quantization_type')} (PQ M={res.get('pq_m_subvectors')})")
+        print(f" Compression Ratio: {res.get('compression_ratio')}")
+        print(f" Memory Footprint:  {res.get('initial_ram_kb'):,} KB -> {res.get('compressed_ram_kb'):,} KB")
+        print(f" Estimated Recall:  {res.get('estimated_recall')}")
+        print(f" Generated DDL:     {res.get('index_ddl')}")
     elif args.action == "stats":
         res = request("GET", f"/v1/projects/{urllib.parse.quote(project_id)}/vector/stats")
         print(f"[OK] Vector Index Stats for '{project_id}':")
-        print(f"    Total Vectors:     {res.get('total_vectors'):,}")
-        print(f"    Dimensions:        {res.get('dimensions')}")
-        print(f"    Uncompressed RAM:  {res.get('uncompressed_ram_mb'):.1f} MB")
-        print(f"    Quantized RAM:     {res.get('quantized_ram_mb'):.1f} MB")
-        print(f"    Host RAM Saved:    {res.get('ram_saved_pct')}%")
-        print(f"    Index Mode:        {res.get('index_mode')}")
+        print(f" Total Vectors:     {res.get('total_vectors'):,}")
+        print(f" Dimensions:        {res.get('dimensions')}")
+        print(f" Uncompressed RAM:  {res.get('uncompressed_ram_mb'):.1f} MB")
+        print(f" Quantized RAM:     {res.get('quantized_ram_mb'):.1f} MB")
+        print(f" Host RAM Saved:    {res.get('ram_saved_pct')}%")
+        print(f" Index Mode:        {res.get('index_mode')}")
 
 
 def cmd_pooler(args):
@@ -838,7 +843,7 @@ def cmd_scaling(args):
             ["Min ACU", f"{sc.get('min_acu', 0.0):.1f} ACU ({int(sc.get('min_acu', 0.0)*2)} GB RAM)"],
             ["Max ACU", f"{sc.get('max_acu', 16.0):.1f} ACU ({int(sc.get('max_acu', 16.0)*2)} GB RAM)"],
             ["Current ACU", f"{sc.get('current_acu', 0.0):.1f} ACU"],
-            ["Scale-to-Zero", "ENABLED (Suspends to 0% CPU)" if sc.get("scale_to_zero_enabled") else "DISABLED (Always Warm)"],
+            ["Scale-to-Zero", "ENABLED (Suspends to )" if sc.get("scale_to_zero_enabled") else "DISABLED (Always Warm)"],
             ["Idle Suspend", f"{sc.get('idle_suspend_seconds', 300)}s"],
             ["Auto Freeze Profile", str(sc.get("auto_freeze_profile", "balanced_15s"))],
             ["Circuit Breaker", f"{sc.get('slow_query_circuit_breaker_ms', 5000)}ms"],
@@ -862,10 +867,10 @@ def cmd_scaling(args):
         res = request("POST", f"/v1/projects/{urllib.parse.quote(project_id)}/scaling", body=payload)
         sc = res.get("scaling", res) if isinstance(res, dict) else {}
         print(f"[OK] Autoscaling updated for '{project_id}':")
-        print(f"    Min ACU:       {sc.get('min_acu', 0.0):.1f} ACU")
-        print(f"    Max ACU:       {sc.get('max_acu', 16.0):.1f} ACU")
-        print(f"    Scale-to-Zero: {sc.get('scale_to_zero_enabled')}")
-        print(f"    Idle Suspend:  {sc.get('idle_suspend_seconds')}s")
+        print(f" Min ACU:       {sc.get('min_acu', 0.0):.1f} ACU")
+        print(f" Max ACU:       {sc.get('max_acu', 16.0):.1f} ACU")
+        print(f" Scale-to-Zero: {sc.get('scale_to_zero_enabled')}")
+        print(f" Idle Suspend:  {sc.get('idle_suspend_seconds')}s")
 
 def cmd_cdc(args):
     """Lethe Real-time Change Data Capture (CDC) streaming and introspection."""
@@ -901,7 +906,7 @@ def cmd_cdc(args):
             url += f"&replay_since={args.replay_since}"
         print(f"[*] Connecting to Lethe CDC real-time stream for project '{project_id}'...")
         print(f"[*] Filters: Table='{args.table}', Action='{args.event_action}'")
-        print("    Press Ctrl+C to disconnect.\n" + "-" * 70)
+        print(" Press Ctrl+C to disconnect.\n" + "-" * 70)
         req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
@@ -940,11 +945,11 @@ def cmd_snapshot(args):
                 payload["branch_id"] = args.branch
             res = api_post(f"/v1/projects/{tenant_id}/snapshots", payload)
             print(f"[OK] Created Database Snapshot:")
-            print(f"    ID:         {res.get('id')}")
-            print(f"    Name:       {res.get('name')}")
-            print(f"    Branch:     {res.get('branch_id')}")
-            print(f"    LSN:        {res.get('lsn')}")
-            print(f"    Created At: {res.get('created_at')}")
+            print(f" ID:         {res.get('id')}")
+            print(f" Name:       {res.get('name')}")
+            print(f" Branch:     {res.get('branch_id')}")
+            print(f" LSN:        {res.get('lsn')}")
+            print(f" Created At: {res.get('created_at')}")
         elif action == "list":
             res = api_get(f"/v1/projects/{tenant_id}/snapshots")
             snapshots = res.get("snapshots", []) if isinstance(res, dict) else res
@@ -975,14 +980,14 @@ def cmd_pitr(args):
         if action == "timelines":
             res = api_get(f"/v1/projects/{tenant_id}/pitr/timelines")
             print(f"[OK] PITR Restoration Windows for {tenant_id}:")
-            print(f"    Retention Period: {res.get('retention_days', 7)} days")
-            print(f"    Current LSN:      {res.get('current_lsn', 0)}")
-            print(f"    Earliest LSN:     {res.get('earliest_lsn', 0)}")
-            print(f"    Earliest Time:    {res.get('earliest_time', '')}")
-            print(f"    Latest Time:      {res.get('latest_time', '')}")
+            print(f" Retention Period: {res.get('retention_days', 7)} days")
+            print(f" Current LSN:      {res.get('current_lsn', 0)}")
+            print(f" Earliest LSN:     {res.get('earliest_lsn', 0)}")
+            print(f" Earliest Time:    {res.get('earliest_time', '')}")
+            print(f" Latest Time:      {res.get('latest_time', '')}")
             timelines = res.get("timelines", [])
             if timelines:
-                print("\n    Timelines:")
+                print("\n Timelines:")
                 headers = ["TIMELINE ID", "PARENT", "SWITCH LSN", "START TIME"]
                 rows = []
                 for tl in timelines:
@@ -999,11 +1004,11 @@ def cmd_pitr(args):
                 payload["target_lsn"] = args.lsn
             res = api_post(f"/v1/projects/{tenant_id}/pitr/restore", payload)
             print(f"[OK] Restored Point-In-Time Recovery Branch:")
-            print(f"    Project ID:    {res.get('project_id')}")
-            print(f"    Target Branch: {res.get('target_branch')}")
-            print(f"    Restored LSN:  {res.get('restored_lsn')}")
-            print(f"    Status:        {res.get('status')}")
-            print(f"    Message:       {res.get('message')}")
+            print(f" Project ID:    {res.get('project_id')}")
+            print(f" Target Branch: {res.get('target_branch')}")
+            print(f" Restored LSN:  {res.get('restored_lsn')}")
+            print(f" Status:        {res.get('status')}")
+            print(f" Message:       {res.get('message')}")
     except Exception as e:
         print(f"[!] PITR operation failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1016,10 +1021,10 @@ def cmd_version(args):
 def normalize_argv(argv: List[str]) -> List[str]:
     """
     Normalizes positional argument inversions so both syntaxes work seamlessly:
-      mnemon scale <project_id> get   <==>  mnemon scale get <project_id>
-      mnemon cdc <project_id> stats   <==>  mnemon cdc stats <project_id>
-      mnemon snapshot <id> list       <==>  mnemon snapshot list <id>
-      mnemon pitr <id> timelines      <==>  mnemon pitr timelines <id>
+      mnemon scale <project_id> get   <==> mnemon scale get <project_id>
+      mnemon cdc <project_id> stats   <==> mnemon cdc stats <project_id>
+      mnemon snapshot <id> list       <==> mnemon snapshot list <id>
+      mnemon pitr <id> timelines      <==> mnemon pitr timelines <id>
     """
     if len(argv) < 3:
         return argv
@@ -1068,10 +1073,10 @@ def cmd_rls(args):
             action=args.action,
         )
         print(f"[OK] Configured Row-Level Security (RLS) on '{args.table}':")
-        print(f"    Tenant:      {args.tenant_id}")
-        print(f"    Policy:      {res.get('policy_name')}")
-        print(f"    Status:      ACTIVE")
-        print(f"    SQL:         {res.get('sql')}")
+        print(f" Tenant:      {args.tenant_id}")
+        print(f" Policy:      {res.get('policy_name')}")
+        print(f" Status: ACTIVE")
+        print(f" SQL:         {res.get('sql')}")
     except Exception as e:
         print(f"[!] Failed to configure RLS policy: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1223,7 +1228,7 @@ AI AGENT QUICKSTART WORKFLOW:
   1. List active database tenants:
      $ mnemon list
 
-  2. Fork an instant zero-copy branch in <31ms:
+  2. Fork an zero-copy branch in :
      $ mnemon branch prod-db staging --parent main
 
   3. Execute SQL query on the branch:
@@ -1281,18 +1286,18 @@ EXAMPLES:
     p_freeze.set_defaults(func=cmd_freeze)
 
     # mnemon resume <tenant_id>
-    p_resume = subparsers.add_parser("resume", help="Wake tenant in <200us")
+    p_resume = subparsers.add_parser("resume", help="Wake tenant in ")
     p_resume.add_argument("tenant_id", help="Tenant identifier")
     p_resume.set_defaults(func=cmd_resume)
 
     # mnemon branch <tenant_id> <new_branch> [--parent main]
     p_branch = subparsers.add_parser(
         "branch",
-        help="Create instant CoW reflink branch",
+        help="Create CoW reflink branch",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
-  # Fork a staging branch from main in 31ms (0 initial disk allocated):
+  # Fork a staging branch from main in (0 initial disk allocated):
   $ mnemon branch prod-db staging --parent main
 
   # Fork a branch for an autonomous PR test:
@@ -1346,7 +1351,7 @@ EXAMPLES:
     p_sqlite.set_defaults(func=cmd_sqlite)
 
     # mnemon promote <tenant_id> <branch>
-    p_promote = subparsers.add_parser("promote", help="Promote a preview branch to primary root (zero-downtime)")
+    p_promote = subparsers.add_parser("promote", help="Promote a preview branch to primary root ()")
     p_promote.add_argument("tenant_id", help="Tenant identifier")
     p_promote.add_argument("branch", help="Branch identifier to promote")
     p_promote.set_defaults(func=cmd_promote)
@@ -1552,14 +1557,14 @@ EXAMPLES:
     p_adv.set_defaults(func=cmd_advisor)
 
     # mnemon import <project_id> {start,status,cutover}
-    p_imp = subparsers.add_parser("import", help="Zero-downtime database importer from Neon/Supabase")
+    p_imp = subparsers.add_parser("import", help=" database importer from Neon/Supabase")
     p_imp_sub = p_imp.add_subparsers(dest="action", required=True)
     p_imp_start = p_imp_sub.add_parser("start", help="Start continuous live replication from external database")
     p_imp_start.add_argument("project_id", help="Target project identifier")
     p_imp_start.add_argument("--source", required=True, help="External PostgreSQL connection URI (postgres://...)")
     p_imp_stat = p_imp_sub.add_parser("status", help="Inspect import progress and replication lag")
     p_imp_stat.add_argument("project_id", help="Target project identifier")
-    p_imp_cut = p_imp_sub.add_parser("cutover", help="Issue 1-click zero-downtime cutover signal")
+    p_imp_cut = p_imp_sub.add_parser("cutover", help="Issue 1-click cutover signal")
     p_imp_cut.add_argument("project_id", help="Target project identifier")
     p_imp.set_defaults(func=cmd_import)
 
@@ -1584,6 +1589,20 @@ EXAMPLES:
 
 
     args = parser.parse_args()
+
+    # Capability gate: these commands call documented 501/503 routes or SDK
+    # methods that raise NotImplementedError. Fail closed with an honest error.
+    disabled_funcs = {
+        "cmd_diff", "cmd_time_travel", "cmd_search", "cmd_import",
+        "cmd_pooler", "cmd_pitr",
+    }
+    if getattr(args.func, "__name__", "") in disabled_funcs:
+        print(
+            "ERROR: this capability is not enabled on the current deployment "
+            "(501/503 or unimplemented). Do not rely on it for a purchase decision."
+        )
+        raise SystemExit(2)
+
     args.func(args)
 
 

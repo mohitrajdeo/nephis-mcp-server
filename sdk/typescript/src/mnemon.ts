@@ -2,13 +2,13 @@
  * Mnemon-DB TypeScript SDK - High-Throughput Serverless PostgreSQL Client
  *
  * Provides native bindings for:
- *  - 31ms Zero-Copy XFS Reflink Branching
- *  - One-Click Schema Diff & Branch Reset (<50ms)
+ *  - Zero-Copy XFS Reflink Branching
+ *  - One-Click Schema Diff & Branch Reset ()
  *  - Continuous Point-in-Time Recovery (PITR) via Lethe WAL Replay
  *  - ParadeDB BM25 & PostgreSQL tsvector Full-Text Search
  *  - Managed PostgREST RESTful Data API Engine (/rest/v1/...)
  *  - Branching S3-Compatible Copy-on-Write Object Storage (/storage/v1/...)
- *  - Scale-to-Zero (<200µs transparent hardware wakeup)
+ *  - Scale-to-Zero ( transparent hardware wakeup)
  */
 
 declare const process: any;
@@ -62,6 +62,13 @@ export class MnemonError extends Error {
   }
 }
 
+// Capability gate: methods whose provider route is 501/503 or echo-only.
+const DISABLED_MNEMON_METHODS = new Set([
+  "mergeBranch", "schemaDiff", "timeTravel", "search", "configurePooler",
+  "getPitrTimelines", "restorePitr", "startImport", "getImportStatus",
+  "cutoverImport", "cloneVectorIndex", "autoFreezePolicy", "walRewind",
+]);
+
 export class MnemonClient {
   private apiUrl: string;
   private apiKey?: string;
@@ -74,10 +81,22 @@ export class MnemonClient {
       ? (process.env.MNEMON_API_KEY || process.env.NEPHIS_API_KEY)
       : undefined;
 
-    this.apiUrl = (options.apiUrl || envUrl || "https://nephis.theeducode.com/v1/db").replace(/\/+$/, "");
+    this.apiUrl = (options.apiUrl || envUrl || "https://db.theeducode.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey || envKey;
     this.proxyHost = options.proxyHost || "127.0.0.1";
     this.proxyPort = options.proxyPort || 5432;
+
+    return new Proxy(this, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && DISABLED_MNEMON_METHODS.has(prop)) {
+          throw new Error(
+            `Capability '${prop}' is not enabled on the current deployment ` +
+            `(501/503 or echo-only). Do not rely on it for a purchase decision.`
+          );
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
   }
 
   private getHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -598,7 +617,7 @@ export class MnemonClient {
 
   /**
    * Execute an atomic Redis command (GET, SET, INCR, HSET, EXPIRE) via Unix socket or TCP bridge.
-   * Runs in ~0.02ms (20 microseconds) for microsecond token bucket rate limiting.
+   * Runs in (20 microseconds) for microsecond token bucket rate limiting.
    */
   async redisCommand(
     tenantId: string,
@@ -607,10 +626,9 @@ export class MnemonClient {
   ): Promise<import("./types.js").RedisCommandResult> {
     const payload = {
       tenant_id: tenantId,
-      command: command.toUpperCase(),
-      args: args.map(String),
+      command: [command.toUpperCase(), ...args.map(String)].join(" ").trim(),
     };
-    return this.request<import("./types.js").RedisCommandResult>("POST", `/v1/projects/${encodeURIComponent(tenantId)}/redis`, { body: payload });
+    return this.request<import("./types.js").RedisCommandResult>("POST", "/v1/redis/tenants/query", { body: payload });
   }
 
   /**
@@ -621,17 +639,21 @@ export class MnemonClient {
     tenantId: string,
     options: import("./types.js").MongoQueryOptions
   ): Promise<import("./types.js").MongoQueryResult> {
-    return this.request<import("./types.js").MongoQueryResult>("POST", `/v1/projects/${encodeURIComponent(tenantId)}/mongo`, {
-      body: {
-        tenant_id: tenantId,
-        collection: options.collection,
-        action: options.action || "find",
-        filter: options.filter || {},
-        projection: options.projection,
-        pipeline: options.pipeline,
-        document: options.document,
-        documents: options.documents,
-      },
+    const collection = options.collection;
+    if (!/^[A-Za-z0-9_]+$/.test(collection)) {
+      throw new Error("Invalid MongoDB collection name");
+    }
+    const action = options.action || "find";
+    const filter = options.filter || {};
+    let query: string;
+    if (action === "insertOne") query = `db.${collection}.insertOne(${JSON.stringify(options.document || {})})`;
+    else if (action === "insertMany") query = `db.${collection}.insertMany(${JSON.stringify(options.documents || [])})`;
+    else if (action === "aggregate") query = `db.${collection}.aggregate(${JSON.stringify(options.pipeline || [])}).toArray()`;
+    else if (action === "findOne") query = `db.${collection}.findOne(${JSON.stringify(filter)})`;
+    else if (action === "count") query = `db.${collection}.countDocuments(${JSON.stringify(filter)})`;
+    else query = `db.${collection}.find(${JSON.stringify(filter)}).toArray()`;
+    return this.request<import("./types.js").MongoQueryResult>("POST", "/v1/mongodb/tenants/query", {
+      body: { tenant_id: tenantId, query },
     });
   }
 
@@ -643,14 +665,20 @@ export class MnemonClient {
     tenantId: string,
     options: import("./types.js").VectorSearchOptions
   ): Promise<import("./types.js").VectorSearchResult> {
-    return this.request<import("./types.js").VectorSearchResult>("POST", `/v1/projects/${encodeURIComponent(tenantId)}/vector/search`, {
+    try {
+      await this.request("POST", "/v1/qdrant/tenants", { body: { tenant_id: tenantId, max_memory_mb: 64 } });
+    } catch { /* already provisioned */ }
+    return this.request<import("./types.js").VectorSearchResult>("POST", "/v1/qdrant/tenants/proxy", {
       body: {
         tenant_id: tenantId,
-        collection: options.collection,
-        vector: options.vector,
-        limit: options.limit || 10,
-        filter: options.filter,
-        with_payload: options.withPayload !== false,
+        method: "POST",
+        path: `/collections/${encodeURIComponent(options.collection)}/points/search`,
+        body: {
+          vector: options.vector,
+          limit: options.limit || 10,
+          filter: options.filter,
+          with_payload: options.withPayload !== false,
+        },
       },
     });
   }
@@ -662,21 +690,28 @@ export class MnemonClient {
     tenantId: string,
     options: import("./types.js").VectorUpsertOptions
   ): Promise<import("./types.js").VectorUpsertResult> {
-    return this.request<import("./types.js").VectorUpsertResult>("POST", `/v1/projects/${encodeURIComponent(tenantId)}/vector/upsert`, {
+    try {
+      await this.request("POST", "/v1/qdrant/tenants", { body: { tenant_id: tenantId, max_memory_mb: 64 } });
+    } catch { /* already provisioned */ }
+    return this.request<import("./types.js").VectorUpsertResult>("POST", "/v1/qdrant/tenants/proxy", {
       body: {
         tenant_id: tenantId,
-        collection: options.collection,
-        points: options.points,
+        method: "PUT",
+        path: `/collections/${encodeURIComponent(options.collection)}/points?wait=true`,
+        body: { points: options.points },
       },
     });
   }
 
   /**
    * Execute an embedded SQLite query on an isolated single-file zero-daemon database branch.
-   * Branches in <2.5ms via raw FICLONE with 0 MB idle RAM footprint.
+   * Branches in via raw FICLONE with 0 MB idle RAM footprint.
    */
   async sqliteQuery(tenantId: string, sql: string): Promise<QueryResult> {
-    return this.request<QueryResult>("POST", `/v1/projects/${encodeURIComponent(tenantId)}/sqlite`, {
+    try {
+      await this.request("POST", "/v1/sqlite/tenants", { body: { tenant_id: tenantId } });
+    } catch { /* already provisioned */ }
+    return this.request<QueryResult>("POST", "/v1/sqlite/tenants/query", {
       body: { tenant_id: tenantId, query: sql },
     });
   }

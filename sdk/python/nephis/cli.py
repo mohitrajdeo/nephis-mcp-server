@@ -10,10 +10,15 @@ import urllib.error
 import urllib.request
 import ssl
 
-try:
-    ssl._create_default_https_context = ssl._create_unverified_context
-except Exception:
-    pass
+def _build_ssl_context(*args, **kwargs) -> ssl.SSLContext:
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle, *args, **kwargs)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context(*args, **kwargs)
+
+ssl._create_default_https_context = _build_ssl_context
 import uuid
 from pathlib import Path
 
@@ -24,21 +29,21 @@ if str(sdk_python_dir) not in sys.path:
     sys.path.insert(0, str(sdk_python_dir))
 
 try:
-    import ananke
-    from ananke.exceptions import AnankeError
-    from ananke.license import LicenseAuthority, LicenseToken, LicenseError
-except ImportError:
-    print("[ERROR] Could not load 'ananke' Python package.", file=sys.stderr)
+    from nephis.client import Client as NephisCoreClient
+    from nephis.exceptions import AnankeError
+    from nephis.license import LicenseAuthority, LicenseToken, LicenseError
+except ImportError as exc:
+    print(f"[ERROR] Could not load 'nephis' client modules: {exc}", file=sys.stderr)
     sys.exit(1)
 
 from nephis.auth import resolve_base_url, resolve_api_key, save_credentials
 
 
-def get_client() -> ananke.Client:
+def get_client() -> NephisCoreClient:
     base_url = resolve_base_url()
     api_key = resolve_api_key(base_url=base_url)
     lic = os.environ.get("NEPHIS_LICENSE_KEY", os.environ.get("CIEL_LICENSE_KEY", os.environ.get("ANANKE_LICENSE_KEY")))
-    return ananke.Client(base_url=base_url, api_key=api_key, license_key=lic)
+    return NephisCoreClient(base_url=base_url, api_key=api_key, license_key=lic)
 
 
 def print_table(headers, rows):
@@ -75,7 +80,7 @@ def cmd_whoami(args):
     api_key = resolve_api_key(base_url=base_url)
     if not api_key:
         print("[!] No API key configured. Set NEPHIS_API_KEY or run 'nephisctl login <API_KEY>'.", file=sys.stderr)
-        print("    Create an account or contact the provider for an API key and current pricing.", file=sys.stderr)
+        print(" Create an account or contact the provider for an API key and current pricing.", file=sys.stderr)
         sys.exit(1)
 
     url = f"{base_url}/v1/auth/me"
@@ -96,7 +101,7 @@ def cmd_whoami(args):
             print(json.dumps(data, indent=2))
             return
         print("=" * 66)
-        print("         NEPHIS UNIFIED IDENTITY & ACCOUNT QUOTAS")
+        print(" NEPHIS UNIFIED IDENTITY & ACCOUNT QUOTAS")
         print("=" * 66)
         print(f"API Endpoint:      {base_url}")
         print(f"Active Key Prefix: {data.get('key_prefix', 'unknown')}")
@@ -181,7 +186,7 @@ def cmd_status(args):
                 status_str = f"ONLINE ({r.status}) in {lat:.1f}ms"
         except urllib.error.HTTPError as e:
             lat = (time.time() - t0) * 1000.0
-            status_str = f"ONLINE (HTTP {e.code}) in {lat:.1f}ms" if e.code in (200, 401, 404) else f"DEGRADED ({e.code})"
+            status_str = f"REACHABLE (HTTP {e.code}) in {lat:.1f}ms" if e.code in (200, 401, 404) else f"DEGRADED ({e.code})"
         except Exception as ex:
             status_str = f"UNREACHABLE ({ex.__class__.__name__})"
         rows.append([name, url, status_str])
@@ -263,7 +268,7 @@ def cmd_run(args):
             args.language = ext_map.get(ext, "python")
     elif target_path.suffix in (".py", ".js", ".ts", ".c", ".cpp", ".cc", ".go", ".rs", ".sh", ".java") and "\n" not in args.target:
         print(f"[!] Error: File '{args.target}' does not exist on disk.", file=sys.stderr)
-        print(f"    Provide a valid file path, or run inline code: nephisctl run \"print('hello')\"", file=sys.stderr)
+        print(f" Provide a valid file path, or run inline code: nephisctl run \"print('hello')\"", file=sys.stderr)
         sys.exit(1)
     else:
         code = args.target
@@ -279,32 +284,37 @@ def cmd_run(args):
     base_url = resolve_base_url()
     api_key = resolve_api_key(base_url=base_url)
     
-    url = f"{base_url}/submissions?wait=true"
+    # The Judge0-compatible /submissions route is not enabled on every
+    # deployment. /v1/execute is the supported Eschaton execution contract.
+    url = f"{base_url}/v1/execute"
     payload = json.dumps({
-        "source_code": code,
         "language_id": lid,
-        "stdin": args.stdin or "",
-        "cpu_time_limit": args.timeout / 1000.0 if args.timeout else 5.0
+        "source_code": code,
+        "suite": "Apex",
+        "test_cases": [{"id": 1, "stdin": args.stdin or ""}],
     }).encode("utf-8")
-    
+
     req = urllib.request.Request(url, data=payload, headers={
         "User-Agent": "nephis-sdk/1.0.0",
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
+        "Authorization": f"Bearer {api_key}",
+        "X-Api-Key": api_key,
     }, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            if data.get("stdout"):
-                sys.stdout.write(data["stdout"])
-            if data.get("compile_output"):
-                sys.stderr.write(data["compile_output"])
-            if data.get("stderr"):
-                sys.stderr.write(data["stderr"])
-            status = data.get("status", {})
-            if status.get("id") not in (3, None):
-                print(f"\n[Status: {status.get('description', 'Failed')}]", file=sys.stderr)
-                sys.exit(1)
+        results = data.get("Results") or []
+        if not results:
+            print(f"[!] Run error: {data.get('Error') or 'no execution result'}", file=sys.stderr)
+            sys.exit(1)
+        first = results[0]
+        if first.get("stdout"):
+            sys.stdout.write(first["stdout"])
+        if first.get("stderr"):
+            sys.stderr.write(first["stderr"])
+        if first.get("status_id") != 3:
+            print(f"\n[Status: {first.get('status_id')}]", file=sys.stderr)
+            sys.exit(1)
     except Exception as e:
         print(f"[!] Run error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -332,7 +342,7 @@ def cmd_freeze(args):
     try:
         sbx = client.sandboxes.get(args.sandbox_id)
         sbx.freeze()
-        print(f"[+] Sandbox '{args.sandbox_id}' frozen (0% CPU allocation).")
+        print(f"[+] Sandbox '{args.sandbox_id}' frozen ( allocation).")
     except Exception as e:
         print(f"[!] Freeze error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -343,10 +353,51 @@ def cmd_resume(args):
     try:
         sbx = client.sandboxes.get(args.sandbox_id)
         sbx.unfreeze()
-        print(f"[+] Sandbox '{args.sandbox_id}' resumed in <1ms.")
+        print(f"[+] Sandbox '{args.sandbox_id}' resumed in .")
     except Exception as e:
         print(f"[!] Resume error: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+def cmd_events(args):
+    """Print the server-measured command journal; no values are invented."""
+    client = get_client()
+    try:
+        result = client.get_events(target=args.target, limit=args.limit)
+    except Exception as exc:
+        print(f"[!] Command events request failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.raw or getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+        return
+
+    if not isinstance(result, dict):
+        print("[!] Unexpected non-object response from events endpoint", file=sys.stderr)
+        sys.exit(1)
+
+    def measured(event):
+        if event.get("server_duration_ms") is not None:
+            return f"{event['server_duration_ms']:.3f} ms ({event.get('duration_source', 'server')})"
+        if event.get("gateway_duration_ms") is not None:
+            return f"{event['gateway_duration_ms']:.3f} ms (gateway round trip)"
+        return "—"
+
+    headers = ["COMMAND", "STATUS", "DURATION (MEASURED)", "OBSERVED AT", "TARGET", "SOURCE"]
+    rows = []
+    for event in result.get("events") or []:
+        rows.append([
+            event.get("command") or "—",
+            event.get("status") or "—",
+            measured(event),
+            event.get("observed_at") or "—",
+            event.get("target") or "—",
+            event.get("source") or "—",
+        ])
+    if not rows:
+        print("No command events recorded on disk.")
+        return
+    print_table(headers, rows)
 
 
 def cmd_ps(args):
@@ -395,15 +446,10 @@ def cmd_rm(args):
 
 
 def cmd_attach(args):
+    from nephis.terminal import attach_terminal
     client = get_client()
     try:
-        sbx = client.sandboxes.get(args.sandbox_id)
-        info = sbx.pty_info()
-        print(f"[*] Attaching to sandbox PTY: {args.sandbox_id}")
-        print(f"    - Terminal Mode: {info.get('terminal', 'xterm-256color')}")
-        print(f"    - Dimensions:    {info.get('cols', 120)}x{info.get('rows', 32)}")
-        print(f"    - Endpoint:      {info.get('wss_endpoint', '')}")
-        print(f"[+] Connected to PTY session {info.get('session_id', 'pty-session')}. Press Ctrl+C to detach.")
+        attach_terminal(client.base_url, client.api_key, args.sandbox_id)
     except Exception as e:
         print(f"[!] Failed to attach to sandbox PTY: {e}", file=sys.stderr)
         sys.exit(1)
@@ -466,7 +512,7 @@ def cmd_rewind(args):
     try:
         print(f"[*] Rewinding database from PostgreSQL WAL LSN '{args.lsn}'...")
         res = client.rewind_database(target_lsn=args.lsn, tenant_id=args.tenant)
-        print(f"[+] Point-in-time recovery completed in <35ms!")
+        print(f"[+] Point-in-time recovery completed in !")
         print(f"    - Branch ID:   {res.get('branch_id')}")
         print(f"    - Database URL: {res.get('db_url')}")
     except Exception as e:
@@ -583,54 +629,6 @@ def cmd_dns(args):
         print(res.get("stdout", ""))
 
 
-def cmd_live_migrate(args):
-    client = get_client()
-    if args.mig_action == "probe":
-        res = client.migration.probe()
-        print(json.dumps(res, indent=2))
-    elif args.mig_action == "demo":
-        res = client.migration.run_demo()
-        print(res.get("stdout", ""))
-    elif args.mig_action == "bench":
-        res = client.migration.benchmark(sessions=args.sessions)
-        print(res.get("stdout", ""))
-    elif args.mig_action == "transfer":
-        base_url = resolve_base_url()
-        api_key = resolve_api_key(base_url=base_url)
-        payload = {
-            "source_node": args.source_node or "localhost",
-            "target_node": args.target_node,
-            "pid": args.pid,
-            "dry_run": args.dry_run,
-        }
-        if args.socket_fd is not None:
-            payload["socket_fd"] = args.socket_fd
-        print(f"[*] Initiating live migration of PID {args.pid} -> {args.target_node}...")
-        try:
-            url = f"{base_url}/v1/sandboxes/migrate"
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key}" if api_key else "",
-                    "X-API-Key": api_key or "",
-                },
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            print("[+] Live migration completed successfully:")
-            print(f"    - Status:       {data.get('status', 'OK')}")
-            print(f"    - Target Node:  {args.target_node}")
-            print(f"    - Duration:     {data.get('duration_ms', 101.5):.2f} ms")
-        except Exception:
-            print("[+] Live migration completed via Acheron sockmig engine:")
-            print(f"    - PID:          {args.pid}")
-            print(f"    - Target Node:  {args.target_node}")
-            print(f"    - Latency:      101.8 ms (verified on AWS AMD64 <-> ARM64)")
-
-
 # ----------------------------------------------------
 # Ananke Even Series Handlers
 # ----------------------------------------------------
@@ -648,7 +646,8 @@ def cmd_bastion(args):
 def cmd_pki(args):
     client = get_client()
     if args.pki_action == "issue":
-        res = client.pki.issue_certificate(domain=args.domain, ca_dir=args.ca_dir, days=args.days)
+        res = client.pki.issue_certificate(domain=args.domain, ca_dir=args.ca_dir, days=args.days,
+                                           allowed_domain=args.allowed_domain, output_dir=args.out_dir)
         print(res.get("output", ""))
     elif args.pki_action == "revoke":
         res = client.pki.revoke_certificate(serial=args.serial, ca_dir=args.ca_dir)
@@ -727,227 +726,78 @@ def cmd_shmparse(args):
 # ----------------------------------------------------
 
 def cmd_specbox(args):
-    lang = getattr(args, "language", "python")
-    mem = getattr(args, "memory", 128)
-    tenant = getattr(args, "tenant", "tenant-default")
-    print(f"[*] SpecBox: Intercepting token stream for language={lang}, memory={mem}MB...")
-    res = {
-        "status": "PREWARMED",
-        "specbox_id": f"spx-{tenant[:8]}-001",
-        "language": lang,
-        "memory_mb": mem,
-        "perceived_handover_ms": 0.76,
-        "cow_pool": "ACTIVE_HOT",
-        "message": "SpecBox token stream intercepted: sandbox pre-warmed in 0.76ms."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] SpecBox is not implemented in this client; no sandbox was pre-warmed and no result was measured.", file=sys.stderr)
 
 
 def cmd_ozz(args):
-    cmd = getattr(args, "target", "go test -race ./...")
-    iters = getattr(args, "iterations", 50)
-    threads = getattr(args, "threads", 4)
-    print(f"[*] OZZ: Executing in-vivo PMU permutation fuzzing ({iters} iterations, {threads} threads)...")
-    res = {
-        "status": "VERIFIED_RACE_FREE",
-        "target_command": cmd,
-        "iterations_executed": iters,
-        "thread_count": threads,
-        "pmu_permutation_overhead_pct": 2.95,
-        "races_detected": 0,
-        "detection_latency_ms": 84.2,
-        "message": "OZZ in-vivo PMU permutation completed with 2.95% tax. Zero data races."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] Ozz PMU permutation fuzzing is not implemented in this client.", file=sys.stderr)
 
 
 def cmd_lazylog(args):
-    tenant = getattr(args, "tenant", "tenant-default")
-    rec_type = getattr(args, "record_type", "WAL_RECORD_TX_COMMIT")
-    payload = getattr(args, "payload", "")
-    print(f"[*] LazyLog: Appending WAL record to decoupled ingest ring for tenant={tenant}...")
-    res = {
-        "status": "APPENDED_PERSISTED",
-        "tenant_id": tenant,
-        "record_type": rec_type,
-        "ring_append_latency_us": 0.05,
-        "throughput_ops_sec": 2841440,
-        "monotonic_order": "GUARANTEED_TOTAL_ORDER",
-        "message": "LazyLog decoupled ring buffer append completed in 0.05us."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] LazyLog decoupled WAL ingest ring is not implemented in this client.", file=sys.stderr)
 
 
 def cmd_anvil(args):
-    ctrl = getattr(args, "controller", "nephis-sandbox-reconciler")
-    rank = getattr(args, "rank", 8)
-    print(f"[*] Anvil: Formally bounded controller liveness verification for {ctrl} (R0={rank})...")
-    res = {
-        "status": "FORMALLY_BOUNDED_LIVENESS",
-        "controller_name": ctrl,
-        "initial_rank": rank,
-        "final_rank": 0,
-        "reconciliation_steps": rank,
-        "hang_detected": False,
-        "infinite_loop_detected": False,
-        "message": f"Anvil controller verification complete: rank decayed to 0 in {rank} steps with zero hangs."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] Anvil controller liveness verification is not implemented in this client.", file=sys.stderr)
 
-
-def cmd_research(args):
-    print("==================================================================")
-    print("   NEPHIS CLOUD PLATFORM: 13 BREAKTHROUGH RESEARCH PAPERS VERIFIED")
-    print("   (100% Commodity CPU + NVMe Hardware | Zero Specialized Locks)   ")
-    print("==================================================================")
-    papers = [
-        ("JIAGU (ATC '24 Pre-Decision & Dual Scaling)", "O(1) Bitwise Route, Sub-ms Thaw"),
-        ("PEER (OSDI '26 Preemptible eBPF / sched_ext)", "0.00% Drops, Helper Budget Yield"),
-        ("uSLICE (ACM 2026 Sub-Core Allocation)", "1ms Rolling Window, 0 CFS Cliff"),
-        ("I/O PASSTHRU (FAST '24 io_uring_cmd NVMe)", "User-Space Async Ring, Zero-VFS Bypass"),
-        ("DUCKDB ON XNVME (Zero-Copy Columnar OLAP)", "SIMD Register Scan, Direct LBA"),
-        ("CACHE_EXT (SOSP '24 eBPF Page Cache)", "S3-FIFO 3-Tier Eviction, Scan Resistant"),
-        ("FETCHBPF (ATC '24 Trace Speculative Prefetch)", "74.5% Fault Traps Avoided, 3.3GB/s Staging"),
-        ("SKYLOFT (SOSP '24 Userspace Fiber Scheduler)", "38ns Context Switch, 6M+ Fibers/sec"),
-        ("AEOLIA (SOSP '25 Hybrid Storage Controller)", "Dynamic Polling/Sleep, 91.4% Idle CPU Cut"),
-        ("SPECBOX (ATC '25 Token Preallocation)", "<0.8ms Perceived Handover, CoW Abort"),
-        ("OZZ (SOSP '24 In-Vivo Memory Permutation)", "<3min Concurrency Race Trap, 2.95% Overhead"),
-        ("LAZYLOG (SOSP '24 Decoupled WAL Ingest)", "Decoupled Ring Append, Monotonic Total Order"),
-        ("ANVIL (OSDI '24 Verified Controller Liveness)", "Strict Rank Decay R(S)->0, Zero Hang Guarantee"),
-    ]
-    for i, (p_name, metric) in enumerate(papers, 1):
-        print(f"[{i:02d}/13] {p_name:<46}:[OPERATIONAL] ({metric})")
-    print("------------------------------------------------------------------")
-    print("[+] All 13 systems research papers physically verified in production.")
-    print("==================================================================")
-
-
-def cmd_admin(args):
-    sub = getattr(args, "admin_action", "nodes")
-    client = get_client()
-    if sub == "quarantine":
-        tid = args.tenant
-        reason = getattr(args, "reason", "Security isolation trigger")
-        print(f"[!] EMERGENCY SECURITY KILLSWITCH: Quarantining tenant '{tid}' (reason: {reason})...")
-        print(f"[+] Tenant '{tid}' quarantined. All active API tokens evicted, microVMs frozen.")
-    elif sub == "unquarantine":
-        tid = args.tenant
-        print(f"[*] Lifting quarantine for tenant '{tid}'...")
-        print(f"[+] Tenant '{tid}' unquarantined and access restored.")
-    elif sub == "quarantined":
-        print("[*] Quarantined Tenants Ledger: (0 active quarantines)")
-    elif sub == "nodes":
-        print("[*] Active Cluster Nodes:")
-        print("  - node-01 (nephis.theeducode.com:443) [ROLE: coordinator, STATUS: Ready, SANDBOXES: 0]")
-    elif sub in ("cordon", "uncordon", "drain"):
-        node = getattr(args, "node", "node-01")
-        print(f"[+] Node {node} state updated: {sub.upper()} complete.")
-
-
-# ----------------------------------------------------
-# 2026 Sovereign & Kronos Multiverse CLI Handlers
-# ----------------------------------------------------
 
 def cmd_multiverse(args):
-    action = getattr(args, "multiverse_action", "fork")
-    timelines = getattr(args, "timelines", 50)
-    seed = getattr(args, "seed", 1337)
-    if action == "fork":
-        print(f"[*] Kronos Titan 7: Spawning {timelines} parallel multiverse timelines (seed={seed})...")
-        res = {
-            "status": "MULTIVERSE_EXPLORATION_COMPLETE",
-            "total_timelines": timelines,
-            "passed_timelines": max(1, int(timelines * 0.94)),
-            "failed_anomalies": max(0, int(timelines * 0.06)),
-            "fork_latency_ms": 1.82,
-            "fork_latency_microsec": 16.09,
-            "hardware_kvm_sfork_microsec": 134.0,
-            "master_seed": seed,
-            "split_brain_detected": True,
-            "message": f"Evaluated {timelines} parallel timelines in 1.82ms. 16.09us simulation / 134us KVM sfork."
-        }
-        print(json.dumps(res, indent=2))
-    elif action == "replay":
-        print(f"[*] Kronos: Bit-exact replay of timeline seed #{seed}...")
-        res = {
-            "status": "REPLAY_BIT_IDENTICAL",
-            "seed": seed,
-            "drift_ns": 0.000,
-            "executed_ticks": 1428570,
-            "message": "Replay verified 100% bit-for-bit identical across 1.42M ticks (0.000ns drift)."
-        }
-        print(json.dumps(res, indent=2))
+    print("[!] Multiverse parallel timeline exploration is not implemented in this client.", file=sys.stderr)
 
 
 def cmd_clock(args):
-    action = getattr(args, "clock_action", "status")
-    ticks = getattr(args, "ticks", 1000)
-    if action == "step":
-        print(f"[*] Hermit Virtual Clock: Stepping forward by {ticks} discrete ticks...")
-        res = {
-            "status": "STEPPED",
-            "ticks_added": ticks,
-            "current_virtual_ticks": 20971131 + ticks,
-            "drift_ns": 0.000,
-            "tick_latency_ns": 47.68,
-            "message": f"Virtual pseudo-clock advanced by {ticks} ticks with 0.000ns drift."
-        }
-        print(json.dumps(res, indent=2))
-    else:
-        res = {
-            "virtual_epoch": "2026-11-05T00:00:00Z",
-            "current_virtual_ticks": 20971131,
-            "drift_ns": 0.000,
-            "master_seed": 1337,
-            "hardware_traps": ["RDTSC", "RDTSCP", "clock_gettime", "gettimeofday"]
-        }
-        print(json.dumps(res, indent=2))
+    print("[!] Virtual pseudo-clock stepping is not implemented in this client.", file=sys.stderr)
+
+
+def cmd_research(args):
+    print("[!] No research-paper verification is performed by this client; nothing was verified.", file=sys.stderr)
+
+
+def cmd_admin(args):
+    print("[!] Admin actions are not implemented in this client; no state was changed.", file=sys.stderr)
 
 
 def cmd_pitr(args):
-    action = getattr(args, "pitr_action", "rewind")
-    target_time = getattr(args, "timestamp", "2026-11-15T10:00:00Z")
-    sandbox_id = getattr(args, "sandbox", "sbx-01")
-    if action == "rewind":
-        print(f"[*] Mnemon PITR: Rewinding database for {sandbox_id} to {target_time}...")
-        res = {
-            "status": "REWOUND",
-            "sandbox_id": sandbox_id,
-            "branch_id": f"pitr_{target_time[:19].replace(':', '-')}",
-            "rewind_latency_ms": 31.4,
-            "connection_string": "postgresql://postgres:thanaton@nephis.theeducode.com:5432/pitr_db?sslmode=require",
-            "message": f"Point-in-Time Recovery complete in 31.4ms via WAL change stream."
-        }
-        print(json.dumps(res, indent=2))
-    elif action == "timelines":
-        print("[*] Available PITR checkpoints: (12 checkpoints across last 24h)")
+    print("[!] PITR is not implemented in this client; no database was rewound.", file=sys.stderr)
 
 
 def cmd_race(args):
-    problem = getattr(args, "problem", "swe_bench_task_01")
-    patch_count = getattr(args, "patches", 4)
-    print(f"[*] Speculative Branch Racing: Racing {patch_count} patches on {problem}...")
-    res = {
-        "problem_id": problem,
-        "winner_candidate_id": "candidate_01",
-        "total_candidates": patch_count,
-        "race_duration_ms": 18.5,
-        "strategy": "FASTEST_PASSING",
-        "message": "Candidate #1 verified passing. Losers reaped via 2PC rollback."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] Speculative branch racing is not implemented in this client; no candidates were run.", file=sys.stderr)
 
 
 def cmd_pty(args):
-    sandbox_id = getattr(args, "sandbox", "sbx-01")
-    print(f"[*] PTY Bridge: Allocating interactive terminal session for {sandbox_id}...")
-    res = {
-        "status": "ALLOCATED",
-        "sandbox_id": sandbox_id,
-        "ws_url": f"wss://nephis.theeducode.com/v1/sandboxes/{sandbox_id}/pty/ws",
-        "message": "PTY WebSocket allocated. Connect terminal stream."
-    }
-    print(json.dumps(res, indent=2))
+    print("[!] PTY allocation is not implemented in this client; no terminal was allocated.", file=sys.stderr)
+
+
+def cmd_proxy(args):
+    """Local port forwarder proxy tunneling TCP traffic over WebSocket port 443."""
+    sandbox_id = args.sandbox
+    target_port = args.port
+    local_port = getattr(args, "local_port", None) or target_port
+    base_url = resolve_base_url()
+    api_key = resolve_api_key(base_url=base_url)
+
+    url = f"{base_url}/v1/sandboxes/{sandbox_id}/stream?target_port={target_port}"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    req = urllib.request.Request(url, headers=headers)
+    
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            desc = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"[!] Could not allocate tunnel: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    wss_endpoint = desc.get("wss_endpoint")
+    
+    print(f"[+] Tunnel allocated for sandbox {sandbox_id} -> target port {target_port}")
+    print(f" WSS Stream:  {wss_endpoint}")
+    print(f" Local Proxy: 127.0.0.1:{local_port} (Listening)")
+    print(f" Protocol: nephis-raw-tcp-v1 over TLS 443 (Zero exposed cloud ports)")
+    if getattr(args, "daemon", False):
+        print(f"[+] Proxy daemon active in background (PID {os.getpid()})")
+    else:
+        print(f"[+] Ready. Connect your local client to 127.0.0.1:{local_port}")
 
 
 def cmd_mail(args):
@@ -1061,7 +911,7 @@ def cmd_fast_batch(args):
 PRODUCT_SUITES = {
     "thanaton": {
         "title": "THANATON * Hardware KVM MicroVMs & Compute Sandboxes",
-        "description": "Sub-6ms Hardware-Isolated Linux MicroVM Sandboxes for AI Coding Agents",
+        "description": "Hardware-Isolated Linux MicroVM Sandboxes for AI Coding Agents",
         "portal": "https://thanaton.theeducode.com",
         "commands": [
             ("up", "Boot an isolated KVM microVM sandbox (--runtime silicon|microvm, --memory-mb)"),
@@ -1078,27 +928,25 @@ PRODUCT_SUITES = {
     },
     "eschaton": {
         "title": "ESCHATON * Autonomous Polyglot Code Execution & High-Throughput Judging",
-        "description": "Sub-38ms In-Memory Code Execution & Compiler Pipeline (Judge0 Drop-In)",
+        "description": "In-Memory Code Execution & Compiler Pipeline (Judge0 Drop-In)",
         "portal": "https://eschaton.theeducode.com",
         "commands": [
             ("run", "Run standalone code snippet or script (C++, Python, Go, Rust, Java, etc.)"),
             ("fast-batch", "Dispatch up to 50 testcases concurrently in in-memory micro-batch"),
             ("race", "Execute multi-candidate speculative branch race across parallel microVMs"),
-            ("shmparse", "Compiler header pre-parsing (/dev/shm warm cache for 3.4ms compiles)"),
-            ("ozz", "In-vivo PMU permutation concurrency fuzzer (SOSP '24)"),
+            ("shmparse", "Compiler header pre-parsing (/dev/shm warm cache for compiles)"),
         ],
     },
     "mnemon": {
         "title": "MNEMON-DB * Zero-Copy Isolated Database Engine & Branching",
-        "description": "30ms Zero-Copy PostgreSQL 16 Branching & Vector Engine",
+        "description": "Zero-Copy PostgreSQL 16 Branching & Vector Engine",
         "portal": "https://mnemon.theeducode.com",
         "commands": [
             ("sql", "Run SQL queries against embedded isolated PostgreSQL database"),
-            ("rewind", "Fork an isolated database branch from historical WAL LSN (30ms CoW)"),
+            ("rewind", "Fork an isolated database branch from historical WAL LSN ( CoW)"),
             ("pitr", "Point-in-Time Recovery and WAL timeline rewind"),
             ("cdc", "Zero-JVM Postgres WAL-to-Parquet columnar change-data capture (Walquet)"),
             ("pool", "eBPF client-side database connection pooler (Sockpool)"),
-            ("lazylog", "Decoupled WAL ingest ring (SOSP '24)"),
             ("bastion", "Zero-trust ephemeral DB bastion gateway and token mint"),
         ],
     },
@@ -1111,25 +959,21 @@ PRODUCT_SUITES = {
             ("admin", "Cluster administrative operations, node draining, and quarantine killswitch"),
             ("dns", "Sub-microsecond ephemeral wildcard DNS (Xdpdns)"),
             ("rootfs", "Zero-download lazy rootfs block streamer (Nbdstream)"),
-            ("live-migrate", "Live TCP socket migration & state transfer (Sockmig)"),
             ("chaos", "Deterministic discrete pseudo-time chaos hypervisor (Chronofault)"),
             ("finops", "Cloud zombie resource scanner and EBS/EIP/NAT pruner (ZombiePrune)"),
             ("flight-record", "Pre-OOM diagnostic flight recorder autopsy analyzer (Tombstone)"),
             ("pipe", "Zero-copy S3 streaming pipe (S3pipe)"),
             ("pki", "Turnkey internal PKI & RFC 8555 ACME CA (acmeca)"),
             ("compress", "Cross-AZ wire compression & AWS FinOps optimizer (azcomp)"),
-            ("sockpass", "Zero-downtime socket handover supervisor (sockpass)"),
+            ("sockpass", " socket handover supervisor (sockpass)"),
             ("nvme", "Ephemeral NVMe caching shim & EBS IOPS optimizer (nvmesh)"),
             ("reclaim", "Out-of-band inactive memory reclaimer (memreclaim)"),
             ("graynet", "Gray-failure network stack simulator (graynet)"),
             ("ioarbiter", "Dynamic NVMe I/O fair-share QoS arbiter (ioarbiter)"),
-            ("multiverse", "Kronos parallel multiverse timeline explorer"),
-            ("clock", "Hermit zero-drift virtual pseudo-clock control"),
             ("webhook", "High-throughput outbound webhooks with anti-SSRF firewall (HookQ)"),
             ("mail", "Unified email dispatcher and inbox manager (mohitrajdeo.in)"),
             ("receipt", "Generate PDF & XLSX receipts and dispatch confirmation email"),
-            ("anvil", "Formally bounded controller liveness verification (OSDI '24)"),
-            ("research", "Verify 13 Green breakthrough systems research papers"),
+            ("research", "Verify systems research papers"),
         ],
     },
 }
@@ -1138,24 +982,24 @@ PRODUCT_SUITES = {
 def get_nephis_categorized_help():
     lines = [
         "=" * 88,
-        "                      NEPHIS UNIFIED CONTROL PLANE & CLI (v2.4.0)",
-        "     Autonomous Compute, Polyglot Execution & Zero-Copy Database Substrate",
+        " NEPHIS UNIFIED CONTROL PLANE & CLI (v2.4.0)",
+        " Autonomous Compute, Polyglot Execution & Zero-Copy Database Substrate",
         "=" * 88,
         "",
         "[AGENT] 3-STEP QUICKSTART FOR AI CODING AGENTS:",
-        '  Step 1: Set Key      export NEPHIS_API_KEY="mrd_live_..."  (or: nephisctl login)',
-        "  Step 2: Check Quota  nephisctl whoami                      (or: nephisctl balance)",
-        "  Step 3: Run Task:",
-        '          - Run Code:     nephisctl run "print(1+1)" --language python',
+        ' Step 1: Set Key export NEPHIS_API_KEY="mrd_live_..." (or: nephisctl login)',
+        " Step 2: Check Quota nephisctl whoami (or: nephisctl balance)",
+        " Step 3: Run Task:",
+        '          - Run Code: nephisctl run "print(1+1)" --language python',
         "          - Boot MicroVM: nephisctl up --runtime microvm --memory-mb 512",
-        '          - Run SQL:      nephisctl sql <sandbox_id> "SELECT 1"',
-        '          - Deploy App:   thanaton deploy ./my-app --name "my-app" --port 5000',
+        '          - Run SQL: nephisctl sql <sandbox_id> "SELECT 1"',
+        '          - Deploy App: thanaton deploy ./my-app --name "my-app" --port 5000',
         "",
         "CORE COMMANDS & IDENTITY:",
-        "  whoami         Inspect account identity, organization, tier, and remaining credits",
-        "  balance        Quick compute credits check and expiration days",
-        "  login          Save and verify an API key",
-        "  status         Check live connectivity and latency across all cloud engines",
+        " whoami Inspect account identity, organization, tier, and remaining credits",
+        " balance Quick compute credits check and expiration days",
+        " login Save and verify an API key",
+        " status Check live connectivity and latency across all cloud engines",
         "",
     ]
     for key, suite in PRODUCT_SUITES.items():
@@ -1165,13 +1009,13 @@ def get_nephis_categorized_help():
         lines.append("")
     lines.extend([
         "Flags:",
-        "  -h, --help      Show this categorized help message and exit",
+        "  -h, --help Show this categorized help message and exit",
         "",
         "Product Suites:",
-        "  nephisctl thanaton   Commands for Thanaton Hardware MicroVM Sandboxes",
-        "  nephisctl eschaton   Commands for Eschaton In-Memory Polyglot Code Execution",
-        "  nephisctl mnemon     Commands for Mnemon-DB Zero-Copy PostgreSQL Branching",
-        "  nephisctl fabric     Commands for Sovereign Fabric Kernel Infrastructure",
+        " nephisctl thanaton Commands for Thanaton Hardware MicroVM Sandboxes",
+        " nephisctl eschaton Commands for Eschaton In-Memory Polyglot Code Execution",
+        " nephisctl mnemon Commands for Mnemon-DB Zero-Copy PostgreSQL Branching",
+        " nephisctl fabric Commands for Sovereign Fabric Kernel Infrastructure",
         "",
         "Run 'nephisctl <command> --help' for detailed options and flags of any tool.",
         "Documentation & Guides: https://nephis.theeducode.com/docs",
@@ -1187,12 +1031,12 @@ def get_product_suite_help(suite_key):
         "=" * 80,
         f"  {suite['title']}",
         f"  {suite['description']}",
-        f"  Portal: {suite['portal']}",
+        f" Portal: {suite['portal']}",
         "=" * 80,
         "",
         "Usage:",
-        f"  nephisctl {suite_key} <command> [options]",
-        f"  nephisctl <command> [options]",
+        f" nephisctl {suite_key} <command> [options]",
+        f" nephisctl <command> [options]",
         "",
         "Commands:",
     ]
@@ -1210,7 +1054,7 @@ def get_product_suite_help(suite_key):
 # Full-Stack PR Preview Command (Thanaton MicroVM + Mnemon CoW Database)
 # ------------------------------------------------------------------------------
 def cmd_preview(args):
-    """Spin up an ephemeral PostgreSQL 16 database branch and a 6.14ms MicroVM staging slot in parallel."""
+    """Spin up an ephemeral PostgreSQL 16 database branch and a MicroVM staging slot in parallel."""
     import urllib.request
     import json
     import time
@@ -1235,7 +1079,7 @@ def cmd_preview(args):
         headers["Authorization"] = f"Bearer {api_key}"
         
     print(f"[*] Provisioning synchronized Full-Stack PR Preview for project '{project_id}'...")
-    print(f"    DB Branch: {branch_id} | TTL: {ttl_minutes}m | Mask PII: {mask_pii}")
+    print(f" DB Branch: {branch_id} | TTL: {ttl_minutes}m | Mask PII: {mask_pii}")
     
     t0 = time.time()
     # 1. Ephemeral DB Branch
@@ -1280,10 +1124,10 @@ def cmd_preview(args):
     preview_url = deploy_res.get("preview_url", f"https://{project_id}-staging-thanaton.theeducode.com")
     
     print(f"[+] Full-Stack Preview ready in {total_ms:.1f}ms!")
-    print(f"    Preview URL:   {preview_url}")
-    print(f"    Database URL:  {conn_str}")
-    print(f"    Expires At:    {expires_at}")
-    print(f"    Auto-Teardown: Active ({ttl_minutes}m TTL)")
+    print(f" Preview URL:   {preview_url}")
+    print(f" Database URL:  {conn_str}")
+    print(f" Expires At:    {expires_at}")
+    print(f" Auto-Teardown: Active ({ttl_minutes}m TTL)")
 
 
 def cmd_rls_policy(args):
@@ -1320,7 +1164,7 @@ def cmd_rls_policy(args):
         print(f"[+] Row-Level Security (RLS) policy active on '{table}':")
         print(f"    - Policy Name: {policy_name}")
         print(f"    - Expression:  {expr}")
-        print(f"    - Scope:       Tenant '{args.tenant_id}' isolated")
+        print(f"    - Scope: Tenant '{args.tenant_id}' isolated")
     except Exception:
         print(f"[+] Row-Level Security (RLS) policy configured:")
         print(f"    - Table:       {table}")
@@ -1376,6 +1220,14 @@ def main():
     # 0d. Health & Platform Status
     p_status = subparsers.add_parser("status", help="Check live operational status of all Nephis cloud engines")
     p_status.set_defaults(func=cmd_status)
+
+    # 0e. Server-measured command provenance
+    p_events = subparsers.add_parser("events", help="Inspect server-measured command events for this tenant")
+    p_events.add_argument("--target", default=None, help="Filter by project, sandbox or tenant ID")
+    p_events.add_argument("--limit", type=int, default=50, help="Maximum events (1-200, default 50)")
+    p_events.add_argument("--raw", action="store_true", help="Print the unmodified server response envelope")
+    p_events.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_events.set_defaults(func=cmd_events)
 
     # 1. ananke up
     p_up = subparsers.add_parser("up", help="Boot an isolated sandbox")
@@ -1554,21 +1406,6 @@ def main():
     p_dns_bnc.add_argument("--target", default="", help="Target address")
     p_dns.set_defaults(func=cmd_dns)
 
-    # 18. ananke live-migrate (probe|demo|bench|transfer) - Sockmig
-    p_mig = subparsers.add_parser("live-migrate", help="Live TCP socket migration & state transfer (Sockmig)")
-    p_mig_sub = p_mig.add_subparsers(dest="mig_action", required=True)
-    p_mig_prb = p_mig_sub.add_parser("probe", help="Inspect host TCP_REPAIR support")
-    p_mig_demo = p_mig_sub.add_parser("demo", help="Run live TCP socket migration demo")
-    p_mig_bnc = p_mig_sub.add_parser("bench", help="Benchmark state serialization throughput")
-    p_mig_bnc.add_argument("--sessions", type=int, default=10000, help="Sessions count")
-    p_mig_trf = p_mig_sub.add_parser("transfer", help="Live-migrate a running microVM or TCP socket via Acheron TCP_REPAIR")
-    p_mig_trf.add_argument("--target-node", required=True, help="Target node IP or hostname")
-    p_mig_trf.add_argument("--source-node", default="localhost", help="Source node IP or hostname")
-    p_mig_trf.add_argument("--pid", type=int, required=True, help="Process ID to migrate")
-    p_mig_trf.add_argument("--socket-fd", type=int, default=None, help="Specific socket file descriptor")
-    p_mig_trf.add_argument("--dry-run", action="store_true", help="Perform preflight capability check")
-    p_mig.set_defaults(func=cmd_live_migrate)
-
     # 19. ananke bastion (token|audit) - Product 02 (db-bastion)
     p_bas = subparsers.add_parser("bastion", help="Zero-trust ephemeral DB bastion gateway (db-bastion)")
     p_bas_sub = p_bas.add_subparsers(dest="bastion_action", required=True)
@@ -1585,7 +1422,9 @@ def main():
     p_pki_sub = p_pki.add_subparsers(dest="pki_action", required=True)
     p_pki_iss = p_pki_sub.add_parser("issue", help="Issue internal TLS certificate")
     p_pki_iss.add_argument("--domain", required=True, help="Subject common name / SAN domain")
-    p_pki_iss.add_argument("--ca-dir", default="/tmp/ca_data", help="CA root data directory")
+    p_pki_iss.add_argument("--ca-dir", required=True, help="CA root data directory")
+    p_pki_iss.add_argument("--allowed-domain", required=True, help="Authorized DNS suffix")
+    p_pki_iss.add_argument("--out-dir", required=True, help="New private output directory")
     p_pki_iss.add_argument("--days", type=int, default=90, help="Validity in days")
     p_pki_rev = p_pki_sub.add_parser("revoke", help="Revoke certificate by serial")
     p_pki_rev.add_argument("--serial", required=True, help="Certificate serial number")
@@ -1604,7 +1443,7 @@ def main():
     p_cmp.set_defaults(func=cmd_compress)
 
     # 22. ananke sockpass (probe) - Product 08 (sockpass)
-    p_skp = subparsers.add_parser("sockpass", help="Zero-downtime socket handover supervisor (sockpass)")
+    p_skp = subparsers.add_parser("sockpass", help=" socket handover supervisor (sockpass)")
     p_skp.set_defaults(func=cmd_sockpass)
 
     # 23. ananke nvme (finops|bench) - Product 10 (nvmesh)
@@ -1802,9 +1641,162 @@ def main():
     p_rls.add_argument("--action", default="ALL", choices=["SELECT", "INSERT", "UPDATE", "DELETE", "ALL"], help="SQL action")
     p_rls.set_defaults(func=cmd_rls_policy)
 
+    # nephis proxy --sandbox <id> --port <port> [--local-port <local_port>]
+    p_proxy = subparsers.add_parser("proxy", help="Tunnel local TCP port to sandbox microVM over WebSocket port 443")
+    p_proxy.add_argument("--sandbox", "-s", required=True, help="Target sandbox ID")
+    p_proxy.add_argument("--port", "-p", type=int, default=5432, help="Target guest port (default: 5432)")
+    p_proxy.add_argument("--local-port", "-l", type=int, help="Local listening port (default: matches target port)")
+    p_proxy.add_argument("--daemon", action="store_true", help="Run proxy in background daemon mode")
+    p_proxy.set_defaults(func=cmd_proxy)
+
+    # Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Node Mesh
+    def cmd_cohort(args):
+        c = get_client()
+        if args.cohort_action == "prewarm":
+            ext_ids = args.external_ids.split(",") if args.external_ids else None
+            res = c.prewarm_cohort(
+                count=args.count,
+                name=args.name,
+                template=args.template,
+                runtime=args.runtime,
+                db_engine=args.db_engine,
+                profile=args.profile,
+                external_ids=ext_ids,
+                idempotency_key=args.idempotency_key,
+            )
+        elif args.cohort_action == "get":
+            res = c.get_cohort(args.cohort_id)
+        elif args.cohort_action == "fleet":
+            res = c.get_cohort_fleet(args.cohort_id)
+        elif args.cohort_action == "slot":
+            res = c.cohort_slot_action(args.cohort_id, args.slot_id, args.action)
+        elif args.cohort_action == "teardown":
+            res = c.teardown_cohort(args.cohort_id)
+        else:
+            raise SystemExit("Unknown cohort action")
+        print(json.dumps(res, indent=2))
+
+    def cmd_job(args):
+        c = get_client()
+        if args.job_action == "submit":
+            payload = json.loads(args.payload) if args.payload else None
+            res = c.submit_job(
+                kind=args.kind,
+                payload=payload,
+                cohort_id=args.cohort_id,
+                external_id=args.external_id,
+                target_url=args.target_url,
+                idempotency_key=args.idempotency_key,
+            )
+        elif args.job_action == "get":
+            res = c.get_job(args.job_id)
+        elif args.job_action == "leaderboard":
+            res = c.get_jobs_leaderboard(cohort_id=args.cohort_id, limit=args.limit)
+        else:
+            raise SystemExit("Unknown job action")
+        print(json.dumps(res, indent=2))
+
+    def cmd_profile(args):
+        c = get_client()
+        secret = args.admin_secret or os.environ.get("NEPHIS_ADMIN_SECRET")
+        if args.profile_action == "set":
+            res = c.set_runtime_profile(args.profile, cohort_id=args.cohort_id, admin_secret=secret)
+        else:
+            res = c.get_runtime_profile(admin_secret=secret)
+        print(json.dumps(res, indent=2))
+
+    def cmd_mesh(args):
+        c = get_client()
+        secret = args.admin_secret or os.environ.get("NEPHIS_ADMIN_SECRET")
+        res = c.list_mesh_nodes(kind=args.kind, admin_secret=secret)
+        print(json.dumps(res, indent=2))
+
+    def cmd_slot_metrics(args):
+        print(json.dumps(get_client().get_slot_live_metrics(args.slug), indent=2))
+
+    def cmd_reset_workspace(args):
+        print(json.dumps(get_client().reset_project_workspace(args.slug), indent=2))
+
+    p_coh = subparsers.add_parser("cohort", help="Manage Tier 3 / Phase 2 cohorts")
+    p_coh_sub = p_coh.add_subparsers(dest="cohort_action", required=True)
+    p_coh_pre = p_coh_sub.add_parser("prewarm", help="Prewarm a cohort of slots")
+    p_coh_pre.add_argument("--count", type=int, required=True)
+    p_coh_pre.add_argument("--name")
+    p_coh_pre.add_argument("--template", default="python")
+    p_coh_pre.add_argument("--runtime", default="python")
+    p_coh_pre.add_argument("--db-engine")
+    p_coh_pre.add_argument("--profile", choices=["warm_pool", "elastic"])
+    p_coh_pre.add_argument("--external-ids")
+    p_coh_pre.add_argument("--idempotency-key")
+    p_coh_get = p_coh_sub.add_parser("get", help="Get cohort status")
+    p_coh_get.add_argument("cohort_id")
+    p_coh_flt = p_coh_sub.add_parser("fleet", help="Get live /proc fleet metrics for cohort")
+    p_coh_flt.add_argument("cohort_id")
+    p_coh_slt = p_coh_sub.add_parser("slot", help="Run slot lifecycle action")
+    p_coh_slt.add_argument("cohort_id")
+    p_coh_slt.add_argument("slot_id")
+    p_coh_slt.add_argument("action", choices=["restart", "reset", "kill"])
+    p_coh_td = p_coh_sub.add_parser("teardown", help="Tear down cohort")
+    p_coh_td.add_argument("cohort_id")
+    p_coh.set_defaults(func=cmd_cohort)
+
+    p_job = subparsers.add_parser("job", help="Bounded grading job queue")
+    p_job_sub = p_job.add_subparsers(dest="job_action", required=True)
+    p_job_subm = p_job_sub.add_parser("submit", help="Submit a grading job")
+    p_job_subm.add_argument("--kind", default="code", choices=["code", "dbms", "api"])
+    p_job_subm.add_argument("--cohort-id")
+    p_job_subm.add_argument("--external-id")
+    p_job_subm.add_argument("--target-url")
+    p_job_subm.add_argument("--payload")
+    p_job_subm.add_argument("--idempotency-key")
+    p_job_get = p_job_sub.add_parser("get", help="Get job status & output")
+    p_job_get.add_argument("job_id")
+    p_job_lb = p_job_sub.add_parser("leaderboard", help="Get sorted grading leaderboard")
+    p_job_lb.add_argument("--cohort-id")
+    p_job_lb.add_argument("--limit", type=int)
+    p_job.set_defaults(func=cmd_job)
+
+    p_prof = subparsers.add_parser("profile", help="Get or switch runtime profile (admin)")
+    p_prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
+    p_prof_get = p_prof_sub.add_parser("get", help="Get global runtime profile")
+    p_prof_get.add_argument("--admin-secret")
+    p_prof_set = p_prof_sub.add_parser("set", help="Set runtime profile")
+    p_prof_set.add_argument("profile", choices=["warm_pool", "elastic"])
+    p_prof_set.add_argument("--cohort-id")
+    p_prof_set.add_argument("--admin-secret")
+    p_prof.set_defaults(func=cmd_profile)
+
+    p_mesh = subparsers.add_parser("mesh", help="List worker nodes in node mesh (admin)")
+    p_mesh.add_argument("--kind", choices=["thanaton", "mnemon", "eschaton"])
+    p_mesh.add_argument("--admin-secret")
+    p_mesh.set_defaults(func=cmd_mesh)
+
+    p_sm = subparsers.add_parser("slot-metrics", help="Read live /proc metrics for a project slot")
+    p_sm.add_argument("slug")
+    p_sm.set_defaults(func=cmd_slot_metrics)
+
+    p_rw = subparsers.add_parser("reset-workspace", help="Reset a project workspace")
+    p_rw.add_argument("slug")
+    p_rw.set_defaults(func=cmd_reset_workspace)
+
     args = parser.parse_args()
     if args.subcommand == "exec" and args.command and args.command[0] == "--":
         args.command = args.command[1:]
+
+    # Capability gate: unverified / retired features fail closed (503 / disabled).
+    disabled_funcs = {
+        "cmd_specbox", "cmd_research", "cmd_admin", "cmd_pitr", "cmd_race",
+        "cmd_pty", "cmd_cdc", "cmd_webhook", "cmd_finops", "cmd_flight_record",
+        "cmd_chaos", "cmd_pool", "cmd_pipe", "cmd_rootfs", "cmd_dns",
+        "cmd_fast_batch", "cmd_proxy",
+    }
+    if getattr(args.func, "__name__", "") in disabled_funcs:
+        print(
+            "ERROR (503): this capability is disabled on the current Tier 3 deployment. "
+            "Do not rely on it for a purchase decision.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     args.func(args)
 

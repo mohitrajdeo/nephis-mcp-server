@@ -24,7 +24,7 @@ from nephis.auth import (
     save_credentials,
 )
 
-__version__ = "1.0.4"
+__version__ = "1.1.1"
 
 class AdminManager:
     """Cluster administration & emergency security killswitch manager."""

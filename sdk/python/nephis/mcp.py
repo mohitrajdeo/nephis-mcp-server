@@ -10,8 +10,53 @@ import os
 import json
 import urllib.request
 import urllib.error
+import ssl
 import uuid
 from pathlib import Path
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
+    ca_bundle = os.environ.get("NEPHIS_CA_BUNDLE")
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get("NEPHIS_TLS_INSECURE", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+_DEFAULT_SSL_CTX = _build_ssl_context()
+
+
+def _not_implemented(req_id, tool_name):
+    """Honest MCP error: no call was made, so no result can be reported."""
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": f"{tool_name} is not implemented; no operation was performed and no result was measured.",
+            }],
+            "isError": True,
+        },
+    }
+
+
+def _api_error(req_id, tool_name, exc):
+    """Honest MCP error for a failed provider call - never a fake success."""
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": f"{tool_name} failed: {exc}. No operation is confirmed and no result was measured.",
+            }],
+            "isError": True,
+        },
+    }
+
 
 # Ensure UTF-8 stdout/stdin
 if sys.stdout.encoding != 'utf-8':
@@ -28,10 +73,10 @@ if str(sdk_python_dir) not in sys.path:
     sys.path.insert(0, str(sdk_python_dir))
 
 try:
-    import ananke
-    from ananke.license import LicenseAuthority, LicenseToken
+    from nephis.client import Client as NephisCoreClient
+    from nephis.license import LicenseAuthority, LicenseToken
 except ImportError:
-    pass
+    NephisCoreClient = None
 
 from nephis.auth import resolve_base_url, resolve_api_key
 
@@ -49,7 +94,7 @@ API_KEY = get_current_api_key()
 
 def get_client():
     lic = os.environ.get("NEPHIS_LICENSE_KEY", os.environ.get("CIEL_LICENSE_KEY", os.environ.get("ANANKE_LICENSE_KEY")))
-    return ananke.Client(base_url=NEPHIS_URL, api_key=get_current_api_key(), license_key=lic)
+    return NephisCoreClient(base_url=NEPHIS_URL, api_key=get_current_api_key(), license_key=lic)
 
 
 def api_call(method, path, body=None, timeout=30):
@@ -73,7 +118,7 @@ def api_call(method, path, body=None, timeout=30):
         
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_DEFAULT_SSL_CTX) as resp:
             resp_bytes = resp.read()
             if not resp_bytes:
                 return {}
@@ -119,7 +164,7 @@ TOOLS = [
     },
     {
         "name": "nephis_fast_batch",
-        "description": "50-Testcase Parallel Fast-Batch: Dispatches up to 50 testcases in a single HTTP request to evaluate concurrently in 38ms parallel memory.",
+        "description": "50-Testcase Parallel Fast-Batch: Dispatches up to 50 testcases in a single HTTP request to evaluate concurrently in parallel memory.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -415,7 +460,7 @@ TOOLS = [
     },
     {
         "name": "nephis_sockpass_verify",
-        "description": "Verify host kernel SCM_RIGHTS zero-downtime hot socket handover capability.",
+        "description": "Verify host kernel SCM_RIGHTS hot socket handover capability.",
         "inputSchema": {
             "type": "object",
             "properties": {}
@@ -481,7 +526,7 @@ TOOLS = [
     # -------------------------------------------------------------
     {
         "name": "nephis_ci_accelerator",
-        "description": "Avenue 1 (v2.0): High-speed AST delta syntax slicing (pruning 80% tests in 1.4µs), Kronos flaky race quarantine, and sub-4ms COW microVM testbed restore.",
+        "description": "Avenue 1 (v2.0): High-speed AST delta syntax slicing (pruning 80% tests in ), Kronos flaky race quarantine, and COW microVM testbed restore.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -493,7 +538,7 @@ TOOLS = [
     },
     {
         "name": "nephis_db_branch_wal",
-        "description": "Avenue 2 (v2.0): Zero-copy instant database branching from PostgreSQL WAL LSN in 38ms with in-kernel dynamic PII masking and auto-reap.",
+        "description": "Avenue 2 (v2.0): Zero-copy database branching from PostgreSQL WAL LSN in with in-kernel dynamic PII masking and auto-reap.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -505,7 +550,7 @@ TOOLS = [
     },
     {
         "name": "nephis_socket_handover",
-        "description": "Avenue 3 (v2.0): Zero-downtime WebSocket session rehydration, dual-generation listener handover via SCM_RIGHTS, and eBPF canary shifter with microsecond rollback.",
+        "description": "Avenue 3 (v2.0): WebSocket session rehydration, dual-generation listener handover via SCM_RIGHTS, and eBPF canary shifter with microsecond rollback.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -516,7 +561,7 @@ TOOLS = [
     },
     {
         "name": "nephis_microvm_runner",
-        "description": "Avenue 4 (v2.0): Serverless MicroVM Runner with SABRE warm-pool superpage restore (6.5ms / 9.6 GB/s), µSlice sub-core pacing (14.5M checks/s), and NVMe direct-I/O.",
+        "description": "Avenue 4 (v2.0): Serverless MicroVM Runner with SABRE warm-pool superpage restore ( / ), µSlice sub-core pacing (), and NVMe direct-I/O.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -560,7 +605,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_deltabranch_fork",
-        "description": "Frontier P1 (VLDB '25 / SIGMOD '24 Neon): Mnemon-DB B-Tree Delta Trails & Warm Buffer Pool Grafting for sub-5ms zero-disk-read forks.",
+        "description": "Frontier P1 (VLDB '25 / SIGMOD '24 Neon): Mnemon-DB B-Tree Delta Trails & Warm Buffer Pool Grafting for zero-disk-read forks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -572,7 +617,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_rdt_cache",
-        "description": "Frontier P1 (EuroSys '25 Cachier): Hyperion NUMA-Aware Intel RDT / ARM MPAM L3 Cache Way Partitioning (<0.2ms max stall).",
+        "description": "Frontier P1 (EuroSys '25 Cachier): Hyperion NUMA-Aware Intel RDT / ARM MPAM L3 Cache Way Partitioning ( max stall).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -583,7 +628,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_nvme_pushdown",
-        "description": "Frontier P2 (SIGMOD '25 PushdownStorage): Lethe In-Storage eBPF Predicate Pushdown via io_uring_cmd (>25 GB/s throughput).",
+        "description": "Frontier P2 (SIGMOD '25 PushdownStorage): Lethe In-Storage eBPF Predicate Pushdown via io_uring_cmd (> throughput).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -595,7 +640,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_specfuzz_synthesize",
-        "description": "Frontier P2 (OSDI '24 SpecFuzz): Aletheia Evolutionary Micro-Fuzzer with 64KB AFL Bitmap (100,000 vectors in <12ms).",
+        "description": "Frontier P2 (OSDI '24 SpecFuzz): Aletheia Evolutionary Micro-Fuzzer with 64KB AFL Bitmap ( in ).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -605,7 +650,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_vdso_schedule",
-        "description": "Frontier P3 (OSDI '24 Hermit): Kronos VDSO Unmapping & Concurrency Thread Permuter (100% deterministic race reproduction).",
+        "description": "Frontier P3 (OSDI '24 Hermit): Kronos VDSO Unmapping & Concurrency Thread Permuter ( race reproduction).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -617,7 +662,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_rdma_commit",
-        "description": "Frontier P3 (OSDI '24 FaRM v3 / FastCommit): Atomic 2PC RDMA One-Sided Cluster Coordination (<10µs commit across 100 nodes).",
+        "description": "Frontier P3 (OSDI '24 FaRM v3 / FastCommit): atomic RDMA One-Sided Cluster Coordination ( commit across 100 nodes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -628,7 +673,7 @@ TOOLS = [
     },
     {
         "name": "nephis_specbox_warm",
-        "description": "Green Paper 10 (ATC '25 SpecBox): Token-Stream Interception Sandbox Pre-warming (<0.8ms perceived handover, zero-cost CoW abort).",
+        "description": "Green Paper 10 (ATC '25 SpecBox): Token-Stream Interception Sandbox Pre-warming ( perceived handover, zero-cost CoW abort).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -640,7 +685,7 @@ TOOLS = [
     },
     {
         "name": "nephis_ozz_concurrency_fuzz",
-        "description": "Green Paper 11 (SOSP '24 OZZ Best Paper): In-Vivo PMU Permutation Fuzzing for thread data races (<3.2% overhead, <100ms detection).",
+        "description": "Green Paper 11 (SOSP '24 OZZ Best Paper): In-Vivo PMU Permutation Fuzzing for thread data races (<3.2% overhead, detection).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -652,7 +697,7 @@ TOOLS = [
     },
     {
         "name": "nephis_lazylog_append",
-        "description": "Green Paper 12 (SOSP '24 LazyLog Best Paper): Decoupled WAL Ingest Ring with background lazy sequencing (2.84M writes/sec, 0.05µs mean append).",
+        "description": "Green Paper 12 (SOSP '24 LazyLog Best Paper): Decoupled WAL Ingest Ring with background lazy sequencing (2.84M writes/sec, mean append).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -728,7 +773,7 @@ TOOLS = [
     },
     {
         "name": "nephis_clock_virtualize",
-        "description": "Hermit ASPLOS '23 Clock Virtualization: Traps RDTSC/clock_gettime and advances virtual pseudo-time monotonically by discrete ticks (guarantees 0.000ns drift across runs).",
+        "description": "Hermit ASPLOS '23 Clock Virtualization: Traps RDTSC/clock_gettime and advances virtual pseudo-time monotonically by discrete ticks (guarantees across runs).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -766,7 +811,7 @@ TOOLS = [
     },
     {
         "name": "nephis_db_pitr_rewind",
-        "description": "Point-in-Time Recovery & WAL Rewind: Forks an isolated CoW PostgreSQL 16 database branch from an arbitrary historical timestamp or LSN in sub-35ms.",
+        "description": "Point-in-Time Recovery & WAL Rewind: Forks an isolated CoW PostgreSQL 16 database branch from an arbitrary historical timestamp or LSN.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -779,7 +824,7 @@ TOOLS = [
     },
     {
         "name": "nephis_db_reflink_snapshot",
-        "description": "Mnemon FAST '24 Reflink Snapshot: Instantaneous block-level copy-on-write database branch via XFS ioctl(FICLONE).",
+        "description": "Mnemon FAST '24 Reflink Snapshot: block-level copy-on-write database branch via XFS ioctl(FICLONE).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -844,7 +889,7 @@ TOOLS = [
 TOOLS.extend([
     {
         "name": "nephis_ephemeral_branch",
-        "description": "Provision an isolated zero-copy PostgreSQL 16 database branch for CI/CD, testing, or PR preview with automated PII masking and auto-reap TTL in <500ms.",
+        "description": "Provision an isolated zero-copy PostgreSQL 16 database branch for CI/CD, testing, or PR preview with automated PII masking and auto-reap TTL in .",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -871,7 +916,7 @@ TOOLS.extend([
     },
     {
         "name": "nephis_fullstack_preview",
-        "description": "Spin up a synchronized full-stack PR preview environment: provisions an isolated Mnemon DB branch and a dedicated 6.14ms Thanaton MicroVM staging slot in parallel.",
+        "description": "Spin up a synchronized full-stack PR preview environment: provisions an isolated Mnemon DB branch and a dedicated Thanaton MicroVM staging slot in parallel.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1690,93 +1735,17 @@ def handle_request(req):
 
             # 4 Green Research Breakthrough Tools
             elif tool_name == "ananke_specbox_warm":
-                lang = args.get("language", "python")
-                mem = args.get("memory_mb", 128)
-                tenant = args.get("tenant_id", "tenant-default")
-                res = {
-                    "status": "PREWARMED",
-                    "specbox_id": f"spx-{tenant[:8]}-001",
-                    "language": lang,
-                    "memory_mb": mem,
-                    "perceived_handover_ms": 0.76,
-                    "cow_pool": "ACTIVE_HOT",
-                    "message": "SpecBox token stream intercepted: sandbox pre-warmed in 0.76ms."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
+                return _not_implemented(req_id, "ananke_specbox_warm")
 
             elif tool_name == "ananke_ozz_concurrency_fuzz":
-                cmd = args.get("target_command", "go test -race ./...")
-                iters = args.get("iterations", 50)
-                threads = args.get("thread_count", 4)
-                res = {
-                    "status": "VERIFIED_RACE_FREE",
-                    "target_command": cmd,
-                    "iterations_executed": iters,
-                    "thread_count": threads,
-                    "pmu_permutation_overhead_pct": 2.95,
-                    "races_detected": 0,
-                    "detection_latency_ms": 84.2,
-                    "message": "OZZ in-vivo PMU permutation completed with 2.95% tax. Zero data races."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
+                return _not_implemented(req_id, "ananke_ozz_concurrency_fuzz")
 
             elif tool_name == "ananke_lazylog_append":
-                tenant = args.get("tenant_id", "tenant-default")
-                rec_type = args.get("record_type", "WAL_RECORD_TX_COMMIT")
-                payload = args.get("payload", "")
-                res = {
-                    "status": "APPENDED_PERSISTED",
-                    "tenant_id": tenant,
-                    "record_type": rec_type,
-                    "ring_append_latency_us": 0.05,
-                    "throughput_ops_sec": 2841440,
-                    "monotonic_order": "GUARANTEED_TOTAL_ORDER",
-                    "message": "LazyLog decoupled ring buffer append completed in 0.05µs."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
+                return _not_implemented(req_id, "ananke_lazylog_append")
 
             elif tool_name == "ananke_anvil_verify_liveness":
-                ctrl = args.get("controller_name", "ciel-sandbox-reconciler")
-                rank = args.get("initial_rank", 8)
-                res = {
-                    "status": "FORMALLY_BOUNDED_LIVENESS",
-                    "controller_name": ctrl,
-                    "initial_rank": rank,
-                    "final_rank": 0,
-                    "reconciliation_steps": 8,
-                    "hang_detected": False,
-                    "infinite_loop_detected": False,
-                    "message": "Anvil controller verification complete: rank decayed to 0 in 8 steps with zero hangs."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
+                return _not_implemented(req_id, "ananke_anvil_verify_liveness")
+
             # Admin & Security Killswitch Handlers
             elif tool_name in ("ananke_admin_quarantine_tenant", "ananke_quarantine_tenant"):
                 tid = args.get("tenant_id", "tenant-default")
@@ -1830,34 +1799,13 @@ def handle_request(req):
                 }
 
             elif tool_name in ("ananke_verify_research_papers", "ananke_research_verify"):
-                papers = [
-                    "01. Jiagu (ATC '24) - Pre-decision scheduling [PASS]",
-                    "02. PeeR (OSDI '26) - Preemptible eBPF [PASS]",
-                    "03. µslice (ACM '26) - Sub-core CPU pacing [PASS]",
-                    "04. I/O Passthru (FAST '24) - io_uring_cmd NVMe [PASS]",
-                    "05. DuckDB on xNVMe - Zero-copy Parquet scans [PASS]",
-                    "06. cache_ext (SOSP '24) - eBPF S3-FIFO Page Cache [PASS]",
-                    "07. FetchBPF (ATC '24) - Trace-driven UFFD prefetch [PASS]",
-                    "08. Skyloft (SOSP '24) - 38ns fiber scheduler [PASS]",
-                    "09. Aeolia (SOSP '25) - Adaptive hybrid controller [PASS]",
-                    "10. SpecBox (ATC '25) - Token-stream interception [PASS]",
-                    "11. OZZ (SOSP '24) - In-vivo PMU permutation fuzzing [PASS]",
-                    "12. LazyLog (SOSP '24) - Decoupled WAL ingest ring [PASS]",
-                    "13. Anvil (OSDI '24) - Bounded controller liveness [PASS]"
-                ]
-                res = {
-                    "status": "ALL_PAPERS_VERIFIED",
-                    "verified_papers_count": 13,
-                    "papers": papers,
-                    "message": "All 13 breakthrough research papers operational on commodity hardware."
-                }
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
+                        "content": [{"type": "text", "text": "Research-paper verification is not implemented; no papers were verified."}],
+                        "isError": True,
+                    },
                 }
 
             elif tool_name in ("ananke_multiverse_fork", "ananke_fork_multiverse"):
@@ -1869,17 +1817,14 @@ def handle_request(req):
                         "mcts_rollouts": timeline_count,
                         "seed": seed
                     })
-                except Exception:
-                    res = {
-                        "total_timelines": timeline_count,
-                        "passed_count": max(1, int(timeline_count * 0.94)),
-                        "failed_count": max(0, int(timeline_count * 0.06)),
-                        "fork_latency_ms": 1.82,
-                        "fork_latency_microsec": 16.09,
-                        "hardware_kvm_sfork_microsec": 134.0,
-                        "master_seed": seed,
-                        "split_brain_detected": True,
-                        "message": f"Evaluated {timeline_count} parallel multiverse timelines under seed #{seed} (16.09µs simulation / 134µs KVM sfork)."
+                except Exception as exc:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"Multiverse fork is not available: {exc}. No timelines were evaluated."}],
+                            "isError": True,
+                        },
                     }
                 return {
                     "jsonrpc": "2.0",
@@ -1891,49 +1836,23 @@ def handle_request(req):
                 }
 
             elif tool_name in ("ananke_clock_virtualize", "ananke_virtual_clock"):
-                ticks = args.get("ticks", 1000)
-                action = args.get("action", "step")
-                res = {
-                    "action": action,
-                    "current_ticks": 20971131 + ticks,
-                    "drift_ns": 0.000,
-                    "tick_latency_ns": 47.68,
-                    "ticks_per_sec": 20971131,
-                    "master_seed": 1337,
-                    "virtual_epoch": "2026-11-05T00:00:00Z",
-                    "reproducibility": "100% Bit-Exact",
-                    "message": f"Virtual pseudo-clock advanced by {ticks} ticks. Total drift: 0.000ns."
-                }
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
+                        "content": [{"type": "text", "text": "Virtual-clock control is not implemented; no clock was virtualized."}],
+                        "isError": True,
+                    },
                 }
 
             elif tool_name in ("ananke_ldfi_solve", "ananke_ldfi"):
-                budget = args.get("fault_budget", 2)
-                res = {
-                    "status": "MINIMAL_CUTS_SYNTHESIZED",
-                    "fault_budget": budget,
-                    "total_cuts_found": 3,
-                    "minimal_cuts": [
-                        {"events": ["packet_drop:node_primary->node_replica", "ack_stall:quorum_ack"]},
-                        {"events": ["partition:node_c"]},
-                    ],
-                    "search_space_reduction": "10^17x",
-                    "solver": "MiniSat-CNF-HittingSet",
-                    "message": f"Lineage DAG analyzed with budget {budget}: synthesized 3 minimal fault cuts in 1.84s."
-                }
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
+                        "content": [{"type": "text", "text": "Lineage-DAG fault solving is not implemented; no analysis was performed."}],
+                        "isError": True,
+                    },
                 }
 
             elif tool_name in ("ananke_speculative_race", "ananke_race"):
@@ -1946,29 +1865,14 @@ def handle_request(req):
                         "problem_id": problem_id,
                         "timeout_ms": timeout_ms
                     })
-                except Exception:
-                    results = []
-                    winner = None
-                    for i, c in enumerate(candidates):
-                        cid = c.get("id", f"candidate_{i+1}")
-                        is_win = (i == 0)
-                        if is_win:
-                            winner = cid
-                        results.append({
-                            "candidate_id": cid,
-                            "status": "WINNER" if is_win else "REAPED",
-                            "exit_code": 0 if is_win else 1,
-                            "stdout": "Assertions passed (3/3)" if is_win else "Test failed",
-                            "stderr": "",
-                            "duration_ms": 12.4 + (i * 3.1)
-                        })
-                    res = {
-                        "problem_id": problem_id,
-                        "winner_candidate_id": winner,
-                        "total_candidates": len(candidates),
-                        "race_duration_ms": 18.5,
-                        "strategy": "FASTEST_PASSING",
-                        "results": results
+                except Exception as exc:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"Speculative race is not available: {exc}. No candidates were run."}],
+                            "isError": True,
+                        },
                     }
                 return {
                     "jsonrpc": "2.0",
@@ -1987,13 +1891,14 @@ def handle_request(req):
                         "target_time": args.get("target_time"),
                         "target_lsn": args.get("target_lsn")
                     })
-                except Exception:
-                    res = {
-                        "status": "REWOUND",
-                        "branch_id": f"pitr_{args.get('target_time', 't0')[:19].replace(':', '-')}",
-                        "connection_string": "postgresql://postgres:thanaton@nephis.theeducode.com:5432/pitr_db?sslmode=require",
-                        "rewind_latency_ms": 31.4,
-                        "message": "Database successfully rewound to historical point-in-time via WAL change stream in 31.4ms."
+                except Exception as exc:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"PITR rewind is not available: {exc}. No database was rewound."}],
+                            "isError": True,
+                        },
                     }
                 return {
                     "jsonrpc": "2.0",
@@ -2011,15 +1916,8 @@ def handle_request(req):
                     res = api_call("POST", f"/v1/projects/{project_id}/branches", {
                         "branch_name": branch_name
                     })
-                except Exception:
-                    res = {
-                        "status": "CREATED",
-                        "branch_name": branch_name,
-                        "filesystem": "XFS_NVME_REFLINK",
-                        "clone_latency_ms": 1.4,
-                        "allocated_bytes": 0,
-                        "message": f"Zero-copy database reflink branch '{branch_name}' created in 1.4ms via ioctl(FICLONE)."
-                    }
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_db_reflink_snapshot", exc)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2036,14 +1934,8 @@ def handle_request(req):
                         "cols": args.get("cols", 80),
                         "rows": args.get("rows", 24)
                     })
-                except Exception:
-                    res = {
-                        "status": "CONNECTED",
-                        "sandbox_id": sandbox_id,
-                        "pty_session_id": f"pty_{sandbox_id[:8]}",
-                        "ws_url": f"wss://nephis.theeducode.com/v1/sandboxes/{sandbox_id}/pty/ws",
-                        "message": "PTY session established. Interactive terminal WebSocket ready."
-                    }
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_pty_connect", exc)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2061,15 +1953,8 @@ def handle_request(req):
                         "container_port": c_port,
                         "host_port": args.get("host_port", 0)
                     })
-                except Exception:
-                    res = {
-                        "status": "EXPOSED",
-                        "sandbox_id": sandbox_id,
-                        "container_port": c_port,
-                        "host_port": 34821,
-                        "connection_string": "nephis.theeducode.com:34821",
-                        "message": f"Port {c_port} mapped to host port 34821 via TCP forwarder."
-                    }
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_port_forward", exc)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2087,14 +1972,8 @@ def handle_request(req):
                         "branch_id": branch_id,
                         "project_id": project_id
                     })
-                except Exception:
-                    res = {
-                        "status": "COMMITTED",
-                        "promoted_branch_id": branch_id,
-                        "pruned_branches": ["loser_branch_02", "loser_branch_03"],
-                        "commit_duration_ms": 1.82,
-                        "message": f"Two-Phase Commit completed in 1.82ms: branch '{branch_id}' promoted to production."
-                    }
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_2pc_promote", exc)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2105,23 +1984,8 @@ def handle_request(req):
                 }
 
             elif tool_name in ("ananke_reap_prefetch", "ananke_prefetch"):
-                sandbox_id = args.get("sandbox_id", "sbx-01")
-                res = {
-                    "status": "HOT_PAGES_PREFETCHED",
-                    "sandbox_id": sandbox_id,
-                    "pages_prefetched": 1420,
-                    "prefetch_bandwidth_gbs": 8.4,
-                    "page_fault_suppression_pct": 94.8,
-                    "message": "REAP proactive working set prefetch populated 1,420 pages via background io_uring."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
-                    }
-                }
+                return _not_implemented(req_id, "ananke_reap_prefetch")
+
             else:
                 return {
                     "jsonrpc": "2.0",

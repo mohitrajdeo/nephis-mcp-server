@@ -41,7 +41,7 @@ class TestThanatonSDK(unittest.TestCase):
         res = self.client.execute_suite(
             source_code="print('LIVE_THANATON_PY_PASS')",
             language_id=204,
-            suite="Omni"
+            suite="Apex"
         )
         self.assertGreaterEqual(len(res["Results"]), 1)
         self.assertTrue(res["Results"][0]["passed"])

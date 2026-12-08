@@ -1,9 +1,15 @@
+from pathlib import Path
 from setuptools import find_packages, setup
+
+_README = Path(__file__).with_name("README.md")
+LONG_DESCRIPTION = _README.read_text(encoding="utf-8") if _README.exists() else ""
 
 setup(
     name="nephis",
-    version="1.0.4",
-    description="NEPHIS: High-Throughput Isolated Execution Substrate & Zero-Copy Database Branching for AI Agents",
+    version="1.1.1",
+    long_description=LONG_DESCRIPTION,
+    long_description_content_type="text/markdown",
+    description="Python SDK for the verified NEPHIS launch surface: Eschaton execution, sandbox/project queries, telemetry and selected Mnemon engines",
     author="Mohit Raj Deo",
     author_email="mohit@mohitrajdeo.in",
     url="https://nephis.theeducode.com",
@@ -17,6 +23,7 @@ setup(
             "nephisctl=nephis.cli:main",
             "thanaton=thanaton.cli:main",
             "mnemon=mnemon.cli:main",
+            "eschatonctl=eschaton.cli:main",
             "nephis-mcp=nephis.mcp:main",
         ],
     },

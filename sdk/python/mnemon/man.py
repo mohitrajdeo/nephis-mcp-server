@@ -33,7 +33,7 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
 
 {colorize("DESCRIPTION", BOLD)}
     {colorize("Mnemon", BOLD)} provides dedicated PostgreSQL 16 sovereign cluster instances,
-    instant 31ms zero-copy database branching via Linux XFS FICLONE block reflinks,
+     zero-copy database branching via Linux XFS FICLONE block reflinks,
     Point-in-Time Recovery (PITR) WAL rewinds, pgvector HNSW-PQ vector quantization,
     Mnemon Real-time Change Data Capture (CDC) streaming, 3-way schema reconciliation,
     and automated database migration from Neon/Supabase.
@@ -48,30 +48,30 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     7. Quantize Vectors:         {colorize("mnemon quantize set <db> --table docs --dimensions 1536", GREEN)}
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
-    {colorize("branch", GREEN)}       Create instant 31ms CoW reflink branch (supports --mask-pii)
-    {colorize("merge", GREEN)}        Fast-forward merge schema migrations from a branch back to parent in <200ms
-    {colorize("quantize", GREEN)}     pgvector + HNSW-PQ vector quantization & disk-spill memory indexing
-    {colorize("import", GREEN)}       Zero-downtime database importer from Neon / Supabase with live cutover
+    {colorize("branch", GREEN)} Create CoW reflink branch (supports --mask-pii)
+    {colorize("merge", GREEN)} Fast-forward merge schema migrations from a branch back to parent in 
+    {colorize("quantize", GREEN)} pgvector + HNSW-PQ vector quantization & disk-spill memory indexing
+    {colorize("import", GREEN)} database importer from Neon / Supabase with live cutover
     {colorize("reconcile", GREEN)}    3-way schema reconciliation and migration conflict resolution
-    {colorize("advisor", GREEN)}      Slow query circuit breaker, cache diagnostics & index recommendations
-    {colorize("lineage", GREEN)}      Display visual DAG tree of branch ancestry and LSN delta commits
-    {colorize("pitr", GREEN)}         Point-In-Time Recovery via continuous WAL archiving & timelines
-    {colorize("scale", GREEN)}        Configure Aurora Serverless v2 ACU capacity scaling & stasis
-    {colorize("pooler", GREEN)}       Inspect or dynamically tune PgBouncer connection pooler
-    {colorize("cdc", GREEN)}          Mnemon Real-time Change Data Capture (CDC) streaming and inspection
-    {colorize("diff", GREEN)}         Show structural schema DDL diff between branch and parent
-    {colorize("reset", GREEN)}        One-click branch rollback / reset to parent state
-    {colorize("search", GREEN)}       ParadeDB BM25 / tsvector hybrid full-text search
-    {colorize("ext", GREEN)}          Manage extensions (pgvector, ParadeDB, PostGIS)
-    {colorize("sql", GREEN)}          Execute raw SQL query directly against database or branch
-    {colorize("tables", GREEN)}       Inspect database tables, columns, constraints, and schemas
+    {colorize("advisor", GREEN)} Slow query circuit breaker, cache diagnostics & index recommendations
+    {colorize("lineage", GREEN)} Display visual DAG tree of branch ancestry and LSN delta commits
+    {colorize("pitr", GREEN)} Point-In-Time Recovery via continuous WAL archiving & timelines
+    {colorize("scale", GREEN)} Configure Aurora Serverless v2 ACU capacity scaling & stasis
+    {colorize("pooler", GREEN)} Inspect or dynamically tune PgBouncer connection pooler
+    {colorize("cdc", GREEN)} Mnemon Real-time Change Data Capture (CDC) streaming and inspection
+    {colorize("diff", GREEN)} Show structural schema DDL diff between branch and parent
+    {colorize("reset", GREEN)} One-click branch rollback / reset to parent state
+    {colorize("search", GREEN)} ParadeDB BM25 / tsvector hybrid full-text search
+    {colorize("ext", GREEN)} Manage extensions (pgvector, ParadeDB, PostGIS)
+    {colorize("sql", GREEN)} Execute raw SQL query directly against database or branch
+    {colorize("tables", GREEN)} Inspect database tables, columns, constraints, and schemas
     {colorize("slow-queries", GREEN)} Inspect slow query diagnostics and shared-buffer hit rates
-    {colorize("snapshot", GREEN)}     Manage point-in-time database cluster snapshots
-    {colorize("promote", GREEN)}      Promote preview branch to primary production root zero-downtime
-    {colorize("metrics", GREEN)}      Provider metrics with value, unit, timestamp and source
-    {colorize("freeze", GREEN)}       Freeze database into 0.0% CPU scale-to-zero stasis
-    {colorize("resume", GREEN)}       Wake database cluster from stasis in <200µs
-    {colorize("man", GREEN)}          Display Linux-style manual pages for any command
+    {colorize("snapshot", GREEN)} Manage point-in-time database cluster snapshots
+    {colorize("promote", GREEN)} Promote preview branch to primary production root 
+    {colorize("metrics", GREEN)} Provider metrics with value, unit, timestamp and source
+    {colorize("freeze", GREEN)} Freeze database into scale-to-zero stasis
+    {colorize("resume", GREEN)} Wake database cluster from stasis in 
+    {colorize("man", GREEN)} Display Linux-style manual pages for any command
 
 {colorize("CREDIT ECONOMICS RATE CARD", BOLD)}
     • 1 Credit = $0.00020 USD ($1.00 USD = 5,000 Credits)
@@ -84,8 +84,8 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     • Time-Travel WAL Rewind:  3.0 Credits / restore event ($0.00060)
 
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
-    {colorize("NEPHIS_API_KEY", YELLOW)}     Primary API authentication key
-    {colorize("MNEMON_API_URL", YELLOW)}     Custom database control-plane gateway URL
+    {colorize("NEPHIS_API_KEY", YELLOW)} Primary API authentication key
+    {colorize("MNEMON_API_URL", YELLOW)} Custom database control-plane gateway URL
 
 {colorize("MORE INFORMATION", BOLD)}
     Run {colorize("mnemon man <command>", GREEN)} for detailed argument documentation,
@@ -96,7 +96,7 @@ COMMAND_MANS = {
     "branch": f"""{colorize("MNEMON-BRANCH(1)", BOLD)}              {colorize("User Manual", DIM)}             {colorize("MNEMON-BRANCH(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    mnemon-branch - Create instant zero-copy database branch via XFS FICLONE reflinks
+    mnemon-branch - Create zero-copy database branch via XFS FICLONE reflinks
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("mnemon branch", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("NEW_BRANCH", YELLOW)} [{colorize("--parent", CYAN)} {colorize("PARENT", YELLOW)}] [{colorize("--lsn", CYAN)} {colorize("LSN", YELLOW)}] [{colorize("--mask-pii", CYAN)}] [{colorize("--json", CYAN)}]
@@ -129,7 +129,7 @@ COMMAND_MANS = {
         Outputs raw JSON containing connection string, branch ID, and creation latency.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
-    {colorize("# Example 1: Fork a staging branch from main in 31ms", DIM)}
+    {colorize("# Example 1: Fork a staging branch from main in ", DIM)}
     mnemon branch prod-db staging --parent main
 
     {colorize("# Example 2: Fork a sanitized branch with PII masking for safe LLM evaluation", DIM)}
@@ -173,8 +173,8 @@ COMMAND_MANS = {
 
     {colorize("--type {PQ,SQ8}", BOLD)}
         Quantization algorithm:
-        • PQ: Product Quantization (96% memory reduction, sub-vector centroid clustering)
-        • SQ8: 8-bit Scalar Quantization (75% memory reduction, uniform float-to-int8 scaling)
+        • PQ: Product Quantization (, sub-vector centroid clustering)
+        • SQ8: 8-bit Scalar Quantization (, uniform float-to-int8 scaling)
 
     {colorize("--disk-spill", BOLD)}
         Enable disk-backed memory spill for massive multi-million vector graphs.
@@ -190,7 +190,7 @@ COMMAND_MANS = {
     "import": f"""{colorize("MNEMON-IMPORT(1)", BOLD)}              {colorize("User Manual", DIM)}              {colorize("MNEMON-IMPORT(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    mnemon-import - Zero-downtime database importer from Neon or Supabase with live cutover
+    mnemon-import - database importer from Neon or Supabase with live cutover
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("mnemon import start", GREEN)} {colorize("PROJECT_ID", YELLOW)} {colorize("--source", CYAN)} {colorize("POSTGRES_URI", YELLOW)}
@@ -201,7 +201,7 @@ COMMAND_MANS = {
     Migrates external PostgreSQL databases (Neon, Supabase, AWS RDS, self-hosted)
     into Mnemon sovereign clusters with zero downtime. Initial table heaps are synchronized
     via logical dump, and live ongoing transactions are streamed via CDC logical replication.
-    Once replication lag hits <10ms, issuing cutover promotes Mnemon to primary.
+    Once replication lag hits , issuing cutover promotes Mnemon to primary.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--source POSTGRES_URI", BOLD)}
@@ -214,7 +214,7 @@ COMMAND_MANS = {
     {colorize("# Example 2: Monitor replication lag and sync percentage", DIM)}
     mnemon import status prod-db
 
-    {colorize("# Example 3: Execute 1-click zero-downtime cutover", DIM)}
+    {colorize("# Example 3: Execute 1-click cutover", DIM)}
     mnemon import cutover prod-db
 """,
 
@@ -300,7 +300,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Configures Aurora Capacity Units (ACUs) and auto-suspension. Setting --min-acu 0.0
-    enables true 0.0% CPU scale-to-zero stasis when traffic halts.
+    enables true scale-to-zero stasis when traffic halts.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon scale set prod-db --min-acu 0.0 --max-acu 16.0 --scale-to-zero --idle-suspend 300
@@ -348,7 +348,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Instantly wipes all unmerged modifications on the specified branch and resets
-    its storage pointers to match the current HEAD of its parent in under 35ms.
+    its storage pointers to match the current HEAD of its parent in under .
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon reset prod-db test-branch
@@ -363,7 +363,7 @@ COMMAND_MANS = {
     {colorize("mnemon search", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("TABLE", YELLOW)} {colorize("QUERY", YELLOW)} [{colorize("--columns", CYAN)} {colorize("COLS", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Executes BM25 full-text rank search on table text columns with sub-10ms latency.
+    Executes BM25 full-text rank search on table text columns with latency.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon search prod-db articles "vector database" --columns id,title,snippet
@@ -395,7 +395,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Calculates structural schema DDL diffs between child branch and parent trunk,
-    verifying non-divergence, and applies fast-forward schema merge in <200ms
+    verifying non-divergence, and applies fast-forward schema merge in 
     without requiring manual dump/restore or database locking.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
@@ -455,10 +455,10 @@ COMMAND_MANS = {
     {colorize("mnemon metrics", GREEN)} {colorize("SCOPE", YELLOW)} [{colorize("--project-id", CYAN)} {colorize("ID", YELLOW)}]
 
 {colorize("SCOPES", BOLD)}
-    catalog       Inventory counts: projects, branches and snapshots
-    branches      Per-branch timeline ID, LSN, state, age_seconds and created_at
-    snapshots     Snapshot size_mb, LSN and created_at
-    project       Measured values for one project (requires --project-id)
+    catalog Inventory counts: projects, branches and snapshots
+    branches Per-branch timeline ID, LSN, state, age_seconds and created_at
+    snapshots Snapshot size_mb, LSN and created_at
+    project Measured values for one project (requires --project-id)
 
 {colorize("OUTPUT CONTRACT", BOLD)}
     Every measured value carries value, unit, observed_at, source and stale.
@@ -478,7 +478,7 @@ COMMAND_MANS = {
     "promote": f"""{colorize("MNEMON-PROMOTE(1)", BOLD)}             {colorize("User Manual", DIM)}            {colorize("MNEMON-PROMOTE(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    mnemon-promote - Promote a preview branch to primary production root (zero-downtime)
+    mnemon-promote - Promote a preview branch to primary production root ()
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("mnemon promote", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("BRANCH", YELLOW)} [{colorize("--target", CYAN)} {colorize("TARGET", YELLOW)}]
@@ -504,6 +504,6 @@ def print_man_page(command: str = None) -> None:
         print(COMMAND_MANS[cmd_key])
     else:
         print(f"[!] No manual entry found for 'mnemon {command}'.", file=sys.stderr)
-        print(f"    Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
-        print(f"    Run 'mnemon man' for general overview.", file=sys.stderr)
+        print(f" Available manual entries: {', '.join(sorted(COMMAND_MANS.keys()))}", file=sys.stderr)
+        print(f" Run 'mnemon man' for general overview.", file=sys.stderr)
         sys.exit(1)

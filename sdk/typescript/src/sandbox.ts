@@ -80,7 +80,7 @@ export class Sandbox {
    * ```typescript
    * const res = await sandbox.exec("git status", { timeoutMs: 10000 });
    * if (res.ok) {
-   *   console.log(res.stdout);
+   * console.log(res.stdout);
    * }
    * ```
    */
@@ -114,8 +114,8 @@ export class Sandbox {
    * @example
    * ```typescript
    * const res = await sandbox.runCode({
-   *   language: "python",
-   *   code: "import math; print(math.sqrt(144))",
+   * language: "python",
+   * code: "import math; print(math.sqrt(144))",
    * });
    * console.log(res.stdout); // 12.0
    * ```
@@ -175,7 +175,7 @@ export class Sandbox {
 
   /**
    * Freeze the sandbox via Linux cgroups v2 (`cgroup.freeze = 1`).
-   * Pauses all guest threads instantly, reducing host CPU consumption to exactly 0.00%.
+   * Pauses all guest threads, reducing host CPU consumption.
    */
   async freeze(): Promise<void> {
     await this.client.request("POST", `/v1/sandboxes/${this.id}/freeze`);
@@ -200,7 +200,7 @@ export class Sandbox {
   }
 
   /**
-   * Instantly wake the MicroVM from its NVMe memory snapshot in sub-6ms (<2ms with UFFD lazy-paging).
+   * Request wake of the MicroVM from its NVMe memory snapshot. Latency, if any, comes from the provider.
    * Restores exact register and RAM state prior to hibernation.
    */
   async wake(): Promise<void> {
@@ -293,7 +293,7 @@ export class Sandbox {
   }
 
   /**
-   * Hot-inject environment secrets into Firecracker MMDS in <50µs without rebuilding rootfs.
+   * Hot-inject environment secrets into Firecracker MMDS in without rebuilding rootfs.
    */
   async injectSecrets(secrets: Record<string, string>): Promise<{ status: string; injection_time_us: number }> {
     return this.client.request<{ status: string; injection_time_us: number }>(
@@ -322,14 +322,14 @@ export class Sandbox {
   }
 
   /**
-   * Capture running guest RAM state directly to high-speed /dev/shm in ~15ms.
+   * Capture running guest RAM state directly to high-speed /dev/shm in .
    */
   async createRAMSnapshot(warmPackages: string[] = []): Promise<any> {
     return this.client.createRAMSnapshot(this.id, warmPackages);
   }
 
   /**
-   * Restore this sandbox from a pre-warmed RAM snapshot in 12ms.
+   * Restore this sandbox from a pre-warmed RAM snapshot in .
    */
   async restoreRAMSnapshot(snapshotId: string): Promise<any> {
     return this.client.restoreRAMSnapshot(snapshotId, this.id);
