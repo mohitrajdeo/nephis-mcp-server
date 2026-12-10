@@ -1388,6 +1388,25 @@ def main():
     def cmd_reset_workspace(args):
         print(json.dumps(get_client().reset_project_workspace(args.slug), indent=2))
 
+    def cmd_keys(args):
+        c = get_client()
+        if args.keys_action == "list":
+            print(json.dumps(c.list_api_keys(), indent=2))
+        elif args.keys_action == "create":
+            print(json.dumps(c.create_api_key(args.name, environment=args.env, rate_limit_rps=args.rps), indent=2))
+        elif args.keys_action == "revoke":
+            print(json.dumps(c.revoke_api_key(args.key_id), indent=2))
+
+    def cmd_stream_ticket(args):
+        print(json.dumps(get_client().create_stream_ticket(scope=args.scope), indent=2))
+
+    def cmd_github(args):
+        c = get_client()
+        if args.github_action == "repos":
+            print(json.dumps(c.list_github_repos(), indent=2))
+        elif args.github_action == "branches":
+            print(json.dumps(c.list_github_branches(args.owner, args.repo), indent=2))
+
     p_coh = subparsers.add_parser("cohort", help="Manage Tier 3 / Phase 2 cohorts")
     p_coh_sub = p_coh.add_subparsers(dest="cohort_action", required=True)
     p_coh_pre = p_coh_sub.add_parser("prewarm", help="Prewarm a cohort of slots")
@@ -1449,6 +1468,29 @@ def main():
     p_rw = subparsers.add_parser("reset-workspace", help="Reset a project workspace")
     p_rw.add_argument("slug")
     p_rw.set_defaults(func=cmd_reset_workspace)
+
+    p_keys = subparsers.add_parser("keys", help="Self-service API key management")
+    p_keys_sub = p_keys.add_subparsers(dest="keys_action", required=True)
+    p_keys_sub.add_parser("list", help="List tenant API keys")
+    p_keys_cr = p_keys_sub.add_parser("create", help="Create a new API key")
+    p_keys_cr.add_argument("name", help="Key name")
+    p_keys_cr.add_argument("--env", help="Environment (e.g. live, test)")
+    p_keys_cr.add_argument("--rps", type=int, help="Optional rate limit RPS")
+    p_keys_rv = p_keys_sub.add_parser("revoke", help="Revoke an API key")
+    p_keys_rv.add_argument("key_id", help="API key ID")
+    p_keys.set_defaults(func=cmd_keys)
+
+    p_st = subparsers.add_parser("stream-ticket", help="Issue a single-use SSE stream ticket")
+    p_st.add_argument("--scope", default="*", choices=["*", "logs:stream", "telemetry:stream"])
+    p_st.set_defaults(func=cmd_stream_ticket)
+
+    p_gh = subparsers.add_parser("github", help="GitHub OAuth repositories & branches")
+    p_gh_sub = p_gh.add_subparsers(dest="github_action", required=True)
+    p_gh_sub.add_parser("repos", help="List connected GitHub repositories")
+    p_gh_br = p_gh_sub.add_parser("branches", help="List branches for a GitHub repository")
+    p_gh_br.add_argument("owner", help="Repository owner")
+    p_gh_br.add_argument("repo", help="Repository name")
+    p_gh.set_defaults(func=cmd_github)
 
     args = parser.parse_args()
     if args.subcommand == "exec" and args.command and args.command[0] == "--":

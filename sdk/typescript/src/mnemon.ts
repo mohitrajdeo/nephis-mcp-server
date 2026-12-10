@@ -757,5 +757,90 @@ export class MnemonClient {
   async executeSql(tenantId: string, sql: string, options: { asOfLsn?: string } = {}): Promise<QueryResult> {
     return this.query(tenantId, sql, options);
   }
+
+  /**
+   * Execute a SQL query on a Mnemon MySQL project.
+   */
+  async mysqlQuery(projectId: string, query: string, branch?: string): Promise<any> {
+    return this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/mysql/query`, {
+      body: { query, ...(branch ? { branch } : {}) },
+    });
+  }
+
+  /**
+   * List tables and columns in a Mnemon MySQL project.
+   */
+  async mysqlTables(projectId: string, branch?: string): Promise<any> {
+    return this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/mysql/tables`, {
+      params: branch ? { branch } : undefined,
+    });
+  }
+
+  /**
+   * Execute a SQL query on a Mnemon SQLite project.
+   */
+  async projectSqliteQuery(projectId: string, query: string, branch?: string): Promise<any> {
+    return this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/sqlite/query`, {
+      body: { query, ...(branch ? { branch } : {}) },
+    });
+  }
+
+  /**
+   * List tables and columns in a Mnemon SQLite project.
+   */
+  async sqliteTables(projectId: string, branch?: string): Promise<any> {
+    return this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/sqlite/tables`, {
+      params: branch ? { branch } : undefined,
+    });
+  }
+
+  /**
+   * Execute a query on a Mnemon MongoDB project.
+   */
+  async mongodbQuery(projectId: string, query: string, branch?: string): Promise<any> {
+    return this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/mongodb/query`, {
+      body: { query, ...(branch ? { branch } : {}) },
+    });
+  }
+
+  /**
+   * List collections in a Mnemon MongoDB project.
+   */
+  async mongodbCollections(projectId: string, branch?: string): Promise<any> {
+    return this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/mongodb/collections`, {
+      params: branch ? { branch } : undefined,
+    });
+  }
+
+  /**
+   * Execute a Redis command on a Mnemon Redis project.
+   */
+  async projectRedisCommand(projectId: string, command: string | string[], branch?: string): Promise<any> {
+    const body = typeof command === "string"
+      ? { query: command, ...(branch ? { branch } : {}) }
+      : { command, ...(branch ? { branch } : {}) };
+    return this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/redis/command`, { body });
+  }
+
+  /**
+   * Execute a Qdrant query/REST operation on a Mnemon Qdrant project.
+   */
+  async qdrantQuery(
+    projectId: string,
+    payload: { query?: string; method?: string; path?: string; body?: unknown; branch?: string }
+  ): Promise<any> {
+    return this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/qdrant/query`, {
+      body: payload,
+    });
+  }
+
+  /**
+   * List collections in a Mnemon Qdrant project.
+   */
+  async qdrantCollections(projectId: string, branch?: string): Promise<any> {
+    return this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/qdrant/collections`, {
+      params: branch ? { branch } : undefined,
+    });
+  }
 }
 

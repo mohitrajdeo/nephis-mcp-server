@@ -605,3 +605,39 @@ class Client:
 
     def reset_project_workspace(self, slug: str) -> Dict[str, Any]:
         return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(slug, safe='')}/reset-workspace")
+
+    # ── Self-Service Auth, API Keys, Stream Tickets & GitHub OAuth ─────────
+
+    def list_api_keys(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/auth/keys")
+
+    def create_api_key(
+        self,
+        name: str,
+        environment: Optional[str] = None,
+        rate_limit_rps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"name": name}
+        if environment:
+            body["environment"] = environment
+        if rate_limit_rps is not None:
+            body["rate_limit_rps"] = rate_limit_rps
+        return self._request("POST", "/v1/auth/keys", body=body)
+
+    def revoke_api_key(self, key_id: str) -> Dict[str, Any]:
+        return self._request("DELETE", f"/v1/auth/keys/{urllib.parse.quote(key_id, safe='')}")
+
+    def refresh_session(self) -> Dict[str, Any]:
+        return self._request("POST", "/v1/auth/session/refresh")
+
+    def create_stream_ticket(self, scope: str = "*") -> Dict[str, Any]:
+        return self._request("POST", "/v1/auth/stream-ticket", body={"scope": scope})
+
+    def list_github_repos(self) -> Any:
+        return self._request("GET", "/v1/github/repos")
+
+    def list_github_branches(self, owner: str, repo: str) -> Any:
+        return self._request(
+            "GET",
+            f"/v1/github/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/branches",
+        )

@@ -1166,6 +1166,25 @@ def cmd_metrics(args) -> None:
     print(json.dumps(metrics_request(path), indent=2))
 
 
+def cmd_studio(args) -> None:
+    client = MnemonClient()
+    branch = getattr(args, "branch", None)
+    if args.engine == "mysql":
+        res = client.mysql_tables(args.project_id, branch=branch) if args.schema else client.mysql_query(args.project_id, args.query, branch=branch)
+    elif args.engine == "sqlite":
+        res = client.sqlite_tables(args.project_id, branch=branch) if args.schema else client.project_sqlite_query(args.project_id, args.query, branch=branch)
+    elif args.engine == "mongodb":
+        res = client.mongodb_collections(args.project_id, branch=branch) if args.schema else client.mongodb_query(args.project_id, args.query, branch=branch)
+    elif args.engine == "redis":
+        res = client.project_redis_command(args.project_id, args.query, branch=branch)
+    elif args.engine == "qdrant":
+        res = client.qdrant_collections(args.project_id, branch=branch) if args.schema else client.qdrant_query(args.project_id, query=args.query, branch=branch)
+    else:
+        print(f"Unsupported engine: {args.engine}", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(res, indent=2))
+
+
 
 def main():
     sys.argv = normalize_argv(sys.argv)
@@ -1518,6 +1537,14 @@ EXAMPLES:
     p_metrics.add_argument("scope", choices=['catalog', 'branches', 'snapshots', 'project'], help="Metrics view")
     p_metrics.add_argument("--project-id", default="", help='project ID for the project scope')
     p_metrics.set_defaults(func=cmd_metrics)
+
+    p_studio = subparsers.add_parser("db-studio", help="Run 6-DB Studio queries or inspect schemas/collections")
+    p_studio.add_argument("engine", choices=["mysql", "sqlite", "mongodb", "redis", "qdrant"], help="Database engine")
+    p_studio.add_argument("project_id", help="Mnemon project ID")
+    p_studio.add_argument("--query", "-q", default="", help="Query or command to execute")
+    p_studio.add_argument("--schema", action="store_true", help="List tables or collections instead of executing a query")
+    p_studio.add_argument("--branch", help="Optional branch name")
+    p_studio.set_defaults(func=cmd_studio)
 
 
     args = parser.parse_args()

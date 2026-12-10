@@ -936,3 +936,86 @@ class MnemonClient:
         if not resp.ok:
             raise MnemonException(f"SQLite query failed: {resp.text}")
         return resp.json()
+
+    # ── 6-DB Project Studio Endpoints ──────────────────────────────────────
+
+    def _project_studio_post(self, project_id: str, suffix: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        resp = _session.post(
+            f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/{suffix}",
+            json=payload,
+            headers=self._headers(),
+            timeout=30,
+        )
+        if not resp.ok:
+            raise MnemonException(f"Mnemon {suffix} failed ({resp.status_code}): {resp.text}")
+        return resp.json()
+
+    def _project_studio_get(self, project_id: str, suffix: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        params = {"branch": branch} if branch else None
+        resp = _session.get(
+            f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/{suffix}",
+            params=params,
+            headers=self._headers(),
+            timeout=30,
+        )
+        if not resp.ok:
+            raise MnemonException(f"Mnemon {suffix} failed ({resp.status_code}): {resp.text}")
+        return resp.json()
+
+    def mysql_query(self, project_id: str, query: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"query": query}
+        if branch:
+            body["branch"] = branch
+        return self._project_studio_post(project_id, "mysql/query", body)
+
+    def mysql_tables(self, project_id: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        return self._project_studio_get(project_id, "mysql/tables", branch=branch)
+
+    def project_sqlite_query(self, project_id: str, query: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"query": query}
+        if branch:
+            body["branch"] = branch
+        return self._project_studio_post(project_id, "sqlite/query", body)
+
+    def sqlite_tables(self, project_id: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        return self._project_studio_get(project_id, "sqlite/tables", branch=branch)
+
+    def mongodb_query(self, project_id: str, query: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"query": query}
+        if branch:
+            body["branch"] = branch
+        return self._project_studio_post(project_id, "mongodb/query", body)
+
+    def mongodb_collections(self, project_id: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        return self._project_studio_get(project_id, "mongodb/collections", branch=branch)
+
+    def project_redis_command(self, project_id: str, command: Any, branch: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"query": command} if isinstance(command, str) else {"command": command}
+        if branch:
+            body["branch"] = branch
+        return self._project_studio_post(project_id, "redis/command", body)
+
+    def qdrant_query(
+        self,
+        project_id: str,
+        query: Optional[str] = None,
+        method: Optional[str] = None,
+        path: Optional[str] = None,
+        body: Any = None,
+        branch: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if query is not None:
+            payload["query"] = query
+        if method is not None:
+            payload["method"] = method
+        if path is not None:
+            payload["path"] = path
+        if body is not None:
+            payload["body"] = body
+        if branch:
+            payload["branch"] = branch
+        return self._project_studio_post(project_id, "qdrant/query", payload)
+
+    def qdrant_collections(self, project_id: str, branch: Optional[str] = None) -> Dict[str, Any]:
+        return self._project_studio_get(project_id, "qdrant/collections", branch=branch)

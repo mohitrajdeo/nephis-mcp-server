@@ -356,6 +356,23 @@ const ENABLED_TOOLS = new Set<string>([
   "thanaton_promote",
   // Eschaton routed execution
   "eschaton_execute_routed",
+  // Self-Service Auth, API Keys, Stream Tickets & GitHub OAuth
+  "nephis_list_api_keys",
+  "nephis_create_api_key",
+  "nephis_revoke_api_key",
+  "nephis_issue_stream_ticket",
+  "nephis_github_list_repos",
+  "nephis_github_list_branches",
+  // Mnemon 6-DB Project Studio Endpoints
+  "mnemon_mysql_tables",
+  "mnemon_sqlite_tables",
+  "mnemon_mongodb_collections",
+  "mnemon_qdrant_collections",
+  "mnemon_qdrant_query",
+  "mnemon_project_mysql_query",
+  "mnemon_project_sqlite_query",
+  "mnemon_project_mongodb_query",
+  "mnemon_project_redis_command",
 ]);
 
 // Legacy names still dispatch for one release, but are hidden from tools/list.
@@ -1939,6 +1956,184 @@ const TOOLS: Tool[] = [
         kind: { type: "string", enum: ["thanaton", "mnemon", "eschaton"], description: "Optional node kind filter" },
         admin_secret: { type: "string", description: "Admin secret (or NEPHIS_ADMIN_SECRET env)" },
       },
+    },
+  },
+  {
+    name: "nephis_list_api_keys",
+    description: "List self-service API keys for the authenticated tenant (masked prefixes, status, created_at).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "nephis_create_api_key",
+    description: "Create a new self-service API key for the authenticated tenant.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Human-readable name for the API key" },
+        environment: { type: "string", description: "Optional environment (e.g. live, test)" },
+        rate_limit_rps: { type: "number", description: "Optional rate limit RPS" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "nephis_revoke_api_key",
+    description: "Revoke a self-service API key owned by the authenticated tenant.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key_id: { type: "string", description: "API key ID to revoke" },
+      },
+      required: ["key_id"],
+    },
+  },
+  {
+    name: "nephis_issue_stream_ticket",
+    description: "Issue a short-lived single-use SSE stream ticket for logs or telemetry streams.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["*", "logs:stream", "telemetry:stream"], description: "Optional stream scope (default: *)" },
+      },
+    },
+  },
+  {
+    name: "nephis_github_list_repos",
+    description: "List GitHub repositories accessible to the tenant's connected GitHub OAuth account.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "nephis_github_list_branches",
+    description: "List branches for a GitHub repository via the tenant's connected GitHub OAuth account.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", description: "GitHub repository owner/org" },
+        repo: { type: "string", description: "GitHub repository name" },
+      },
+      required: ["owner", "repo"],
+    },
+  },
+  {
+    name: "mnemon_mysql_tables",
+    description: "List tables and columns in a Mnemon MySQL project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "mnemon_sqlite_tables",
+    description: "List tables and columns in a Mnemon SQLite project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "mnemon_mongodb_collections",
+    description: "List collections in a Mnemon MongoDB project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "mnemon_qdrant_collections",
+    description: "List collections in a Mnemon Qdrant vector project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "mnemon_qdrant_query",
+    description: "Execute a Qdrant REST/query operation on a Mnemon Qdrant project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        query: { type: "string", description: "Optional query string (e.g. GET /collections)" },
+        method: { type: "string", description: "HTTP method (GET, POST, PUT, DELETE)" },
+        path: { type: "string", description: "Qdrant API path (e.g. /collections)" },
+        body: { type: "object", description: "Optional JSON body" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "mnemon_project_mysql_query",
+    description: "Execute a SQL query on a Mnemon MySQL project via /v1/projects/{id}/mysql/query.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        query: { type: "string", description: "SQL query to execute" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id", "query"],
+    },
+  },
+  {
+    name: "mnemon_project_sqlite_query",
+    description: "Execute a SQL query on a Mnemon SQLite project via /v1/projects/{id}/sqlite/query.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        query: { type: "string", description: "SQL query to execute" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id", "query"],
+    },
+  },
+  {
+    name: "mnemon_project_mongodb_query",
+    description: "Execute a query on a Mnemon MongoDB project via /v1/projects/{id}/mongodb/query.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        query: { type: "string", description: "MongoDB query/command JSON or expression" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id", "query"],
+    },
+  },
+  {
+    name: "mnemon_project_redis_command",
+    description: "Execute a Redis command on a Mnemon Redis project via /v1/projects/{id}/redis/command.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Mnemon project ID" },
+        command: { description: "Redis command string or array of args (e.g. ['PING'])" },
+        branch: { type: "string", description: "Optional branch name" },
+      },
+      required: ["project_id", "command"],
     },
   },
 ];
@@ -4318,6 +4513,136 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const headers: Record<string, string> = secret ? { "X-Admin-Secret": secret } : {};
         const qs = a.kind ? `?kind=${encodeURIComponent(String(a.kind))}` : "";
         const res = await callThanatonApi(`/v1/internal/nodes${qs}`, { headers });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_list_api_keys": {
+        const res = await callThanatonApi("/v1/auth/keys");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_create_api_key": {
+        const a = (args || {}) as any;
+        const res = await callThanatonApi("/v1/auth/keys", {
+          method: "POST",
+          body: JSON.stringify({
+            name: String(a.name || ""),
+            ...(a.environment ? { environment: String(a.environment) } : {}),
+            ...(a.rate_limit_rps !== undefined ? { rate_limit_rps: Number(a.rate_limit_rps) } : {}),
+          }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_revoke_api_key": {
+        const a = (args || {}) as any;
+        const res = await callThanatonApi(`/v1/auth/keys/${encodeURIComponent(String(a.key_id || ""))}`, {
+          method: "DELETE",
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_issue_stream_ticket": {
+        const a = (args || {}) as any;
+        const res = await callThanatonApi("/v1/auth/stream-ticket", {
+          method: "POST",
+          body: JSON.stringify({ scope: String(a.scope || "*") }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_github_list_repos": {
+        const res = await callThanatonApi("/v1/github/repos");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_github_list_branches": {
+        const a = (args || {}) as any;
+        const owner = encodeURIComponent(String(a.owner || ""));
+        const repo = encodeURIComponent(String(a.repo || ""));
+        const res = await callThanatonApi(`/v1/github/repos/${owner}/${repo}/branches`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_mysql_tables": {
+        const a = (args || {}) as any;
+        const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mysql/tables${qs}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_sqlite_tables": {
+        const a = (args || {}) as any;
+        const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/sqlite/tables${qs}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_mongodb_collections": {
+        const a = (args || {}) as any;
+        const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mongodb/collections${qs}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_qdrant_collections": {
+        const a = (args || {}) as any;
+        const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/qdrant/collections${qs}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_qdrant_query": {
+        const a = (args || {}) as any;
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/qdrant/query`, {
+          method: "POST",
+          body: JSON.stringify({
+            query: a.query,
+            method: a.method,
+            path: a.path,
+            body: a.body,
+            branch: a.branch,
+          }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_project_mysql_query": {
+        const a = (args || {}) as any;
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mysql/query`, {
+          method: "POST",
+          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_project_sqlite_query": {
+        const a = (args || {}) as any;
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/sqlite/query`, {
+          method: "POST",
+          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_project_mongodb_query": {
+        const a = (args || {}) as any;
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mongodb/query`, {
+          method: "POST",
+          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "mnemon_project_redis_command": {
+        const a = (args || {}) as any;
+        const body = typeof a.command === "string"
+          ? { query: a.command, branch: a.branch }
+          : { command: a.command, branch: a.branch };
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/redis/command`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 

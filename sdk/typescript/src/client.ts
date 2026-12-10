@@ -1389,4 +1389,63 @@ for row in conn.execute(query):
   async reliability(): Promise<any> {
     return this.request("GET", "/api/v1/reliability");
   }
+
+  /**
+   * List self-service API keys for the authenticated tenant.
+   */
+  async listApiKeys(): Promise<any> {
+    return this.request("GET", "/v1/auth/keys");
+  }
+
+  /**
+   * Create a new self-service API key for the authenticated tenant.
+   */
+  async createApiKey(
+    name: string,
+    options: { environment?: string; rate_limit_rps?: number } = {}
+  ): Promise<any> {
+    return this.request("POST", "/v1/auth/keys", {
+      body: { name, ...options },
+    });
+  }
+
+  /**
+   * Revoke a self-service API key owned by the authenticated tenant.
+   */
+  async revokeApiKey(keyId: string): Promise<any> {
+    return this.request("DELETE", `/v1/auth/keys/${encodeURIComponent(keyId)}`);
+  }
+
+  /**
+   * Refresh the current browser/API session.
+   */
+  async refreshSession(): Promise<any> {
+    return this.request("POST", "/v1/auth/session/refresh");
+  }
+
+  /**
+   * Issue a short-lived single-use SSE stream ticket.
+   */
+  async createStreamTicket(scope: "*" | "logs:stream" | "telemetry:stream" = "*"): Promise<{ ticket: string; expires_in?: number }> {
+    return this.request("POST", "/v1/auth/stream-ticket", {
+      body: { scope },
+    });
+  }
+
+  /**
+   * List GitHub repositories accessible via the tenant's connected GitHub OAuth account.
+   */
+  async listGitHubRepos(): Promise<any> {
+    return this.request("GET", "/v1/github/repos");
+  }
+
+  /**
+   * List branches for a GitHub repository via the tenant's connected GitHub OAuth account.
+   */
+  async listGitHubBranches(owner: string, repo: string): Promise<any> {
+    return this.request(
+      "GET",
+      `/v1/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`
+    );
+  }
 }
