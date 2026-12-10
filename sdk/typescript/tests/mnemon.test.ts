@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import { MnemonClient, MnemonError } from "../src/mnemon.js";
+import { MnemonClient, MnemonError } from "../dist/mnemon.js";
 
 test("MnemonClient initialization and connection string", () => {
   const client = new MnemonClient({
@@ -12,7 +12,7 @@ test("MnemonClient initialization and connection string", () => {
 
   assert.strictEqual(
     client.getConnectionString("tenant_alpha"),
-    "postgresql://postgres:secret@db.nephis.theeducode.com:5432/tenant_alpha?sslmode=require"
+    "postgresql://postgres@db.nephis.theeducode.com:5432/tenant_alpha?sslmode=require"
   );
 });
 

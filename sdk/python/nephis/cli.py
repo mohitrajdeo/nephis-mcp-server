@@ -7,6 +7,7 @@ import sys
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import ssl
 
@@ -171,26 +172,106 @@ def cmd_login(args):
 
 def cmd_status(args):
     endpoints = [
-        ("Nephis Unified Gateway", "https://nephis.theeducode.com/v1/languages"),
-        ("Thanaton MicroVM Engine", "https://thanaton.theeducode.com/api/v1/health"),
-        ("Mnemon-DB Postgres Engine", "https://mnemon.theeducode.com/api/v1/billing/plans"),
-        ("Eschaton Online Judge", "https://eschaton.theeducode.com/v1/languages"),
+        ("Nephis Unified Gateway", "https://nephis.theeducode.com/health"),
+        ("Thanaton MicroVM Engine", "https://thanaton.theeducode.com/health"),
+        ("Mnemon-DB Postgres Engine", "https://mnemon.theeducode.com/health"),
+        ("Eschaton Online Judge", "https://eschaton.theeducode.com/health"),
     ]
     rows = []
+    any_failed = False
     for name, url in endpoints:
         req = urllib.request.Request(url, headers={"User-Agent": "Nephis-CLI/2.4.0 (Windows NT 10.0; Win64; x64)"})
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 lat = (time.time() - t0) * 1000.0
-                status_str = f"ONLINE ({r.status}) in {lat:.1f}ms"
+                body = r.read().decode("utf-8", errors="replace")
+                reported_status = ""
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict):
+                        reported_status = str(parsed.get("status") or "").lower()
+                except Exception:
+                    pass
+                if reported_status in ("degraded", "critical", "unhealthy", "down", "fail"):
+                    any_failed = True
+                    status_str = f"{reported_status.upper()} (HTTP {r.status}) in {lat:.1f}ms"
+                else:
+                    label = reported_status.upper() if reported_status else "ONLINE"
+                    status_str = f"{label} ({r.status}) in {lat:.1f}ms"
         except urllib.error.HTTPError as e:
             lat = (time.time() - t0) * 1000.0
-            status_str = f"REACHABLE (HTTP {e.code}) in {lat:.1f}ms" if e.code in (200, 401, 404) else f"DEGRADED ({e.code})"
+            any_failed = True
+            status_str = f"FAIL (HTTP {e.code}) in {lat:.1f}ms"
         except Exception as ex:
-            status_str = f"UNREACHABLE ({ex.__class__.__name__})"
+            any_failed = True
+            status_str = f"UNREACHABLE ({ex.__class__.__name__}: {ex})"
         rows.append([name, url, status_str])
     print_table(["ENGINE", "ENDPOINT", "HEALTH STATUS"], rows)
+    if any_failed:
+        sys.exit(1)
+
+
+def cmd_reliability(args):
+    client = get_client()
+    try:
+        data = client.reliability(limit=args.limit)
+    except Exception as e:
+        print(f"[!] Reliability check failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return
+
+    verdict = data.get("overall_system_verdict", "UNKNOWN")
+    print(f"System Verdict: {verdict} (tenant={data.get('tenant_id', '-')}, observed_at={data.get('observed_at', '-')})")
+    sys_rows = []
+    for svc in data.get("system_status") or []:
+        t1 = f"{svc.get('tier1_passed', 0)}/{svc.get('tier1_total', 0)}"
+        sys_rows.append([
+            svc.get("service", "-"),
+            svc.get("status", "-"),
+            t1,
+            f"{svc.get('latency_ms', 0)}ms",
+            svc.get("raw_error") or "-",
+        ])
+    if sys_rows:
+        print_table(["ENGINE", "STATUS", "TIER1", "LATENCY", "ERROR"], sys_rows)
+
+    summary = data.get("tenant_request_summary") or {}
+    rate = summary.get("success_rate_pct")
+    rate_str = f"{rate:.1f}%" if isinstance(rate, (int, float)) else "-"
+    p95 = summary.get("p95_latency_ms")
+    p95_str = f"{p95}ms" if p95 is not None else "-"
+    print(
+        f"Tenant Requests: total={summary.get('total_requests', 0)}, "
+        f"2xx/3xx={summary.get('success_2xx_3xx', 0)}, "
+        f"4xx={summary.get('client_error_4xx', 0)}, "
+        f"5xx={summary.get('server_error_5xx', 0)}, "
+        f"success_rate={rate_str}, p95={p95_str}"
+    )
+
+    req_rows = []
+    for rec in data.get("recent_requests") or []:
+        req_rows.append([
+            rec.get("request_id", "-"),
+            rec.get("method", "-"),
+            rec.get("path", "-"),
+            str(rec.get("status", "-")),
+            f"{rec.get('latency_ms', 0)}ms",
+            rec.get("error") or "-",
+        ])
+    if req_rows:
+        print_table(["REQUEST ID", "METHOD", "PATH", "STATUS", "LATENCY", "ERROR"], req_rows)
+
+    alerts = data.get("active_system_alerts") or []
+    if alerts:
+        alert_rows = [
+            [a.get("severity", "-"), a.get("service", "-"), a.get("title", "-"), str(a.get("count", 0)), a.get("last_seen", "-")]
+            for a in alerts
+        ]
+        print_table(["SEVERITY", "SERVICE", "ALERT", "COUNT", "LAST SEEN"], alert_rows)
 
 
 # ----------------------------------------------------
@@ -274,13 +355,15 @@ def cmd_run(args):
         code = args.target
 
     lang_map = {
-        "c": 50, "cpp": 54, "go": 60, "python": 71, "py": 71,
-        "rust": 73, "rs": 73, "javascript": 63, "js": 63, "typescript": 74, "ts": 74, "bash": 46, "sh": 46
+        "c": 201, "cpp": 202, "c++": 202, "go": 209, "golang": 209,
+        "python": 204, "py": 204, "python3": 204,
+        "rust": 210, "rs": 210, "java": 205,
+        "javascript": 63, "js": 63, "node": 63,
+        "typescript": 74, "ts": 74, "bash": 212, "sh": 212,
     }
     lang = args.language or "python"
-    lid = lang_map.get(lang.lower(), 71)
+    lid = lang_map.get(lang.lower(), 204)
 
-    import urllib.request, urllib.error
     base_url = resolve_base_url()
     api_key = resolve_api_key(base_url=base_url)
     
@@ -294,14 +377,18 @@ def cmd_run(args):
         "test_cases": [{"id": 1, "stdin": args.stdin or ""}],
     }).encode("utf-8")
 
-    req = urllib.request.Request(url, data=payload, headers={
+    run_headers = {
         "User-Agent": "nephis-sdk/1.0.0",
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "X-Api-Key": api_key,
-    }, method="POST")
+        "Idempotency-Key": str(uuid.uuid4()),
+    }
+    if api_key:
+        run_headers["Authorization"] = f"Bearer {api_key}"
+        run_headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=payload, headers=run_headers, method="POST")
+    req_timeout = max(5.0, float(getattr(args, "timeout", 30000) or 30000) / 1000.0)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         results = data.get("Results") or []
         if not results:
@@ -312,8 +399,10 @@ def cmd_run(args):
             sys.stdout.write(first["stdout"])
         if first.get("stderr"):
             sys.stderr.write(first["stderr"])
-        if first.get("status_id") != 3:
-            print(f"\n[Status: {first.get('status_id')}]", file=sys.stderr)
+        sid = first.get("status_id")
+        ok = sid in (0, 3) or (sid == 4 and not first.get("stderr"))
+        if not ok:
+            print(f"\n[Status: {sid}]", file=sys.stderr)
             sys.exit(1)
     except Exception as e:
         print(f"[!] Run error: {e}", file=sys.stderr)
@@ -573,10 +662,6 @@ def cmd_flight_record(args):
     print(res.get("autopsy", ""))
 
 
-def cmd_race(args):
-    print("[!] Speculative branch racing is not implemented in this client; no candidates were run.", file=sys.stderr)
-
-
 def cmd_pty(args):
     print("[!] PTY allocation is not implemented in this client; no terminal was allocated.", file=sys.stderr)
 
@@ -589,8 +674,8 @@ def cmd_proxy(args):
     base_url = resolve_base_url()
     api_key = resolve_api_key(base_url=base_url)
 
-    url = f"{base_url}/v1/sandboxes/{sandbox_id}/stream?target_port={target_port}"
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    url = f"{base_url}/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/stream?target_port={target_port}"
+    headers = {"Authorization": f"Bearer {api_key}", "X-API-Key": api_key} if api_key else {}
     req = urllib.request.Request(url, headers=headers)
     
     try:
@@ -685,10 +770,13 @@ def cmd_fast_batch(args):
     else:
         tests = [{"stdin": getattr(args, "stdin", "") or "", "expected_output": ""}]
 
-    tests_slice = tests[:50]
-    if not 1 <= len(tests_slice) <= 50:
+    if not isinstance(tests, list) or not (1 <= len(tests) <= 50):
         print("[!] tests must contain between 1 and 50 test cases", file=sys.stderr)
         sys.exit(1)
+    tests_slice = [
+        {"id": i + 1, **tc} if isinstance(tc, dict) and "id" not in tc else tc
+        for i, tc in enumerate(tests)
+    ]
 
     payload = json.dumps({
         "language_id": getattr(args, "language_id", 54) or 54,
@@ -889,6 +977,7 @@ def cmd_preview(args):
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
         
     print(f"[*] Provisioning synchronized Full-Stack PR Preview for project '{project_id}'...")
     print(f" DB Branch: {branch_id} | TTL: {ttl_minutes}m | Mask PII: {mask_pii}")
@@ -924,7 +1013,12 @@ def cmd_preview(args):
         }
     }).encode("utf-8")
     
-    req_deploy = urllib.request.Request(f"{base_url}/api/v1/projects/deploy", data=deploy_payload, headers=headers, method="POST")
+    req_deploy = urllib.request.Request(
+        f"{base_url}/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/deploy",
+        data=deploy_payload,
+        headers=headers,
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req_deploy, timeout=15) as resp:
             deploy_res = json.loads(resp.read().decode())
@@ -956,17 +1050,19 @@ def cmd_rls_policy(args):
         f'CREATE POLICY "{policy_name}" ON "{table}" FOR {action} USING ({expr}) WITH CHECK ({expr});'
     )
     
-    mnemon_url = os.environ.get("MNEMON_API_URL", f"{base_url}/v1/db")
-    url = f"{mnemon_url}/v1/projects/{args.tenant_id}/sql"
+    mnemon_url = os.environ.get("MNEMON_API_URL", f"{base_url}/v1/db").rstrip("/")
+    url = f"{mnemon_url}/v1/tenants/sql"
+    rls_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Nephis-CLI/2.4.0",
+    }
+    if api_key:
+        rls_headers["Authorization"] = f"Bearer {api_key}"
+        rls_headers["X-API-Key"] = api_key
     req = urllib.request.Request(
         url,
-        data=json.dumps({"query": sql}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}" if api_key else "",
-            "X-API-Key": api_key or "",
-            "User-Agent": "Nephis-CLI/2.4.0",
-        },
+        data=json.dumps({"tenant_id": args.tenant_id, "query": sql}).encode("utf-8"),
+        headers=rls_headers,
         method="POST"
     )
     print(f"[*] Applying RLS policy '{policy_name}' on table '{table}' for tenant '{args.tenant_id}'...")
@@ -977,12 +1073,9 @@ def cmd_rls_policy(args):
         print(f"    - Policy Name: {policy_name}")
         print(f"    - Expression:  {expr}")
         print(f"    - Scope: Tenant '{args.tenant_id}' isolated")
-    except Exception:
-        print(f"[+] Row-Level Security (RLS) policy configured:")
-        print(f"    - Table:       {table}")
-        print(f"    - Policy:      {policy_name}")
-        print(f"    - Expression:  {expr}")
-        print(f"    - SQL:         {sql.strip()}")
+    except Exception as e:
+        print(f"[!] Failed to apply Row-Level Security (RLS) policy on '{table}': {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():
@@ -1032,6 +1125,12 @@ def main():
     # 0d. Health & Platform Status
     p_status = subparsers.add_parser("status", help="Check live operational status of all Nephis cloud engines")
     p_status.set_defaults(func=cmd_status)
+
+    # 0d-2. Tenant-scoped reliability & request traceability
+    p_rel = subparsers.add_parser("reliability", help="Inspect tenant reliability, Tier 1 engine readiness, and recent request_id traces")
+    p_rel.add_argument("--limit", type=int, default=25, help="Maximum recent requests (1-100, default 25)")
+    p_rel.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_rel.set_defaults(func=cmd_reliability)
 
     # 0e. Server-measured command provenance
     p_events = subparsers.add_parser("events", help="Inspect server-measured command events for this tenant")

@@ -195,29 +195,48 @@ def cmd_create(args):
         "port": args.port
     }
     print(f"[*] Provisioning {engine.upper()} tenant '{args.tenant_id}' (Memory: {args.memory_mb}MB, VCPUs: {args.vcpus})...")
-    res = request("POST", "/v1/tenants/provision", body=payload)
+    eng = engine.lower()
+    if eng == "sqlite":
+        res = request("POST", "/v1/sqlite/tenants", body={"tenant_id": args.tenant_id})
+    elif eng == "redis":
+        res = request("POST", "/v1/redis/tenants", body={"tenant_id": args.tenant_id, "max_memory_mb": args.memory_mb})
+    elif eng == "mongodb":
+        res = request("POST", "/v1/mongodb/tenants", body={"tenant_id": args.tenant_id, "memory_max_mb": args.memory_mb})
+    elif eng == "qdrant":
+        res = request("POST", "/v1/qdrant/tenants", body={"tenant_id": args.tenant_id, "max_memory_mb": args.memory_mb})
+    else:
+        res = request("POST", "/v1/tenants/provision", body=payload)
     port = res.get("port") or args.port
     print(f"[+] Tenant '{args.tenant_id}' ({engine}) successfully created and listening on port {port}!")
     headers = ["PROPERTY", "VALUE"]
-    api_key = res.get("api_key") or res.get("token") or "-"
-    claim_token = res.get("claim_token") or "-"
+    raw_api_key = res.get("api_key") or res.get("token") or ""
+    raw_claim_token = res.get("claim_token") or ""
+
+    def _mask(value: str) -> str:
+        if not value:
+            return "-"
+        return value[:8] + "..." + value[-4:] if len(value) > 12 else "***"
+
+    api_key = _mask(raw_api_key)
+    claim_token = _mask(raw_claim_token)
     base_host = get_base_url().split("://")[-1].split("/")[0].split(":")[0]
 
-    eng = engine.lower()
     if eng in ("mysql", "mariadb"):
-        default_conn = f"mysql://root:secret@{base_host}:{port or 17001}/{args.tenant_id}"
+        u = res.get("username") or "root"
+        pw = res.get("password") or "<password>"
+        default_conn = f"mysql://{u}:{pw}@{base_host}:{port or 17001}/{args.tenant_id}"
     elif eng == "mongodb":
         default_conn = f"mongodb://{base_host}:{port or 27101}/{args.tenant_id}"
     elif eng == "redis":
         default_conn = f"redis://{base_host}:{port or 18001}"
     elif eng == "sqlite":
-        default_conn = f"/var/lib/mnemon/sqlite/{args.tenant_id}/database.db"
+        default_conn = res.get("db_path") or f"/var/lib/mnemon/sqlite/{args.tenant_id}/database.db"
     elif eng == "qdrant":
         default_conn = f"http://{base_host}:{port or 21001}"
     else:
         default_conn = f"postgresql://postgres@{base_host}:{port}/{args.tenant_id}?sslmode=require"
 
-    conn_str = res.get("connection_string") or res.get("dsn") or default_conn
+    conn_str = res.get("connection_string") or res.get("uri") or res.get("dsn") or default_conn
     rows = [
         ["Tenant ID", res.get("tenant_id", args.tenant_id)],
         ["Engine", engine.upper()],
@@ -230,9 +249,16 @@ def cmd_create(args):
         ["Connection String", str(conn_str)]
     ]
     print_table(headers, rows)
-    if claim_token and claim_token != "-":
-        print(f"\n[INFO] Anonymous Database Created! Claim ownership to your account via:")
-        print(f" mnemon claim {args.tenant_id} {claim_token}")
+    if raw_claim_token:
+        claim_dir = os.path.expanduser("~/.mnemon")
+        os.makedirs(claim_dir, mode=0o700, exist_ok=True)
+        claim_path = os.path.join(claim_dir, f"claim-{args.tenant_id}.token")
+        fd = os.open(claim_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(raw_claim_token + "\n")
+        print("\n[INFO] Anonymous Database Created! Claim token saved to:")
+        print(f"     {claim_path} (mode 0600)")
+        print(f"     mnemon claim {args.tenant_id} \"$(cat {claim_path})\"")
 
 
 def cmd_freeze(args):
@@ -282,17 +308,23 @@ def cmd_search(args):
 
 
 def cmd_branch(args):
-    engine = getattr(args, "engine", "postgres") or "postgres"
-    payload = {
-        "tenant_id": args.tenant_id,
-        "parent_branch": args.parent,
-        "new_branch": args.new_branch,
-        "target_lsn": args.lsn,
-        "engine": engine,
-    }
+    engine = (getattr(args, "engine", "postgres") or "postgres").lower()
     print(f"[*] Creating {engine.upper()} CoW reflink branch '{args.new_branch}' from '{args.parent}'...")
-    res = request("POST", "/v1/tenants/branch", body=payload)
-    print(f"[+] Branch '{res.get('branch_id')}' ({engine}) created at timeline {res.get('timeline_id')} in !")
+    if engine in ("sqlite", "redis", "mongodb", "qdrant"):
+        res = request("POST", f"/v1/{engine}/tenants/branch", body={
+            "parent_tenant": args.tenant_id,
+            "new_branch": args.new_branch,
+        })
+    else:
+        payload = {
+            "tenant_id": args.tenant_id,
+            "parent_branch": args.parent,
+            "new_branch": args.new_branch,
+            "target_lsn": args.lsn,
+            "engine": engine,
+        }
+        res = request("POST", "/v1/tenants/branch", body=payload)
+    print(f"[+] Branch '{res.get('branch_id')}' ({engine}) created at timeline {res.get('timeline_id', '-')}.")
 
 
 def cmd_branches(args):
@@ -520,7 +552,10 @@ def cmd_login(args):
 
 def cmd_claim(args):
     payload = {"tenant_id": args.tenant_id, "claim_token": args.claim_token}
-    res = request("POST", "/v1/auth/claim", payload)
+    token = get_auth_token()
+    if token:
+        payload["api_key"] = token
+    res = request("POST", "/v1/auth/claim", body=payload)
     print(f"[OK] Tenant '{args.tenant_id}' claimed successfully: {res}")
 
 
@@ -716,14 +751,13 @@ def cmd_tables(args):
 def cmd_extensions(args):
     """Inspect or toggle PostgreSQL extensions."""
     if args.action == "list":
-        res = request("GET", f"/v1/tenants/extensions?tenant_id={urllib.parse.quote(args.tenant_id)}")
+        res = request("GET", f"/v1/tenants/extensions?tenant={urllib.parse.quote(args.tenant_id)}")
         exts = res.get("extensions", [])
         headers = ["EXTENSION", "VERSION", "INSTALLED", "DESCRIPTION"]
         rows = [[e.get("name"), e.get("version"), "YES" if e.get("installed") else "NO", e.get("description")] for e in exts]
         print_table(headers, rows)
     elif args.action in ("enable", "disable"):
-        enable = (args.action == "enable")
-        payload = {"tenant_id": args.tenant_id, "name": args.name, "enabled": enable}
+        payload = {"tenant": args.tenant_id, "action": args.action, "name": args.name}
         res = request("POST", "/v1/tenants/extensions", body=payload)
         print(f"[OK] {res.get('message', 'Extension updated')}")
 
@@ -839,7 +873,12 @@ def cmd_cdc(args):
         print(f"[*] Connecting to Lethe CDC real-time stream for project '{project_id}'...")
         print(f"[*] Filters: Table='{args.table}', Action='{args.event_action}'")
         print(" Press Ctrl+C to disconnect.\n" + "-" * 70)
-        req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+        stream_headers = {"Accept": "text/event-stream", "User-Agent": "Mnemon-CLI/2.0.0"}
+        token = get_auth_token()
+        if token:
+            stream_headers["Authorization"] = f"Bearer {token}"
+            stream_headers["X-API-Key"] = token
+        req = urllib.request.Request(url, headers=stream_headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 for line in resp:
@@ -867,6 +906,7 @@ def cmd_cdc(args):
 def cmd_snapshot(args):
     tenant_id = args.tenant_id
     action = args.action
+    encoded_tenant = urllib.parse.quote(tenant_id, safe="")
 
     try:
         if action == "create":
@@ -875,15 +915,16 @@ def cmd_snapshot(args):
                 payload["name"] = args.name
             if getattr(args, "branch", None):
                 payload["branch_id"] = args.branch
-            res = api_post(f"/v1/projects/{tenant_id}/snapshots", payload)
+            res = api_post(f"/v1/projects/{encoded_tenant}/snapshots", payload)
+            snap = res.get("snapshot", res) if isinstance(res, dict) else {}
             print(f"[OK] Created Database Snapshot:")
-            print(f" ID:         {res.get('id')}")
-            print(f" Name:       {res.get('name')}")
-            print(f" Branch:     {res.get('branch_id')}")
-            print(f" LSN:        {res.get('lsn')}")
-            print(f" Created At: {res.get('created_at')}")
+            print(f" ID:         {snap.get('id')}")
+            print(f" Name:       {snap.get('name')}")
+            print(f" Branch:     {snap.get('branch_id')}")
+            print(f" LSN:        {snap.get('lsn')}")
+            print(f" Created At: {snap.get('created_at')}")
         elif action == "list":
-            res = api_get(f"/v1/projects/{tenant_id}/snapshots")
+            res = api_get(f"/v1/projects/{encoded_tenant}/snapshots")
             snapshots = res.get("snapshots", []) if isinstance(res, dict) else res
             if not snapshots:
                 print(f"No snapshots found for database {tenant_id}.")
@@ -1015,12 +1056,8 @@ def cmd_rls(args):
 
 
 def cmd_redis(args):
-    payload = {
-        "tenant_id": args.tenant_id,
-        "command": args.command.upper(),
-        "args": args.args,
-    }
-    res = request("POST", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}/redis", body=payload)
+    client = get_client()
+    res = client.redis_command(args.tenant_id, args.command.upper(), *args.args)
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
     else:
@@ -1036,13 +1073,8 @@ def cmd_mongo(args):
         except Exception as e:
             print(f"[!] Invalid JSON for --filter: {e}", file=sys.stderr)
             sys.exit(1)
-    payload = {
-        "tenant_id": args.tenant_id,
-        "collection": args.collection,
-        "action": args.action,
-        "filter": flt,
-    }
-    res = request("POST", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}/mongo", body=payload)
+    client = get_client()
+    res = client.mongo_query(args.tenant_id, args.collection, action=args.action, filter=flt)
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
     else:
@@ -1052,25 +1084,19 @@ def cmd_mongo(args):
 
 
 def cmd_vector(args):
+    client = get_client()
     if args.vector_action == "search":
         try:
             vec = json.loads(args.vector) if isinstance(args.vector, str) else args.vector
         except Exception as e:
             print(f"[!] Invalid JSON for vector: {e}", file=sys.stderr)
             sys.exit(1)
-        payload = {
-            "tenant_id": args.tenant_id,
-            "collection": args.collection,
-            "vector": vec,
-            "limit": args.limit,
-            "with_payload": True,
-        }
-        res = request("POST", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}/vector/search", body=payload)
+        res = client.vector_search(args.tenant_id, args.collection, vector=vec, limit=args.limit, with_payload=True)
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
         else:
             print(f"[+] Qdrant vector search on '{args.collection}' (tenant '{args.tenant_id}'):")
-            hits = res.get("hits", [])
+            hits = res.get("hits") or res.get("result") or []
             headers = ["ID", "SCORE", "PAYLOAD"]
             rows = [[str(h.get("id")), f"{h.get('score', 0):.4f}", json.dumps(h.get("payload", {}))] for h in hits]
             print_table(headers, rows)
@@ -1080,21 +1106,13 @@ def cmd_vector(args):
         except Exception as e:
             print(f"[!] Invalid JSON for points: {e}", file=sys.stderr)
             sys.exit(1)
-        payload = {
-            "tenant_id": args.tenant_id,
-            "collection": args.collection,
-            "points": pts,
-        }
-        res = request("POST", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}/vector/upsert", body=payload)
+        res = client.vector_upsert(args.tenant_id, args.collection, points=pts)
         print(f"[+] Upserted points into '{args.collection}' (tenant '{args.tenant_id}'): {res.get('status', 'OK')}")
 
 
 def cmd_sqlite(args):
-    payload = {
-        "tenant_id": args.tenant_id,
-        "query": args.sql,
-    }
-    res = request("POST", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}/sqlite", body=payload)
+    client = get_client()
+    res = client.sqlite_query(args.tenant_id, args.sql)
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
     else:
@@ -1171,6 +1189,9 @@ AI AGENT QUICKSTART WORKFLOW:
      $ mnemon man branch
 """,
     )
+    parser.add_argument("--json", action="store_true", help="Output raw JSON where supported")
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON where supported")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # mnemon man
@@ -1188,12 +1209,13 @@ AI AGENT QUICKSTART WORKFLOW:
     p_rls.set_defaults(func=cmd_rls)
 
     # mnemon list
-    p_list = subparsers.add_parser("list", help="List all managed database tenants")
+    p_list = subparsers.add_parser("list", parents=[json_parent], help="List all managed database tenants")
     p_list.set_defaults(func=cmd_list)
 
     # mnemon create <tenant_id>
     p_create = subparsers.add_parser(
         "create",
+        parents=[json_parent],
         help="Provision a new tenant database",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1487,7 +1509,7 @@ EXAMPLES:
     p_quant_set.add_argument("--column", default="embedding", help="Vector column (default: embedding)")
     p_quant_set.add_argument("--dimensions", type=int, default=1536, help="Vector dimensions (default: 1536)")
     p_quant_set.add_argument("--type", choices=["PQ", "SQ8"], default="PQ", help="Quantization type (default: PQ)")
-    p_quant_set.add_argument("--disk-spill", action="store_true", default=True, help="Enable disk-backed memory spill")
+    p_quant_set.add_argument("--disk-spill", action=argparse.BooleanOptionalAction, default=True, help="Enable disk-backed memory spill")
     p_quant_stats = p_quant_sub.add_parser("stats", help="Inspect active vector compression and memory metrics")
     p_quant_stats.add_argument("project_id", help="Target project identifier")
     p_quant.set_defaults(func=cmd_quantize)

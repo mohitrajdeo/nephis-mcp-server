@@ -16,10 +16,23 @@ def test_mnemon_init():
     assert headers["X-API-Key"] == "nephis_live_test123"
 
 
-def test_schema_diff():
+@patch("mnemon.client._session.post")
+def test_schema_diff(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.json.return_value = {"diff": [], "ddl": ""}
+    mock_post.return_value = mock_resp
+
     client = MnemonClient(api_key="test-key")
-    with pytest.raises(MnemonException, match="not enabled"):
-        client.schema_diff("tenant1", "feat_branch", parent_branch="main")
+    res = client.schema_diff("tenant1", "feat_branch", parent_branch="main")
+    assert res["diff"] == []
+    mock_post.assert_called_once()
+    args, kwargs = mock_post.call_args
+    assert "v1/projects/tenant1/branches/feat_branch/diff" in args[0]
+    assert kwargs["json"] == {}
+
+    with pytest.raises(NotImplementedError):
+        client.schema_diff("tenant1", "feat_branch", parent_branch="staging")
 
 
 @patch("mnemon.client._session.post")
@@ -40,15 +53,28 @@ def test_reset_branch(mock_post):
     assert kwargs["json"] == {}
 
 
-def test_time_travel():
+@patch("mnemon.client._session.post")
+def test_time_travel(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.json.return_value = {"branch": "backup_point", "status": "created"}
+    mock_post.return_value = mock_resp
+
     client = MnemonClient(api_key="test-key")
-    with pytest.raises(MnemonException, match="not enabled"):
-        client.time_travel("tenant1", "backup_point", "2026-11-13T10:00:00Z")
+    res = client.time_travel("tenant1", "backup_point", "2026-11-13T10:00:00Z")
+    assert res["branch"] == "backup_point"
+    mock_post.assert_called_once()
+    args, kwargs = mock_post.call_args
+    assert "v1/projects/tenant1/branches/time-travel" in args[0]
+    assert kwargs["json"] == {"branch_name": "backup_point", "target_time": "2026-11-13T10:00:00Z"}
+
+    with pytest.raises(NotImplementedError):
+        client.time_travel("tenant1", "backup_point", "2026-11-13T10:00:00Z", parent_branch="staging")
 
 
 def test_search_fails_explicitly_without_provider_endpoint():
     client = MnemonClient(api_key="test-key")
-    with pytest.raises(MnemonException, match="not enabled"):
+    with pytest.raises(NotImplementedError):
         client.search("tenant1", "documents", "test query", columns=["id", "title"])
 
 
@@ -165,9 +191,14 @@ def test_pitr_and_snapshots(mock_get, mock_post):
     tl = client.get_pitr_timelines("prj_1")
     assert tl["timeline"]["retention_days"] == 7
 
-    # 4. PITR Restore (gated capability)
-    with pytest.raises(MnemonException, match="not enabled"):
-        client.restore_pitr("prj_1", "pitr_branch", 0x16B0000)
+    # 4. PITR Restore
+    mock_post_pitr = MagicMock()
+    mock_post_pitr.ok = True
+    mock_post_pitr.json.return_value = {"branch": "pitr_branch", "target_lsn": 0x16B0000}
+    mock_post.return_value = mock_post_pitr
+    pitr_res = client.restore_pitr("prj_1", "pitr_branch", 0x16B0000)
+    assert pitr_res["branch"] == "pitr_branch"
+    assert "v1/projects/prj_1/pitr/restore" in mock_post.call_args[0][0]
 
 
 @patch("mnemon.client._session.post")
@@ -242,7 +273,7 @@ def test_branch_database_uses_supported_project_route(mock_post):
 
     with pytest.raises(NotImplementedError):
         client.branch_database(tenant_id="prj_1", new_branch="pii", mask_pii=True)
-    with pytest.raises(MnemonException, match="not enabled"):
+    with pytest.raises(NotImplementedError):
         client.merge_branch(tenant_id="prj_1", branch_id="feat")
 
 
@@ -286,22 +317,42 @@ def test_live_tenant_database_listing():
 
 def test_live_sqlite_query_and_execution():
     from live_config import MNEMON_URL, get_live_api_key
+    import time
     client = MnemonClient(api_url=MNEMON_URL, api_key=get_live_api_key())
-    client.sqlite_provision("test_live_py")
-    res = client.sqlite_query("test_live_py", "SELECT 42 as answer;")
+    tenant = f"test_live_py_{int(time.time())}"
+    client.sqlite_provision(tenant)
+    res = client.sqlite_query(tenant, "SELECT 42 as answer;")
     assert res["status"] == "success"
     assert res["result"] == [{"answer": 42}]
     assert res["duration_ms"] > 0
+
+
+def _resolve_live_tenant_id(api_key: str) -> str:
+    import urllib.request, json
+    from live_config import NEPHIS_URL, _DEFAULT_SSL_CTX
+    req = urllib.request.Request(
+        f"{NEPHIS_URL}/v1/account",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "X-API-Key": api_key,
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=10, context=_DEFAULT_SSL_CTX) as resp:
+        me = json.loads(resp.read().decode())
+    return me["tenant_id"]
 
 
 def test_live_postgresql_sql_execution():
     import urllib.request, json, ssl
     from live_config import NEPHIS_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
+    tenant_id = _resolve_live_tenant_id(api_key)
     url = f"{NEPHIS_URL}/v1/db/v1/tenants/sql"
     req = urllib.request.Request(
         url,
-        data=json.dumps({"tenant_id": "live_db", "query": "SELECT 1 as num;"}).encode(),
+        data=json.dumps({"tenant_id": tenant_id, "query": "SELECT 1 as num;"}).encode(),
         headers={
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -322,11 +373,12 @@ def test_live_zero_copy_reflink_branching():
     import urllib.request, json, ssl, time
     from live_config import NEPHIS_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
+    tenant_id = _resolve_live_tenant_id(api_key)
     branch_name = f"test_br_{int(time.time())}"
     url = f"{NEPHIS_URL}/v1/db/v1/tenants/branch"
     req = urllib.request.Request(
         url,
-        data=json.dumps({"tenant_id": "live_db", "new_branch": branch_name, "parent_branch": "main"}).encode(),
+        data=json.dumps({"tenant_id": tenant_id, "new_branch": branch_name, "parent_branch": "main"}).encode(),
         headers={
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -344,10 +396,10 @@ def test_live_zero_copy_reflink_branching():
 
 def test_live_redis_execution():
     import urllib.request, json, time
-    from live_config import get_live_api_key, _DEFAULT_SSL_CTX
+    from live_config import MNEMON_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
     tenant = f"py_rd_{int(time.time())}"
-    base = "https://mnemon.theeducode.com"
+    base = MNEMON_URL
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -377,10 +429,10 @@ def test_live_redis_execution():
 
 def test_live_mongodb_execution():
     import urllib.request, json, time
-    from live_config import get_live_api_key, _DEFAULT_SSL_CTX
+    from live_config import MNEMON_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
     tenant = f"py_mg_{int(time.time())}"
-    base = "https://mnemon.theeducode.com"
+    base = MNEMON_URL
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",

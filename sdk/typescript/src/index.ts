@@ -47,6 +47,8 @@ export {
 
 export type {
   EschatonClientOptions,
+  RoutedExecutionOptions,
+  RoutedExecutionResult,
 } from "./eschaton.js";
 
 export type {
@@ -117,6 +119,23 @@ export type {
   ProjectMetricsResult,
   SandboxTelemetryResult,
   ClusterMetricsResult,
+  CreateProjectOptions,
+  ProjectMetadata,
+  RuntimeProfileMode,
+  PrewarmCohortOptions,
+  CohortSlot,
+  CohortRecord,
+  CohortFleetSlot,
+  CohortFleetResult,
+  CohortTeardownResult,
+  SubmitJobOptions,
+  SubmitJobResult,
+  GradingJob,
+  JobsLeaderboardResult,
+  RuntimeProfile,
+  SetRuntimeProfileResult,
+  MeshNode,
+  SlotLiveMetricsResult,
 } from "./types.js";
 
 export { ThanatonClient as default } from "./client.js";

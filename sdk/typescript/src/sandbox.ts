@@ -60,11 +60,11 @@ export class Sandbox {
     this.id = meta.id;
     this.tenantId = meta.tenant_id || (meta as any).tenant || "";
     this.runtime = meta.runtime;
-    this.state = meta.state;
+    this.state = meta.state || (meta as any).status || "unknown";
     this.hasDb = meta.has_db;
     this.dbPort = meta.db_port;
     this.dbUrl = meta.db_url;
-    this.bootDurationMs = meta.boot_duration_ms;
+    this.bootDurationMs = Number(meta.boot_duration_ms ?? (meta as any).boot_time_ms ?? 0);
     this.createdAt = meta.created_at;
     this.lastActiveAt = meta.last_active_at;
   }
@@ -93,7 +93,10 @@ export class Sandbox {
     };
 
     const res = await this.client.request<any>("POST", `/v1/sandboxes/${this.id}/exec`, payload);
-    const exitCode = typeof res.exit_code === "number" ? res.exit_code : 0;
+    if (typeof res?.exit_code !== "number") {
+      throw new Error(`Sandbox exec response missing exit_code: ${JSON.stringify(res)}`);
+    }
+    const exitCode = res.exit_code;
 
     return {
       stdout: res.stdout || "",
@@ -134,14 +137,41 @@ export class Sandbox {
         cmd = `node -e "eval(Buffer.from('${b64}', 'base64').toString('utf-8'))"`;
         break;
       case "typescript":
-        cmd = `npx -y tsx -e "eval(Buffer.from('${b64}', 'base64').toString('utf-8'))"`;
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/main.ts && npx -y tsx /tmp/main.ts`;
         break;
       case "bash":
       case "sh":
-        cmd = `echo '${b64}' | base64 -d | bash`;
+        cmd = `printf '%s' '${b64}' | base64 -d | bash`;
+        break;
+      case "c":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/main.c && gcc -O2 /tmp/main.c -o /tmp/a.out && /tmp/a.out`;
+        break;
+      case "cpp":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/main.cpp && g++ -O2 -std=c++20 /tmp/main.cpp -o /tmp/a.out && /tmp/a.out`;
+        break;
+      case "go":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/main.go && go run /tmp/main.go`;
+        break;
+      case "rust":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/main.rs && rustc -O /tmp/main.rs -o /tmp/a.out && /tmp/a.out`;
+        break;
+      case "java":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/Main.java && javac /tmp/Main.java && java -cp /tmp Main`;
+        break;
+      case "kotlin":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/Main.kt && kotlinc /tmp/Main.kt -include-runtime -d /tmp/Main.jar && java -jar /tmp/Main.jar`;
+        break;
+      case "scala":
+        cmd = `printf '%s' '${b64}' | base64 -d > /tmp/Main.scala && scalac -d /tmp /tmp/Main.scala && scala -cp /tmp Main`;
+        break;
+      case "php":
+        cmd = `printf '%s' '${b64}' | base64 -d | php`;
+        break;
+      case "ruby":
+        cmd = `printf '%s' '${b64}' | base64 -d | ruby`;
         break;
       default:
-        cmd = `python3 -c "import base64; exec(base64.b64decode('${b64}').decode('utf-8'))"`;
+        throw new Error(`Unsupported language "${language}". Supported: python, javascript, node, typescript, bash, sh, c, cpp, go, rust, java, kotlin, scala, php, ruby.`);
     }
 
     return this.exec(cmd, { timeoutMs });
@@ -160,17 +190,8 @@ export class Sandbox {
    * console.log(rows);
    * ```
    */
-  async sql(query: string): Promise<Record<string, any>[]> {
-    if (!this.hasDb) {
-      throw new Error(`Sandbox '${this.id}' was provisioned without an embedded database. Create with { withDb: true }.`);
-    }
-
-    const res = await this.client.request<{ rows: Record<string, any>[] }>(
-      "POST",
-      `/v1/sandboxes/${this.id}/sql`,
-      { query }
-    );
-    return res.rows || [];
+  async sql(_query: string): Promise<Record<string, any>[]> {
+    throw new Error("sandbox-scoped /v1/sandboxes/:id/sql endpoint is not implemented by the control plane; use MnemonClient SQL endpoints instead");
   }
 
   /**
@@ -312,7 +333,7 @@ export class Sandbox {
   async probe(port: number = 3000, healthPath: string = "/health"): Promise<DualProbeResult> {
     return this.client.request<DualProbeResult>(
       "POST",
-      "/api/v1/sandboxes/dual-probe",
+      "/api/v1/health/dual-probe",
       {
         target_host: "127.0.0.1",
         port,

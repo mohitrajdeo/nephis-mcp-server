@@ -5,6 +5,9 @@
  * hardware-isolated Thanaton MicroVM sandboxes and Ananke infrastructure engines.
  */
 
+import * as os from "node:os";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Sandbox } from "./sandbox.js";
 import { MnemonClient } from "./mnemon.js";
 import { EschatonClient } from "./eschaton.js";
@@ -46,13 +49,16 @@ export class SandboxManager {
   }
 
   async create(options: CreateSandboxOptions = {}): Promise<Sandbox> {
-    const payload = {
+    const payload: Record<string, any> = {
       runtime: options.runtime ?? "microvm",
       with_db: options.withDb ?? false,
       memory_mb: options.memoryMb ?? 256,
       cpu_quota_pct: options.cpuQuotaPct ?? 100,
       tenant_id: options.tenantId ?? "default",
     };
+    if (options.executionMode) {
+      payload.execution_mode = options.executionMode;
+    }
 
     const data = await this.client.request<SandboxMetadata>("POST", "/v1/sandboxes", payload);
     return new Sandbox(this.client, data);
@@ -286,9 +292,6 @@ export class ThanatonClient {
 
     if (!this.apiKey && typeof process !== "undefined") {
       try {
-        const os = require("node:os");
-        const fs = require("node:fs");
-        const path = require("node:path");
         const credPath = path.join(os.homedir(), ".nephis", "credentials.json");
         if (fs.existsSync(credPath)) {
           const creds = JSON.parse(fs.readFileSync(credPath, "utf-8"));
@@ -337,13 +340,12 @@ export class ThanatonClient {
   }
 
   /**
-   * Snapshot a running sandbox memory & filesystem state to persistent storage.
+   * Retired snapshot capability: accessing this property fails closed cleanly.
    */
-  async createCheckpoint(options: import("./types.js").CheckpointOptions): Promise<import("./types.js").CheckpointResult> {
-    return this.request<import("./types.js").CheckpointResult>("POST", `/v1/sandboxes/${options.sandboxId}/checkpoint`, {
-      name: options.name || "snap_" + Date.now(),
-      snapshot_type: options.snapshotType || "ram",
-    });
+  get createCheckpoint(): never {
+    throw new Error(
+      "Capability 'createCheckpoint' is not enabled on the current deployment. It is not available for use and must not be relied on in a purchase decision."
+    );
   }
 
   async request<T>(method: string, path: string, body?: any, extraHeaders?: Record<string, string>): Promise<T> {
@@ -359,12 +361,11 @@ export class ThanatonClient {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
       headers["X-API-Key"] = this.apiKey;
     }
-    if (method.toUpperCase() === "POST" && path === "/v1/execute") {
+    if (method.toUpperCase() === "POST" && path === "/v1/execute" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
       headers["Idempotency-Key"] = crypto.randomUUID();
     }
-    if (this.tenantId) {
-      headers["X-Tenant-ID"] = this.tenantId;
-    }
+    delete headers["X-Tenant-ID"];
+    delete headers["X-User-Tier"];
 
     let lastErr: any;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -442,16 +443,34 @@ export class ThanatonClient {
     });
   }
 
+  async stopProject(projectId: string): Promise<{ status: string; state: string; project_id: string }> {
+    return this.request("POST", `/api/v1/projects/${encodeURIComponent(projectId)}/stop`);
+  }
+
+  async startProject(projectId: string): Promise<{ status: string; state: string; project_id: string }> {
+    return this.request("POST", `/api/v1/projects/${encodeURIComponent(projectId)}/start`);
+  }
+
+  async stopProjectBranch(projectId: string, branchId: string): Promise<{ status: string; state: string; project_id: string; branch_id: string }> {
+    return this.request("POST", `/api/v1/projects/${encodeURIComponent(projectId)}/branches/${encodeURIComponent(branchId)}/stop`);
+  }
+
+  async startProjectBranch(projectId: string, branchId: string): Promise<{ status: string; state: string; project_id: string; branch_id: string }> {
+    return this.request("POST", `/api/v1/projects/${encodeURIComponent(projectId)}/branches/${encodeURIComponent(branchId)}/start`);
+  }
+
   async deployCode(options: import("./types.js").DeployCodeOptions): Promise<import("./types.js").DeployResult> {
+    if (!options.code) {
+      throw new Error("deployCode requires non-empty source code.");
+    }
     const slug = encodeURIComponent(options.projectSlug);
     return this.request<import("./types.js").DeployResult>("POST", `/api/v1/projects/${slug}/deploy`, {
-      code: options.code || "",
+      code: options.code,
       filename: options.filename || (options.runtime === "nodejs" ? "server.js" : "app.py"),
       runtime: options.runtime || "python",
       execution_mode: options.executionMode || "sandbox",
       environment: options.environment || "production",
       branch: options.branch,
-      demo: !options.code,
     });
   }
 
@@ -469,27 +488,24 @@ export class ThanatonClient {
     return this.request("GET", "/v1/golden-amis");
   }
 
-  /** Capture running guest RAM state to /dev/shm in  */
-  async createRAMSnapshot(sandboxId: string, warmPackages: string[] = []): Promise<any> {
-    return this.request("POST", `/v1/sandboxes/${sandboxId}/ram-snapshot`, { warm_packages: warmPackages });
+  /** Capture running guest RAM state (not implemented by control plane) */
+  async createRAMSnapshot(_sandboxId: string, _warmPackages: string[] = []): Promise<any> {
+    throw new Error("ram-snapshot endpoint is not implemented by the control plane; use /api/v1/snapshots instead");
   }
 
-  /** Restore guest memory state from RAM snapshot in  */
-  async restoreRAMSnapshot(snapshotId: string, sandboxId?: string): Promise<any> {
-    return this.request("POST", `/v1/sandboxes/${sandboxId || "default"}/ram-snapshot/restore`, { snapshot_id: snapshotId });
+  /** Restore guest memory state from RAM snapshot (not implemented by control plane) */
+  async restoreRAMSnapshot(_snapshotId: string, _sandboxId?: string): Promise<any> {
+    throw new Error("ram-snapshot/restore endpoint is not implemented by the control plane");
   }
 
-  /** Inspect or configure eBPF kernel TAP outbound secret exfiltration firewall */
-  async configureSecretShield(sandboxId: string, options: { action?: "get" | "enable" | "disable" } = {}): Promise<any> {
-    const action = options.action ?? "get";
-    return this.request(action === "get" ? "GET" : "POST", `/v1/sandboxes/${sandboxId}/shield`, action === "get" ? undefined : { action });
+  /** Secret shield endpoint (not implemented by control plane) */
+  async configureSecretShield(_sandboxId: string, _options: { action?: "get" | "enable" | "disable" } = {}): Promise<any> {
+    throw new Error("sandboxes/shield endpoint is not implemented by the control plane");
   }
 
-  /** Capture real-time screenshot or CDP stream frame from headless browser canvas */
-  async captureBrowserDisplay(sandboxId: string, options: { format?: "jpeg" | "png" | "webp"; quality?: number } = {}): Promise<any> {
-    const format = options.format ?? "jpeg";
-    const quality = options.quality ?? 80;
-    return this.request("GET", `/v1/sandboxes/${sandboxId}/display?format=${format}&quality=${quality}`);
+  /** Capture browser display endpoint (not implemented by control plane) */
+  async captureBrowserDisplay(_sandboxId: string, _options: { format?: "jpeg" | "png" | "webp"; quality?: number } = {}): Promise<any> {
+    throw new Error("sandboxes/display endpoint is not implemented by the control plane");
   }
 
   /**
@@ -611,7 +627,7 @@ export class ThanatonClient {
       problem_id: problemId,
       timeout_ms: timeoutMs,
     };
-    return this.request<SpeculativeRaceResult>("POST", "/v1/speculate/race", payload);
+    return this.request<SpeculativeRaceResult>("POST", "/api/v1/speculate/race", payload);
   }
 
   /**
@@ -620,6 +636,7 @@ export class ThanatonClient {
    */
   async rewindDatabase(options: WALRewindOptions = {}): Promise<WALRewindResult> {
     const payload = {
+      tenant_id: (options as any).tenantId || options.projectId || options.sandboxId,
       sandbox_id: options.sandboxId,
       project_id: options.projectId,
       target_time: options.targetTime,
@@ -769,7 +786,7 @@ export class ThanatonClient {
    * Fetch physical cluster host telemetry (CPU, RAM used/total, active sandboxes, PPS).
    */
   async getClusterMetrics(): Promise<import("./types.js").ClusterMetricsResult> {
-    return this.request<import("./types.js").ClusterMetricsResult>("GET", "/api/v1/admin/live-metrics");
+    return this.request<import("./types.js").ClusterMetricsResult>("GET", "/api/v1/admin/metrics/live");
   }
 
   /**
@@ -843,7 +860,7 @@ async executeSuite(params: import("./types.js").ExecuteSuiteOptions): Promise<im
       suite: params.suite ?? "Apex",
       test_cases: params.testCases && params.testCases.length > 0
         ? params.testCases
-        : [{ id: 1, stdin: "", expected_output: "" }],
+        : [{ id: 1, stdin: "" }],
     };
     if (params.database) {
       payload.database = params.database;
@@ -853,9 +870,10 @@ async executeSuite(params: import("./types.js").ExecuteSuiteOptions): Promise<im
       payload.checker_language_id = params.checkerLanguageId ?? params.languageId ?? 71;
     }
     if (params.verbose !== undefined) {
-      payload.verbose = params.verbose;
+      payload.verbose = typeof params.verbose === "boolean" ? (params.verbose ? 1 : 0) : params.verbose;
     }
-    return this.request<import("./types.js").ExecuteSuiteResult>("POST", "/v1/execute", payload);
+    const extra = params.idempotencyKey ? { "Idempotency-Key": params.idempotencyKey } : undefined;
+    return this.request<import("./types.js").ExecuteSuiteResult>("POST", "/v1/execute", payload, extra);
   }
 
   /**
@@ -894,7 +912,7 @@ async executeSuite(params: import("./types.js").ExecuteSuiteOptions): Promise<im
     let sourceCode = params.sourceCode;
     if ((params.database ?? "sqlite") === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ")) {
       sourceCode = `import sqlite3
-conn = sqlite3.connect(':memory:')
+conn = sqlite3.connect('app.db')
 schema = ${JSON.stringify(params.schemaSql ?? "")}
 if schema:
     conn.executescript(schema)
@@ -920,13 +938,19 @@ for row in conn.execute(query):
     };
     const res = await this.request<any>("POST", "/v1/execute", payload);
     if (!res.Results && res.stdout !== undefined) {
+      const authoritativePass =
+        typeof res.passed === "boolean"
+          ? res.passed
+          : res.status && typeof res.status === "object"
+            ? res.status.id === 3
+            : undefined;
       res.Results = [{
         test_case_id: 1,
-        passed: res.exit_code === 0,
+        passed: authoritativePass,
         stdout: res.stdout,
         stderr: res.stderr ?? "",
         time: res.time ?? 0,
-        schema_applied: true,
+        schema_applied: res.schema_applied,
       }];
     }
     return res;
@@ -989,7 +1013,8 @@ for row in conn.execute(query):
       suite: params.suite ?? "Apex",
       test_cases: params.tests,
     };
-    return this.request<import("./types.js").BatchExecuteResult>("POST", "/v1/execute", payload);
+    const extra = params.idempotencyKey ? { "Idempotency-Key": params.idempotencyKey } : undefined;
+    return this.request<import("./types.js").BatchExecuteResult>("POST", "/v1/execute", payload, extra);
   }
 
   // --------------------------------------------------------------------------
@@ -1062,8 +1087,14 @@ for row in conn.execute(query):
   /**
    * Attach an external log drain (syslog, Datadog, webhook) to a project.
    */
-  async addLogDrain(projectId: string, url: string, drainType: string = "webhook"): Promise<any> {
-    return this.request("POST", "/api/v1/projects/log-drains", { project_id: projectId, url, drain_type: drainType });
+  async addLogDrain(projectId: string, url: string, provider: string = "webhook", name: string = "default-drain", batchSize: number = 100): Promise<any> {
+    return this.request("POST", "/api/v1/projects/log-drains", {
+      project_id: projectId,
+      name,
+      provider,
+      url,
+      batch_size: batchSize,
+    });
   }
 
   /**
@@ -1099,8 +1130,13 @@ for row in conn.execute(query):
   /**
    * Configure Edge Web Application Firewall (WAF) and DDoS dampening for a project.
    */
-  async configureWaf(projectId: string, config: { enabled?: boolean; rateLimitRps?: number; challengeMode?: boolean } = {}): Promise<any> {
-    return this.request("POST", "/api/v1/projects/waf", { project_id: projectId, ...config });
+  async configureWaf(projectId: string, config: { attackMode?: boolean; attack_mode?: boolean; rateLimitRps?: number; rate_limit_rps?: number; blockedIps?: string[]; blocked_ips?: string[]; blocklist?: string[] } = {}): Promise<any> {
+    return this.request("POST", "/api/v1/projects/waf", {
+      project_id: projectId,
+      attack_mode: config.attackMode ?? config.attack_mode ?? false,
+      rate_limit_rps: config.rateLimitRps ?? config.rate_limit_rps ?? 1000,
+      blocked_ips: config.blockedIps ?? config.blocked_ips ?? config.blocklist ?? [],
+    });
   }
 
   /**
@@ -1113,8 +1149,14 @@ for row in conn.execute(query):
   /**
    * Configure dynamic horizontal & vertical autoscaling parameters for a project.
    */
-  async configureScaling(projectId: string, config: { minReplicas?: number; maxReplicas?: number; targetCpuPercent?: number } = {}): Promise<any> {
-    return this.request("POST", "/api/v1/projects/scaling", { project_id: projectId, ...config });
+  async configureScaling(projectId: string, config: { alwaysOn?: boolean; always_on?: boolean; idleTimeoutSeconds?: number; idle_timeout_seconds?: number; memoryMb?: number; memory_mb?: number; vcpuCount?: number; vcpu_count?: number } = {}): Promise<any> {
+    return this.request("POST", "/api/v1/projects/scaling", {
+      project_id: projectId,
+      always_on: config.alwaysOn ?? config.always_on ?? false,
+      idle_timeout_seconds: config.idleTimeoutSeconds ?? config.idle_timeout_seconds,
+      memory_mb: config.memoryMb ?? config.memory_mb,
+      vcpu_count: config.vcpuCount ?? config.vcpu_count,
+    });
   }
 
   /**
@@ -1152,7 +1194,7 @@ for row in conn.execute(query):
     try {
       return await this.request("POST", "/api/v1/health/dual-probe", { target });
     } catch {
-      return await this.request("GET", "/healthz");
+      return await this.request("GET", "/health");
     }
   }
 
@@ -1305,5 +1347,46 @@ for row in conn.execute(query):
       "POST",
       `/api/v1/projects/${encodeURIComponent(slug)}/reset-workspace`
     );
+  }
+
+  /**
+   * Run AST preflight check via Eschaton.
+   */
+  async preflightCheck(sourceCode: string, languageId: number = 204): Promise<any> {
+    return this.eschaton.preflightCheck(sourceCode, languageId);
+  }
+
+  /**
+   * Route execution across Eschaton, Thanaton MicroVM, or Mnemon based on preflight verdict.
+   */
+  async executeRouted(
+    params: import("./eschaton.js").RoutedExecutionOptions
+  ): Promise<import("./eschaton.js").RoutedExecutionResult> {
+    return this.eschaton.executeRouted({
+      ...params,
+      thanatonClient: params.thanatonClient ?? this,
+      mnemonClient: params.mnemonClient ?? this.mnemon,
+    });
+  }
+
+  /**
+   * Inspect active account identity and quotas.
+   */
+  async whoami(): Promise<any> {
+    return this.request("GET", "/api/v1/auth/whoami");
+  }
+
+  /**
+   * Fetch user-level usage and quota metrics.
+   */
+  async userMetrics(): Promise<any> {
+    return this.request("GET", "/api/v1/user/metrics");
+  }
+
+  /**
+   * Fetch control-plane reliability and SLA metrics.
+   */
+  async reliability(): Promise<any> {
+    return this.request("GET", "/api/v1/reliability");
   }
 }

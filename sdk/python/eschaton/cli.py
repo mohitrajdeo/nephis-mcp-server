@@ -117,7 +117,7 @@ def require_api_key(key=None):
     resolved = (key or DEFAULT_API_KEY or "").strip()
     if not resolved:
         print_error("Set ESCHATON_API_KEY (or a scoped NEPHIS_API_KEY), or pass --key.")
-        return None
+        sys.exit(1)
     return resolved
 
 # --- HTTP Helpers ---
@@ -584,23 +584,26 @@ LANG_MAP = {
     'c++23': 222,
     'c': 201,
     'c17': 201,
-    'python': 71,
-    'py': 71,
-    'python3': 71,
+    'python': 204,
+    'py': 204,
+    'python3': 204,
     'java': 205,
     'java21': 205,
-    'rust': 208,
-    'rs': 208,
-    'go': 203,
-    'golang': 203,
-    'js': 207,
-    'javascript': 207,
-    'node': 207,
-    'ts': 209,
-    'typescript': 209,
-    'sql': 82,
+    'rust': 210,
+    'rs': 210,
+    'go': 209,
+    'golang': 209,
+    'js': 63,
+    'javascript': 63,
+    'node': 63,
+    'ts': 74,
+    'typescript': 74,
+    'sql': 213,
     'zig': 224,
-    'kotlin': 206,
+    'kotlin': 214,
+    'kt': 214,
+    'csharp': 208,
+    'cs': 208,
     'bash': 212,
     'ruby': 216
 }
@@ -614,13 +617,14 @@ EXT_MAP = {
     '.h': 201,
     '.py': 204,
     '.java': 205,
-    '.rs': 208,
-    '.go': 203,
-    '.js': 207,
-    '.ts': 209,
-    '.sql': 82,
+    '.cs': 208,
+    '.rs': 210,
+    '.go': 209,
+    '.js': 63,
+    '.ts': 74,
+    '.sql': 213,
     '.zig': 224,
-    '.kt': 206,
+    '.kt': 214,
     '.sh': 212,
     '.rb': 216
 }
@@ -647,6 +651,7 @@ def execute_code_payload(lang_id, code, stdin_input="", expected="", suite="Void
     try:
         headers = {
             "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
             "X-API-Key": api_key,
             "User-Agent": "Eschaton-CLI/2.0"
         }
@@ -669,11 +674,11 @@ def execute_code_payload(lang_id, code, stdin_input="", expected="", suite="Void
                 has_stderr = bool(r.get("stderr"))
 
                 if expected:
-                    is_success = (passed or status_id == 3)
+                    is_success = bool(passed and status_id == 3)
                     status_label = "ACCEPTED" if is_success else f"STATUS_{status_id}"
                 else:
                     # Execution-only run (no answer key asserted by caller)
-                    is_success = (status_id in (0, 3) or (status_id == 4 and not has_stderr))
+                    is_success = (status_id == 3)
                     status_label = "SUCCESS / EXECUTED" if is_success else f"STATUS_{status_id}"
 
                 status_color = Colors.GREEN if is_success else Colors.FAIL
@@ -685,6 +690,8 @@ def execute_code_payload(lang_id, code, stdin_input="", expected="", suite="Void
                 print(f"\nSTDOUT:\n{stdout_val}")
                 if r.get('stderr'):
                     print(colorize(f"STDERR:\n{r.get('stderr')}", Colors.WARNING))
+                if not is_success:
+                    sys.exit(1)
             elif data.get("Error"):
                 print_error(f"Compilation/Engine Error:\n{data.get('Error')}")
                 sys.exit(1)
@@ -776,7 +783,10 @@ def cmd_account(args):
     masked_key = f"{key[:12]}...{key[-4:]}" if len(key) > 16 else key
     print_header(f"Fetching Account Quota & Metering for Key: {masked_key}")
     try:
-        resp = http_get(f"{GATEWAY_URL}/v1/account", headers={"X-API-Key": key})
+        resp = http_get(
+            f"{GATEWAY_URL}/v1/account",
+            headers={"Authorization": f"Bearer {key}", "X-API-Key": key},
+        )
         if resp.status_code == 200:
             data = resp.json()
             if getattr(args, 'json', False):
@@ -800,7 +810,8 @@ def cmd_languages(args):
     key = getattr(args, 'key', '') or DEFAULT_API_KEY
     print_header(f"Supported Compilers & Runtimes ({GATEWAY_URL}/v1/languages)")
     try:
-        resp = http_get(f"{GATEWAY_URL}/v1/languages", headers={"X-API-Key": key})
+        lang_headers = {"Authorization": f"Bearer {key}", "X-API-Key": key} if key else None
+        resp = http_get(f"{GATEWAY_URL}/v1/languages", headers=lang_headers)
         if resp.status_code == 200:
             data = resp.json()
             if getattr(args, 'json', False):
@@ -827,10 +838,15 @@ def cmd_preflight(args):
     try:
         with open(args.file, "r", encoding="utf-8") as source_file:
             source_code = source_file.read()
+        key = getattr(args, "key", "") or DEFAULT_API_KEY
+        headers = {"Content-Type": "application/json", "User-Agent": "Eschaton-CLI/2.1"}
+        if key:
+            headers["X-API-Key"] = key
+            headers["Authorization"] = f"Bearer {key}"
         response = http_post(
             f"{GATEWAY_URL}/v1/execute/preflight",
             json_data={"source_code": source_code, "language_id": args.language_id},
-            headers={"Content-Type": "application/json", "User-Agent": "Eschaton-CLI/2.1"},
+            headers=headers,
             timeout=15,
         )
         if response.status_code not in (200, 422):
@@ -854,9 +870,11 @@ def cmd_route(args):
     from eschaton.client import EschatonClient
 
     key = getattr(args, "key", "") or DEFAULT_API_KEY
-    require_api_key(key)
+    api_key = require_api_key(key)
+    if not api_key:
+        sys.exit(1)
     language_id = LANG_MAP.get((getattr(args, "lang", "python") or "python").lower(), 204)
-    client = EschatonClient(base_url=GATEWAY_URL, api_key=key)
+    client = EschatonClient(base_url=GATEWAY_URL, api_key=api_key)
     try:
         result = client.execute_routed(
             source_code=args.code,
@@ -892,6 +910,7 @@ def dispatch_suite_payload(payload, key=None, as_json=False, title="Executing"):
     try:
         headers = {
             "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
             "X-API-Key": api_key,
             "User-Agent": "Eschaton-CLI/2.1"
         }
@@ -937,12 +956,15 @@ def dispatch_suite_payload(payload, key=None, as_json=False, title="Executing"):
                 print(colorize(f"\n{'='*72}", Colors.DIM))
             elif data.get("Error"):
                 print_error(f"Execution Error: {data.get('Error')}")
+                sys.exit(1)
             else:
                 print(json.dumps(data, indent=2))
         else:
             print_error(f"HTTP {resp.status_code} Error: {resp.text}")
+            sys.exit(1)
     except Exception as e:
         print_error(f"Request failed: {e}")
+        sys.exit(1)
 
 def resolve_code_and_lang(args):
     if hasattr(args, "file") and args.file:
@@ -1124,6 +1146,8 @@ AI AGENT QUICKSTART WORKFLOW:
 """,
     )
     parser.add_argument("--json", action="store_true", help="Output raw JSON results where supported")
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON results")
     subparsers = parser.add_subparsers(dest="component", help="Target component or action")
 
     # 0. man (Linux-style manual pages)
@@ -1154,6 +1178,7 @@ AI AGENT QUICKSTART WORKFLOW:
     # 5. exec
     p_exec = subparsers.add_parser(
         "exec",
+        parents=[json_parent],
         help="Submit inline code string to live cluster in real-time",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1175,6 +1200,7 @@ EXAMPLES:
     # 6. run (File execution with auto-language detection)
     p_run = subparsers.add_parser(
         "run",
+        parents=[json_parent],
         help="Execute local code file on live cluster (auto-detects language)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1202,11 +1228,11 @@ EXAMPLES:
     p_run.add_argument("--key", default="", help="Optional API key (defaults to active tenant key)")
 
     # 7. account (Developer tenant credits and rate limits)
-    p_account = subparsers.add_parser("account", help="Check tenant credits, tier, and rate limit status")
+    p_account = subparsers.add_parser("account", parents=[json_parent], help="Check tenant credits, tier, and rate limit status")
     p_account.add_argument("--key", default="", help="API key to inspect (defaults to active tenant key)")
 
     # 8. languages (List supported compilers and runtimes)
-    p_langs = subparsers.add_parser("languages", help="List all supported languages, compilers, and IDs")
+    p_langs = subparsers.add_parser("languages", parents=[json_parent], help="List all supported languages, compilers, and IDs")
     p_langs.add_argument("--key", default="", help="Optional API key")
 
     p_route = subparsers.add_parser(
@@ -1226,7 +1252,7 @@ EXAMPLES:
     p_preflight.add_argument("--language-id", type=int, default=71, help="Eschaton compiler language ID")
 
     # 9. batch (Multi-testcase execution across Apex, or Void suites)
-    p_batch = subparsers.add_parser("batch", help="Run parallel or streamed testcase matrix (Apex, Void suites)")
+    p_batch = subparsers.add_parser("batch", parents=[json_parent], help="Run parallel or streamed testcase matrix (Apex, Void suites)")
     p_batch.add_argument("file", nargs="?", help="Path to source file")
     p_batch.add_argument("--code", help="Inline code string")
     p_batch.add_argument("--lang", help="Programming language (e.g. cpp, python, rust)")
@@ -1236,7 +1262,7 @@ EXAMPLES:
     p_batch.add_argument("--key", default="", help="Optional API key")
 
     # 10. complexity (Deterministic Valgrind instruction counter)
-    p_comp = subparsers.add_parser("complexity", help="Deterministic instruction counting & algorithmic complexity (C/C++)")
+    p_comp = subparsers.add_parser("complexity", parents=[json_parent], help="Deterministic instruction counting & algorithmic complexity (C/C++)")
     p_comp.add_argument("file", nargs="?", help="Path to source file (.c, .cpp)")
     p_comp.add_argument("--code", help="Inline C/C++ code")
     p_comp.add_argument("--lang", choices=["c", "cpp"], default="cpp", help="Language")
@@ -1244,7 +1270,7 @@ EXAMPLES:
     p_comp.add_argument("--key", default="", help="Optional API key")
 
     # 11. sanitize (ASan + UBSan memory leak and safety profiling)
-    p_san = subparsers.add_parser("sanitize", help="ASan + UBSan memory safety, leak, and buffer overflow profiling")
+    p_san = subparsers.add_parser("sanitize", parents=[json_parent], help="ASan + UBSan memory safety, leak, and buffer overflow profiling")
     p_san.add_argument("file", nargs="?", help="Path to source file (.c, .cpp)")
     p_san.add_argument("--code", help="Inline code string")
     p_san.add_argument("--lang", default="cpp", help="Language")
@@ -1252,7 +1278,7 @@ EXAMPLES:
     p_san.add_argument("--key", default="", help="Optional API key")
 
     # 12. dbms (Automated SQL database grading across SQLite, Postgres, MySQL, Oracle)
-    p_dbms = subparsers.add_parser("dbms", help="Automated SQL database grading with ephemeral schema injection")
+    p_dbms = subparsers.add_parser("dbms", parents=[json_parent], help="Automated SQL database grading with ephemeral schema injection")
     p_dbms.add_argument("file", nargs="?", help="Path to Python database solution")
     p_dbms.add_argument("--code", help="Inline Python database solution")
     p_dbms.add_argument("--database", choices=["sqlite", "postgres", "mysql", "oracle"], default="sqlite", help="Target database backend")
@@ -1263,7 +1289,7 @@ EXAMPLES:
     p_dbms.add_argument("--key", default="", help="Optional API key")
 
     # 13. fileio (Filesystem sandbox grading)
-    p_fio = subparsers.add_parser("fileio", help="Filesystem sandbox grading with input and output files")
+    p_fio = subparsers.add_parser("fileio", parents=[json_parent], help="Filesystem sandbox grading with input and output files")
     p_fio.add_argument("file", nargs="?", help="Path to solution file")
     p_fio.add_argument("--code", help="Inline code")
     p_fio.add_argument("--lang", default="python", help="Language")
@@ -1274,7 +1300,7 @@ EXAMPLES:
     p_fio.add_argument("--key", default="", help="Optional API key")
 
     # 14. special-judge (Custom validator checker binary)
-    p_sp = subparsers.add_parser("special-judge", help="Custom validator / special judge evaluation")
+    p_sp = subparsers.add_parser("special-judge", parents=[json_parent], help="Custom validator / special judge evaluation")
     p_sp.add_argument("file", nargs="?", help="Path to solution file")
     p_sp.add_argument("--code", help="Inline solution code")
     p_sp.add_argument("--lang", default="cpp", help="Language")

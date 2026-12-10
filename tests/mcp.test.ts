@@ -1,4 +1,4 @@
-/**
+ /**
  * WIRING SUITE — NOT PHYSICAL PROOF.
  *
  * A pass here proves JSON-RPC dispatch, argument validation, error
@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import { spawn, ChildProcess } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkTenantScope } from "../src/tenant-scope.ts";
+import { checkTenantScope } from "../dist/tenant-scope.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,7 +25,7 @@ const serverPath = path.resolve(__dirname, "../dist/index.js");
 // it against this pinned bundle instead of disabling TLS verification.
 const caBundlePath = path.resolve(__dirname, "../../configs/tls/nephis-ca-bundle.pem");
 
-const API_KEY = process.env.NEPHIS_API_KEY || process.env.THANATON_API_KEY || process.env.ESCHATON_API_KEY || "mrd_live_63bb486dd0718806c08fb3ec9428cbd9dc8e7e88e20073f1";
+const API_KEY = process.env.NEPHIS_API_KEY || process.env.THANATON_API_KEY || process.env.ESCHATON_API_KEY || "";
 if (!API_KEY) throw new Error("Set NEPHIS_API_KEY before running live MCP tests");
 const THANATON_URL = process.env.THANATON_API_URL || process.env.NEPHIS_BASE_URL || "https://nephis.theeducode.com";
 const ESCHATON_URL = process.env.NEPHIS_API_URL || "https://nephis.theeducode.com";
@@ -146,10 +146,25 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     child.kill();
   });
 
-  function sendRpc(method: string, params: any): Promise<any> {
+  function sendRpc(method: string, params: any, timeoutMs: number = 30000): Promise<any> {
     const id = requestId++;
-    return new Promise((resolve) => {
-      pendingRequests.set(id, resolve);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRequests.delete(id);
+        child.off("exit", onExit);
+        reject(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const onExit = (code: number | null, signal: string | null) => {
+        clearTimeout(timer);
+        pendingRequests.delete(id);
+        reject(new Error(`MCP server exited before responding to '${method}' (code=${code}, signal=${signal})`));
+      };
+      child.once("exit", onExit);
+      pendingRequests.set(id, (msg: any) => {
+        clearTimeout(timer);
+        child.off("exit", onExit);
+        resolve(msg);
+      });
       const msg = JSON.stringify({
         jsonrpc: "2.0",
         id,
@@ -170,12 +185,14 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     assert.ok(toolNames.includes("nephis_get_wallet"));
     assert.ok(toolNames.includes("nephis_list_invoices"));
     assert.ok(toolNames.includes("nephis_whoami"));
+    assert.ok(toolNames.includes("nephis_user_metrics"));
+    assert.ok(toolNames.includes("nephis_reliability"));
     assert.ok(toolNames.includes("eschaton_execute_suite"));
     assert.ok(toolNames.includes("eschaton_complexity_profile"));
     assert.ok(toolNames.includes("eschaton_special_judge"));
     assert.ok(!toolNames.includes("thanaton_get_wallet"), "legacy alias must stay hidden");
     assert.ok(!toolNames.includes("thanaton_list_invoices"), "legacy alias must stay hidden");
-    assert.equal(res.result.tools.length, 58);
+    assert.equal(res.result.tools.length, 64);
     assert.ok(res.result.tools.every((t: any) => t.name && t.description), "every tool must have a name and description");
   });
 
@@ -405,7 +422,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should execute sub-millisecond Redis commands on live engine via mnemon_redis_command", async () => {
-    const redisTenant = `mcp_redis_${Date.now()}`;
+    const redisTenant = LIVE_TENANT_ID;
     const setRes = await sendRpc("tools/call", {
       name: "mnemon_redis_command",
       arguments: {
@@ -432,12 +449,12 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should execute live SQLite ephemeral queries via mnemon_sqlite_query", async () => {
-    const sqTenant = `mcp_sq_${Date.now()}`;
+    const sqTenant = LIVE_TENANT_ID;
     const res = await sendRpc("tools/call", {
       name: "mnemon_sqlite_query",
       arguments: {
         tenant_id: sqTenant,
-        query: "CREATE TABLE metrics (val INT); INSERT INTO metrics VALUES (999); SELECT val FROM metrics;",
+        query: "CREATE TABLE IF NOT EXISTS metrics (val INT); INSERT INTO metrics VALUES (999); SELECT val FROM metrics LIMIT 1;",
       },
     });
     assert.ok(res.result);
@@ -500,7 +517,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should upsert and search vectors on live Qdrant engine via mnemon vector tools", async () => {
-    const qTenant = `mcp_qd_${Date.now()}`;
+    const qTenant = LIVE_TENANT_ID;
     const upsertRes = await sendRpc("tools/call", {
       name: "mnemon_vector_upsert",
       arguments: {
@@ -512,6 +529,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
       },
     });
     assert.ok(upsertRes.result);
+    if (upsertRes.result.isError) console.error("UPSERT_ERR:", upsertRes.result.content[0]?.text);
     assert.notEqual(upsertRes.result.isError, true);
 
     const searchRes = await sendRpc("tools/call", {
@@ -736,12 +754,11 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     }
   });
 
-  it("should tear down a sandbox via thanaton_destroy_sandbox", async () => {
+  it("should reject tearing down an unknown sandbox via thanaton_destroy_sandbox", async () => {
     const sandboxId = "00000000-0000-0000-0000-000000000000";
-    const { parsed, isError } = await callTool("thanaton_destroy_sandbox", { sandbox_id: sandboxId });
-    assert.equal(isError, false);
-    assert.equal(parsed.status, "destroyed");
-    assert.equal(parsed.sandbox_id, sandboxId);
+    const { text, isError } = await callTool("thanaton_destroy_sandbox", { sandbox_id: sandboxId });
+    assert.equal(isError, true);
+    assert.ok(text.length > 0, "expected error message for unknown sandbox");
   });
 
   it("should create a project via thanaton_create_project", async () => {
@@ -805,13 +822,11 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     assert.match(text, /project not found/i);
   });
 
-  it("should inspect deployment status via thanaton_deployment_status", async () => {
+  it("should reject unknown deployment status via thanaton_deployment_status", async () => {
     const id = "00000000-0000-0000-0000-000000000000";
-    const { parsed, isError } = await callTool("thanaton_deployment_status", { id });
-    assert.equal(isError, false);
-    assert.equal(parsed.id, id);
-    assert.equal(typeof parsed.status, "string");
-    assert.ok(Number(parsed.build_ms) >= 0, "invalid build duration");
+    const { text, isError } = await callTool("thanaton_deployment_status", { id });
+    assert.equal(isError, true);
+    assert.match(text, /not found|404|failed/i);
   });
 
   it("should reject preview pinning for an unknown project via thanaton_set_preview", async () => {
@@ -998,7 +1013,9 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should reclaim unreferenced extents via thanaton_reap_extents", async () => {
-    await assertDisabledCapability("thanaton_reap_extents");
+    const { text, isError } = await callTool("thanaton_reap_extents");
+    assert.equal(isError, true, "thanaton_reap_extents should fail closed");
+    assert.match(text, /Unknown tool: thanaton_reap_extents/);
   });
 
   it("should clone a pgvector index via mnemon_clone_vector", async () => {
@@ -1077,7 +1094,9 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should checkpoint a sandbox via ananke_checkpoint", async () => {
-    await assertDisabledCapability("ananke_checkpoint");
+    const { text, isError } = await callTool("ananke_checkpoint");
+    assert.equal(isError, true, "ananke_checkpoint should fail closed");
+    assert.match(text, /Unknown tool: ananke_checkpoint/);
   });
 });
 

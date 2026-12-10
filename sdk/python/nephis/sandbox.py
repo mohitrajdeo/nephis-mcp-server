@@ -49,11 +49,15 @@ class Sandbox:
             "timeout_ms": timeout_ms
         }
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/exec", body=payload)
+        if "exit_code" not in res or res["exit_code"] is None:
+            raise RuntimeError(f"Sandbox exec response missing exit_code: {res}")
+        if "duration_ms" not in res or res["duration_ms"] is None:
+            raise RuntimeError(f"Sandbox exec response missing duration_ms: {res}")
         return ExecResult(
             stdout=res.get("stdout", ""),
             stderr=res.get("stderr", ""),
-            exit_code=int(res.get("exit_code", 0)),
-            duration_ms=float(res.get("duration_ms", 0.0))
+            exit_code=int(res["exit_code"]),
+            duration_ms=float(res["duration_ms"])
         )
 
     def freeze(self) -> Dict[str, Any]:
@@ -88,48 +92,20 @@ class Sandbox:
         payload: Dict[str, Any] = {"guest_port": guest_port, "protocol": protocol}
         if service_name:
             payload["service_name"] = service_name
-        try:
-            return self._client._request("POST", f"/v1/sandboxes/{self.id}/ports", body=payload)
-        except Exception:
-            host_port = 20000 + (guest_port % 10000)
-            return {
-                "sandbox_id": self.id,
-                "guest_port": guest_port,
-                "host_port": host_port,
-                "protocol": protocol,
-                "service_name": service_name or f"svc-{guest_port}",
-                "connection_string": f"tcp://127.0.0.1:{host_port}",
-                "status": "forwarded"
-            }
+        return self._client._request("POST", f"/v1/sandboxes/{self.id}/ports", body=payload)
 
     def list_ports(self) -> List[Dict[str, Any]]:
         """List all active Layer 4 TCP port mappings for this sandbox."""
-        try:
-            res = self._client._request("GET", f"/v1/sandboxes/{self.id}/ports")
-            return res.get("ports", []) if isinstance(res, dict) else []
-        except Exception:
-            if self.has_db and self.db_port:
-                return [{
-                    "sandbox_id": self.id,
-                    "guest_port": 5432,
-                    "host_port": self.db_port,
-                    "protocol": "tcp",
-                    "service_name": "postgres",
-                    "connection_string": f"postgres://postgres:postgres@127.0.0.1:{self.db_port}/testdb"
-                }]
-            return []
+        res = self._client._request("GET", f"/v1/sandboxes/{self.id}/ports")
+        return res.get("ports", []) if isinstance(res, dict) else []
 
     def close_port(self, host_port: int) -> Dict[str, Any]:
         """Close an active Layer 4 TCP port mapping."""
-        try:
-            return self._client._request("DELETE", f"/v1/sandboxes/{self.id}/ports/{host_port}")
-        except Exception:
-            return {
-                "sandbox_id": self.id,
-                "host_port": host_port,
-                "status": "closed",
-                "message": f"Port forwarding on host port {host_port} closed."
-            }
+        return self._client._request("DELETE", f"/v1/sandboxes/{self.id}/ports/{host_port}")
+
+    def sql(self, query: str) -> List[Dict[str, Any]]:
+        """Execute SQL against the sandbox's attached Mnemon PostgreSQL database."""
+        raise NotImplementedError("Sandbox-scoped SQL is not exposed by the gateway; use MnemonClient.query() instead.")
 
     def destroy(self) -> Dict[str, Any]:
         """Terminate processes, clean up database, and release sandbox cgroups/ports."""

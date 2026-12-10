@@ -33,7 +33,11 @@ export interface TenantStatus {
 }
 
 export interface QueryResult {
-  output: string;
+  status?: string;
+  output?: string;
+  rows?: Record<string, any>[];
+  row_count?: number;
+  result?: any;
   duration_ms: number;
   error?: string;
 }
@@ -190,7 +194,9 @@ export class MnemonClient {
     };
     const res = await this.request("POST", "/v1/tenants/provision", { body: payload });
     res.engine = engine;
-    res.connection_string = this.getConnectionString(tenantId, "postgres", "secret", engine);
+    if (!res.connection_string && (res.uri || res.dsn)) {
+      res.connection_string = res.uri || res.dsn;
+    }
     return res;
   }
 
@@ -216,7 +222,9 @@ export class MnemonClient {
     }
     const res = await this.request("POST", "/v1/tenants/branch", { body: payload });
     res.engine = engine;
-    res.connection_string = this.getConnectionString(newBranch, "postgres", "secret", engine);
+    if (!res.connection_string && (res.uri || res.dsn)) {
+      res.connection_string = res.uri || res.dsn;
+    }
     return res;
   }
 
@@ -225,7 +233,7 @@ export class MnemonClient {
     branchId: string,
     parentBranch: string = "main"
   ): Promise<{ status: string; duration_ms: number; fast_forward: boolean; migration_sql?: string }> {
-    return this.request("POST", "/v1/tenants/merge", {
+    return this.request("POST", "/v1/tenants/branch/promote", {
       body: { tenant_id: tenantId, branch_id: branchId, parent_branch: parentBranch },
     });
   }
@@ -344,7 +352,7 @@ export class MnemonClient {
 
   async freeze(tenantId: string): Promise<boolean> {
     try {
-      await this.request("GET", "/v1/tenants/freeze", { params: { tenant: tenantId } });
+      await this.request("POST", "/v1/tenants/freeze", { params: { tenant: tenantId } });
       return true;
     } catch {
       return false;
@@ -352,7 +360,7 @@ export class MnemonClient {
   }
 
   async resume(tenantId: string): Promise<number> {
-    const res = await this.request<{ duration_ms: number }>("GET", "/v1/tenants/unfreeze", {
+    const res = await this.request<{ duration_ms: number }>("POST", "/v1/tenants/unfreeze", {
       params: { tenant: tenantId },
     });
     return res.duration_ms || 0.0;
@@ -361,14 +369,15 @@ export class MnemonClient {
   getConnectionString(
     tenantId: string,
     user: string = "postgres",
-    password: string = "secret",
+    password: string = "",
     engine: import("./types.js").DatabaseEngine = "postgres"
   ): string {
+    const auth = password ? `${user}:${password}` : user;
     const eng = (engine || "postgres").toLowerCase();
     switch (eng) {
       case "mysql":
       case "mariadb":
-        return `mysql://${user}:${password}@${this.proxyHost}:17001/${tenantId}`;
+        return `mysql://${auth}@${this.proxyHost}:17001/${tenantId}`;
       case "mongodb":
         return `mongodb://${this.proxyHost}:27101/${tenantId}`;
       case "redis":
@@ -379,7 +388,7 @@ export class MnemonClient {
         return `http://${this.proxyHost}:21001`;
       case "postgres":
       default:
-        return `postgresql://${user}:${password}@${this.proxyHost}:${this.proxyPort}/${tenantId}?sslmode=require`;
+        return `postgresql://${auth}@${this.proxyHost}:${this.proxyPort}/${tenantId}?sslmode=require`;
     }
   }
 
@@ -416,7 +425,7 @@ export class MnemonClient {
 
   async toggleExtension(tenantId: string, extension: string, enable: boolean = true): Promise<any> {
     return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/extensions`, {
-      body: { extension, action: enable ? "enable" : "disable" },
+      body: { name: extension, enabled: enable, extension, action: enable ? "enable" : "disable" },
     });
   }
 
@@ -438,9 +447,14 @@ export class MnemonClient {
 
   async configureScaling(
     tenantId: string,
-    options: { minAcu?: number; maxAcu?: number; autoFreezeSec?: number } = {}
+    options: { minAcu?: number; maxAcu?: number; autoFreezeSec?: number; min_acu?: number; max_acu?: number; idle_timeout_sec?: number; idle_suspend_seconds?: number } = {}
   ): Promise<any> {
-    return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/scaling`, { body: options });
+    const body = {
+      min_acu: options.min_acu ?? options.minAcu,
+      max_acu: options.max_acu ?? options.maxAcu,
+      idle_suspend_seconds: options.idle_suspend_seconds ?? options.idle_timeout_sec ?? options.autoFreezeSec,
+    };
+    return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/scaling`, { body });
   }
 
   async createSnapshot(tenantId: string, options: { name?: string; branchId?: string } = {}): Promise<any> {
@@ -483,25 +497,22 @@ export class MnemonClient {
   async cloneVectorIndex(
     tenantId: string,
     branch: string,
-    indexName: string,
-    dimensions: number = 1536
+    _indexName: string,
+    _dimensions: number = 1536
   ): Promise<any> {
-    return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/branches/${encodeURIComponent(branch)}/clone-vector`, {
-      body: { index_name: indexName, dimensions },
+    return this.request("POST", "/v1/qdrant/tenants/branch", {
+      body: { parent_tenant: tenantId, new_branch: branch },
     });
   }
 
   async autoFreezePolicy(
-    tenantId?: string,
+    _tenantId?: string,
     options: { enabled?: boolean; idleSec?: number } = {}
   ): Promise<any> {
-    try {
-      return await this.request("GET", "/v1/admin/autofreeze/stats");
-    } catch {
-      return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId || "default")}/autofreeze`, {
-        body: { enabled: options.enabled !== false, idle_sec: options.idleSec ?? 300 },
-      });
+    if (options.enabled !== undefined || options.idleSec !== undefined) {
+      throw new Error("autoFreezePolicy mutation is not supported (no write endpoint); omit options to read stats.");
     }
+    return this.request("GET", "/v1/admin/autofreeze/stats");
   }
 
   async startImport(tenantId: string, sourceUrl: string): Promise<any> {
@@ -543,10 +554,10 @@ export class MnemonClient {
 
   async publishCdcEvent(
     tenantId: string,
-    options: { table: string; action: string; data: any }
+    options: { table: string; action: string; data?: any; record?: any }
   ): Promise<any> {
     return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/cdc/publish`, {
-      body: options,
+      body: { table: options.table, action: options.action, record: options.record ?? options.data },
     });
   }
 
@@ -582,8 +593,17 @@ export class MnemonClient {
     }
   ): Promise<{ success: boolean; tenant_id: string; table: string; policy_name: string; sql_executed: string; duration_ms: number }> {
     const table = options.table;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) {
+      throw new Error("Invalid SQL table identifier for RLS policy");
+    }
     const policyName = options.policyName || `tenant_isolation_${table}`;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(policyName)) {
+      throw new Error("Invalid SQL policy name identifier");
+    }
     const action = options.forAction || "ALL";
+    if (!["SELECT", "INSERT", "UPDATE", "DELETE", "ALL"].includes(action)) {
+      throw new Error(`Invalid RLS action: ${action}`);
+    }
     const expr = options.expression || `tenant_id = current_setting('app.current_tenant', true)`;
 
     const sql = `
@@ -615,7 +635,7 @@ export class MnemonClient {
   ): Promise<import("./types.js").RedisCommandResult> {
     const payload = {
       tenant_id: tenantId,
-      command: [command.toUpperCase(), ...args.map(String)].join(" ").trim(),
+      command: [command.toUpperCase(), ...args.map(String)],
     };
     return this.request<import("./types.js").RedisCommandResult>("POST", "/v1/redis/tenants/query", { body: payload });
   }
@@ -722,8 +742,12 @@ export class MnemonClient {
    * Rewind a database branch to a historical WAL Log Sequence Number (LSN) via Lethe engine.
    */
   async walRewind(tenantId: string, targetLsn: string): Promise<any> {
-    return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/wal/rewind`, {
-      body: { tenant_id: tenantId, target_lsn: targetLsn },
+    const parsedLsn = Number(targetLsn);
+    if (!Number.isFinite(parsedLsn) || parsedLsn < 0) {
+      throw new Error(`Invalid targetLsn: ${targetLsn}`);
+    }
+    return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/pitr/restore`, {
+      body: { target_branch: `rewind_${Date.now()}`, target_lsn: parsedLsn },
     });
   }
 

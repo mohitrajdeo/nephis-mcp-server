@@ -26,7 +26,7 @@ def attach_terminal(base_url, api_key, sandbox_id):
                       parts.path.rstrip('/') + '/v1/sandboxes/' + quote(sandbox_id, safe='') + '/pty', '', ''))
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError('attach requires an interactive terminal')
-    options = {'header': ['Authorization: Bearer ' + api_key], 'timeout': 10,
+    options = {'header': ['Authorization: Bearer ' + api_key, 'X-API-Key: ' + api_key], 'timeout': 10,
                'enable_multithread': True}
     if os.environ.get('NEPHIS_CA_BUNDLE'):
         options['sslopt'] = {'ca_certs': os.environ['NEPHIS_CA_BUNDLE']}
@@ -89,9 +89,16 @@ def attach_terminal(base_url, api_key, sandbox_id):
                 ws.send_binary(data)
     finally:
         done.set()
-        ws.close()
+        try:
+            ws.close()
+        except Exception:
+            pass
         if old_settings is not None:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_settings)
-        reader.join(timeout=1)
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_settings)
+            except Exception:
+                pass
+        if reader.is_alive():
+            reader.join(timeout=1)
     if failure:
         raise RuntimeError('terminal connection ended: ' + str(failure[0]))

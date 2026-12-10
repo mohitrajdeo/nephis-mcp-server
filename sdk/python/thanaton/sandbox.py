@@ -70,28 +70,44 @@ class Sandbox:
             payload["target_node"] = target_node
 
         res = self._client._request("POST", f"/v1/sandboxes/{self.id}/exec", body=payload)
+        if not isinstance(res, dict) or res.get("exit_code") is None:
+            raise RuntimeError(f"Sandbox exec response missing exit_code: {res!r}")
+        duration_raw = res.get("duration_ms")
         return ExecResult(
-            stdout=res.get("stdout") or res.get("output", ""),
-            stderr=res.get("stderr", ""),
-            exit_code=int(res.get("exit_code", 0)),
-            duration_ms=float(res.get("duration_ms", 0.0))
+            stdout=res.get("stdout") or res.get("output") or "",
+            stderr=res.get("stderr") or "",
+            exit_code=int(res["exit_code"]),
+            duration_ms=float(duration_raw) if duration_raw is not None else 0.0,
         )
 
     def run_code(self, code: str, language: str = "python", timeout_ms: int = 15000) -> ExecResult:
         """Directly run a code snippet inside the sandbox."""
+        import base64
         lang = language.lower()
-        if lang == "python":
-            import shlex
-            cmd = f"python3 -c {shlex.quote(code)}"
-        elif lang in ("node", "javascript", "js"):
-            import shlex
-            cmd = f"node -e {shlex.quote(code)}"
-        elif lang in ("bash", "sh"):
-            import shlex
-            cmd = f"bash -c {shlex.quote(code)}"
-        else:
-            import shlex
-            cmd = f"python3 -c {shlex.quote(code)}"
+        b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
+        runners = {
+            "python": f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\"",
+            "py": f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\"",
+            "javascript": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "node": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "js": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "typescript": f"printf '%s' '{b64}' | base64 -d > /tmp/main.ts && npx -y tsx /tmp/main.ts",
+            "ts": f"printf '%s' '{b64}' | base64 -d > /tmp/main.ts && npx -y tsx /tmp/main.ts",
+            "bash": f"printf '%s' '{b64}' | base64 -d | bash",
+            "sh": f"printf '%s' '{b64}' | base64 -d | sh",
+            "c": f"printf '%s' '{b64}' | base64 -d > /tmp/main.c && gcc -O2 /tmp/main.c -o /tmp/a.out && /tmp/a.out",
+            "cpp": f"printf '%s' '{b64}' | base64 -d > /tmp/main.cpp && g++ -O2 -std=c++20 /tmp/main.cpp -o /tmp/a.out && /tmp/a.out",
+            "go": f"printf '%s' '{b64}' | base64 -d > /tmp/main.go && go run /tmp/main.go",
+            "rust": f"printf '%s' '{b64}' | base64 -d > /tmp/main.rs && rustc -O /tmp/main.rs -o /tmp/a.out && /tmp/a.out",
+            "java": f"printf '%s' '{b64}' | base64 -d > /tmp/Main.java && javac /tmp/Main.java && java -cp /tmp Main",
+            "kotlin": f"printf '%s' '{b64}' | base64 -d > /tmp/Main.kt && kotlinc /tmp/Main.kt -include-runtime -d /tmp/Main.jar && java -jar /tmp/Main.jar",
+            "scala": f"printf '%s' '{b64}' | base64 -d > /tmp/Main.scala && scalac -d /tmp /tmp/Main.scala && scala -cp /tmp Main",
+            "php": f"printf '%s' '{b64}' | base64 -d | php",
+            "ruby": f"printf '%s' '{b64}' | base64 -d | ruby",
+        }
+        cmd = runners.get(lang)
+        if not cmd:
+            raise ValueError(f"Unsupported sandbox language: {language!r}")
         return self.exec(cmd, timeout_ms=timeout_ms)
 
     def freeze(self) -> Dict[str, Any]:

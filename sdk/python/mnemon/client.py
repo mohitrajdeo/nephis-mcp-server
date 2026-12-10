@@ -83,6 +83,16 @@ class MnemonClient:
         self.proxy_host = proxy_host
         self.proxy_port = proxy_port
 
+    def close(self) -> None:
+        """Close underlying HTTP resources if owned by this client."""
+        return None
+
+    def __enter__(self) -> "MnemonClient":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = {
             "User-Agent": "Mnemon-SDK/2.0.0 (Windows NT 10.0; Win64; x64) Nephis/Unified",
@@ -247,7 +257,7 @@ class MnemonClient:
     ) -> Dict[str, Any]:
         """Write an object to branch-isolated S3 Copy-on-Write storage."""
         headers = self._headers({"Content-Type": content_type})
-        url = f"{self.api_url}/storage/v1/{tenant_id}/{branch}/object/{key}"
+        url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
         resp = _session.put(url, data=data, headers=headers, timeout=60)
         if not resp.ok:
             raise MnemonException(f"Storage upload failed: {resp.text}")
@@ -255,7 +265,7 @@ class MnemonClient:
 
     def storage_get(self, tenant_id: str, branch: str, key: str) -> bytes:
         """Read an object from branch-isolated S3 Copy-on-Write storage (reads CoW parent if unmutated)."""
-        url = f"{self.api_url}/storage/v1/{tenant_id}/{branch}/object/{key}"
+        url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
         resp = _session.get(url, headers=self._headers(), timeout=60)
         if not resp.ok:
             raise MnemonException(f"Storage download failed: {resp.text}")
@@ -263,7 +273,7 @@ class MnemonClient:
 
     def storage_delete(self, tenant_id: str, branch: str, key: str) -> bool:
         """Delete an object from branch-isolated S3 Copy-on-Write storage."""
-        url = f"{self.api_url}/storage/v1/{tenant_id}/{branch}/object/{key}"
+        url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
         resp = _session.delete(url, headers=self._headers(), timeout=30)
         return resp.ok
 
@@ -271,7 +281,7 @@ class MnemonClient:
         self, tenant_id: str, table: str, params: Optional[Dict[str, str]] = None
     ) -> List[Dict[str, Any]]:
         """Query rows via managed PostgREST RESTful Data API engine."""
-        url = f"{self.api_url}/rest/v1/{tenant_id}/{table}"
+        url = f"{self.api_url}/rest/v1/{quote(tenant_id, safe='')}/{quote(table, safe='')}"
         resp = _session.get(url, params=params, headers=self._headers(), timeout=30)
         if not resp.ok:
             raise MnemonException(f"PostgREST query failed: {resp.text}")
@@ -279,7 +289,7 @@ class MnemonClient:
 
     def rest_insert(self, tenant_id: str, table: str, payload: Any) -> Any:
         """Insert rows via managed PostgREST RESTful Data API engine."""
-        url = f"{self.api_url}/rest/v1/{tenant_id}/{table}"
+        url = f"{self.api_url}/rest/v1/{quote(tenant_id, safe='')}/{quote(table, safe='')}"
         headers = self._headers({"Content-Type": "application/json"})
         resp = _session.post(url, json=payload, headers=headers, timeout=30)
         if not resp.ok:
@@ -326,7 +336,7 @@ class MnemonClient:
     def promote_branch(self, tenant_id: str, branch_id: str) -> Dict[str, Any]:
         """Promote a preview branch to the primary production root with zero downtime."""
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/branches/{branch_id}/promote",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/promote",
             headers=self._headers(),
             timeout=30,
         )
@@ -336,7 +346,7 @@ class MnemonClient:
 
     def get_pooler(self, tenant_id: str) -> Dict[str, Any]:
         """Inspect PgBouncer connection pooler state and mode."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/pooler", headers=self._headers(), timeout=10)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler", headers=self._headers(), timeout=10)
         if not resp.ok:
             raise MnemonException(f"Failed to get pooler: {resp.text}")
         return resp.json()
@@ -345,7 +355,7 @@ class MnemonClient:
         """Dynamically tune PgBouncer connection pooler parameters."""
         payload = {"pool_mode": pool_mode, "max_pool_size": max_pool_size}
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/pooler",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler",
             json=payload,
             headers=self._headers(),
             timeout=10,
@@ -356,7 +366,7 @@ class MnemonClient:
 
     def list_tables(self, tenant_id: str) -> List[Dict[str, Any]]:
         """Introspect tables and columns for the database cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/tables", headers=self._headers(), timeout=15)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/tables", headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to list tables: {resp.text}")
         data = resp.json()
@@ -364,7 +374,7 @@ class MnemonClient:
 
     def list_extensions(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List available and enabled PostgreSQL extensions (vector, pg_search, postgis)."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/extensions", headers=self._headers(), timeout=10)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions", headers=self._headers(), timeout=10)
         if not resp.ok:
             raise MnemonException(f"Failed to list extensions: {resp.text}")
         data = resp.json()
@@ -372,9 +382,9 @@ class MnemonClient:
 
     def toggle_extension(self, tenant_id: str, name: str, action: str = "enable") -> Dict[str, Any]:
         """Enable or disable a PostgreSQL extension."""
-        payload = {"name": name, "action": action}
+        payload = {"name": name, "enabled": (action == "enable"), "action": action}
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/extensions",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions",
             json=payload,
             headers=self._headers(),
             timeout=15,
@@ -385,7 +395,7 @@ class MnemonClient:
 
     def get_slow_queries(self, tenant_id: str) -> List[Dict[str, Any]]:
         """Fetch slow query execution diagnostics and cache hit rates."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/queries/slow", headers=self._headers(), timeout=15)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/slow", headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to get slow queries: {resp.text}")
         data = resp.json()
@@ -394,7 +404,7 @@ class MnemonClient:
     def get_scaling(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch current Aurora Serverless v2 ACU capacity allocation and scale-to-zero state."""
         resp = _session.get(
-            f"{self.api_url}/v1/projects/{tenant_id}/scaling",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/scaling",
             headers=self._headers(),
             timeout=15,
         )
@@ -414,7 +424,7 @@ class MnemonClient:
             allowed_ips.append(str(cidr))
         payload = {"enabled": enabled, "allowed_ips": allowed_ips}
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/ip-allowlist",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/ip-allowlist",
             json=payload,
             headers=self._headers(),
             timeout=15,
@@ -425,7 +435,7 @@ class MnemonClient:
 
     def list_webhooks(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List active CDC event webhooks."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/webhooks", headers=self._headers(), timeout=10)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/webhooks", headers=self._headers(), timeout=10)
         if not resp.ok:
             raise MnemonException(f"Failed to list webhooks: {resp.text}")
         data = resp.json()
@@ -435,9 +445,9 @@ class MnemonClient:
         self, tenant_id: str, table_name: str, events: List[str], target_url: str, secret: str = ""
     ) -> Dict[str, Any]:
         """Subscribe to Change Data Capture (CDC) events on a table."""
-        payload = {"table_name": table_name, "events": events, "target_url": target_url, "secret": secret}
+        payload = {"table": table_name, "events": events, "url": target_url, "secret": secret}
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/webhooks",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/webhooks",
             json=payload,
             headers=self._headers(),
             timeout=15,
@@ -449,7 +459,7 @@ class MnemonClient:
     def get_cdc_stats(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch live Lethe CDC buffer and throughput performance statistics."""
         resp = _session.get(
-            f"{self.api_url}/v1/projects/{tenant_id}/cdc/stats",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/stats",
             headers=self._headers(),
             timeout=15,
         )
@@ -473,7 +483,7 @@ class MnemonClient:
             "old_record": old_record,
         }
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/cdc/publish",
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/publish",
             json=payload,
             headers=self._headers(),
             timeout=15,
@@ -503,24 +513,24 @@ class MnemonClient:
         params = {"table": table, "action": action}
         if replay_since is not None:
             params["replay_since"] = str(replay_since)
-        resp = _session.get(
-            f"{self.api_url}/v1/projects/{tenant_id}/cdc/stream",
+        with _session.get(
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/stream",
             params=params,
             headers={"Accept": "text/event-stream", **self._headers()},
             stream=True,
-            timeout=None,
-        )
-        if not resp.ok:
-            raise MnemonException(f"Failed to connect to CDC stream: {resp.text}")
-        for line in resp.iter_lines():
-            if line:
-                decoded = line.decode("utf-8")
-                if decoded.startswith("data:"):
-                    raw_data = decoded[5:].strip()
-                    try:
-                        yield json.loads(raw_data)
-                    except Exception:
-                        yield {"raw": raw_data}
+            timeout=(10, None),
+        ) as resp:
+            if not resp.ok:
+                raise MnemonException(f"Failed to connect to CDC stream: {resp.text}")
+            for line in resp.iter_lines():
+                if line:
+                    decoded = line.decode("utf-8")
+                    if decoded.startswith("data:"):
+                        raw_data = decoded[5:].strip()
+                        try:
+                            yield json.loads(raw_data)
+                        except Exception:
+                            yield {"raw": raw_data}
 
     def get_connection_string(
         self, tenant_id: str, user: str = "postgres", password: Optional[str] = None, engine: str = "postgres"
@@ -547,21 +557,21 @@ class MnemonClient:
     def create_snapshot(self, tenant_id: str, name: Optional[str] = None, branch_id: str = "main") -> Dict[str, Any]:
         """Create a point-in-time snapshot of a database cluster branch."""
         payload = {"name": name or f"snap_{tenant_id}", "branch_id": branch_id}
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/snapshots", json=payload, headers=self._headers(), timeout=15)
+        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", json=payload, headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to create snapshot: {resp.text}")
         return resp.json()
 
     def list_snapshots(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List all snapshots taken on a database cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/snapshots", headers=self._headers(), timeout=15)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to list snapshots: {resp.text}")
         return resp.json().get("snapshots", [])
 
     def get_pitr_timelines(self, tenant_id: str) -> Dict[str, Any]:
         """Retrieve available WAL archiving timelines and PITR restoration windows."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/pitr/timelines", headers=self._headers(), timeout=15)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/timelines", headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to fetch PITR timelines: {resp.text}")
         return resp.json()
@@ -571,14 +581,14 @@ class MnemonClient:
         payload = {"target_branch": target_branch}
         if target_lsn is not None:
             payload["target_lsn"] = target_lsn
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/pitr/restore", json=payload, headers=self._headers(), timeout=30)
+        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/restore", json=payload, headers=self._headers(), timeout=30)
         if not resp.ok:
             raise MnemonException(f"Failed to restore PITR branch: {resp.text}")
         return resp.json()
 
     def get_branch_lineage(self, tenant_id: str) -> Dict[str, Any]:
         """Display visual DAG tree and ancestry of database branches."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/branches/lineage", headers=self._headers(), timeout=15)
+        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/lineage", headers=self._headers(), timeout=15)
         if not resp.ok:
             raise MnemonException(f"Failed to fetch branch lineage: {resp.text}")
         return resp.json()
@@ -777,7 +787,7 @@ class MnemonClient:
         """Execute an atomic Redis command (GET, SET, INCR, HSET, EXPIRE) via Unix socket or TCP bridge."""
         payload = {
             "tenant_id": tenant_id,
-            "command": " ".join([command.upper()] + [str(a) for a in args]).strip(),
+            "command": [command.upper()] + [str(a) for a in args],
         }
         resp = _session.post(
             f"{self.api_url}/v1/redis/tenants/query",
@@ -908,7 +918,7 @@ class MnemonClient:
         )
         if resp.status_code in (200, 201):
             return resp.json()
-        return {"status": "exists", "tenant_id": tenant_id}
+        raise MnemonException(f"SQLite provision failed ({resp.status_code}): {resp.text}")
 
     def sqlite_query(self, tenant_id: str, sql: str, mask_pii: bool = False) -> Dict[str, Any]:
         """Execute an embedded SQLite query on an isolated single-file zero-daemon database branch."""
@@ -923,13 +933,6 @@ class MnemonClient:
             headers=self._headers(),
             timeout=15,
         )
-        if not resp.ok:
-            resp = _session.post(
-                f"{self.api_url}/v1/projects/{tenant_id}/sqlite",
-                json=payload,
-                headers=self._headers(),
-                timeout=15,
-            )
         if not resp.ok:
             raise MnemonException(f"SQLite query failed: {resp.text}")
         return resp.json()

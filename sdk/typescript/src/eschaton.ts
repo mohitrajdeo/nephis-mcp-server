@@ -188,14 +188,16 @@ export class EschatonClient {
       suite: params.suite ?? "Apex",
       test_cases: resolvedCases && resolvedCases.length > 0
         ? resolvedCases
-        : [{ id: 1, stdin: "", expected_output: "" }],
+        : [{ id: 1, stdin: "" }],
     };
     if (params.database) payload.database = params.database;
     if (params.checkerCode) {
       payload.checker_code = params.checkerCode;
       payload.checker_language_id = params.checkerLanguageId ?? resolvedLang;
     }
-    if (params.verbose !== undefined) payload.verbose = params.verbose;
+    if (params.verbose !== undefined) {
+      payload.verbose = typeof params.verbose === "boolean" ? (params.verbose ? 1 : 0) : params.verbose;
+    }
     const requestHeaders: Record<string, string> = params.idempotencyKey ? { "Idempotency-Key": params.idempotencyKey } : {};
     return this.request<ExecuteSuiteResult>("POST", "/v1/execute", payload, requestHeaders);
   }
@@ -250,10 +252,7 @@ export class EschatonClient {
     let sourceCode = params.sourceCode;
     if ((params.database ?? "sqlite") === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ")) {
       sourceCode = `import sqlite3
-conn = sqlite3.connect(':memory:')
-schema = ${JSON.stringify(params.schemaSql ?? "")}
-if schema:
-    conn.executescript(schema)
+conn = sqlite3.connect('app.db')
 query = ${JSON.stringify(params.sourceCode)}
 for row in conn.execute(query):
     print('|'.join(str(c) for c in row))
@@ -272,7 +271,24 @@ for row in conn.execute(query):
       database: params.database ?? "sqlite",
       test_cases: [tc],
     };
-    return this.request<DBMSEvalResult>("POST", "/v1/execute", payload);
+    const res = await this.request<any>("POST", "/v1/execute", payload);
+    if (!res.Results && res.stdout !== undefined) {
+      const authoritativePass =
+        typeof res.passed === "boolean"
+          ? res.passed
+          : res.status && typeof res.status === "object"
+            ? res.status.id === 3
+            : undefined;
+      res.Results = [{
+        test_case_id: 1,
+        passed: authoritativePass,
+        stdout: res.stdout,
+        stderr: res.stderr ?? "",
+        time: res.time ?? 0,
+        schema_applied: res.schema_applied,
+      }];
+    }
+    return res;
   }
 
   /**
@@ -386,15 +402,22 @@ for row in conn.execute(query):
   }
 
   private thThanatonLanguage(languageId: number): string {
-    return ({
+    const lang = ({
       50: "c", 201: "c", 221: "c",
       54: "cpp", 202: "cpp", 222: "cpp",
       71: "python", 204: "python",
-      205: "java", 214: "java", 218: "java",
-      206: "javascript", 207: "javascript",
-      209: "go", 210: "rust", 208: "csharp",
+      62: "java", 205: "java", 215: "java",
+      214: "kotlin", 218: "scala",
+      63: "javascript", 206: "javascript", 207: "javascript",
+      74: "typescript",
+      60: "go", 209: "go", 73: "rust", 210: "rust",
+      51: "csharp", 208: "csharp",
       211: "php", 216: "ruby", 212: "bash",
-    } as Record<number, string>)[languageId] ?? "python";
+    } as Record<number, string>)[languageId];
+    if (!lang) {
+      throw new EschatonError(`unsupported language_id ${languageId} for thanaton_microvm routing`);
+    }
+    return lang;
   }
 
   /**

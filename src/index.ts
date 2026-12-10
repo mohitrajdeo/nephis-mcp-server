@@ -138,6 +138,28 @@ function isHttpApiError(err: any): boolean {
   return Boolean(err);
 }
 
+async function parseApiResponse(res: Response, serviceName: string): Promise<any> {
+  const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+  const nephisEnv = res.headers.get("x-nephis-env") || res.headers.get("X-Nephis-Env") || "";
+  if (!res.ok) {
+    const errorText = await res.text().catch(() => res.statusText);
+    const tracePart = reqId ? `, request_id=${reqId}` : "";
+    throw new Error(`${serviceName} API error (${res.status}${tracePart}): ${errorText}`);
+  }
+  const data = await res.json();
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    return {
+      ...data,
+      _trace: {
+        http_status: res.status,
+        ...(reqId ? { request_id: reqId } : {}),
+        ...(nephisEnv ? { env: nephisEnv } : {}),
+      },
+    };
+  }
+  return data;
+}
+
 async function callThanatonApi(endpoint: string, options: RequestInit = {}): Promise<any> {
   const url = `${THANATON_API_URL}${endpoint}`;
   const headers: Record<string, string> = {
@@ -162,12 +184,7 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
         headers,
       });
 
-      if (!res.ok) {
-        const errorText = await res.text();
-        throw new Error(`Thanaton API error (${res.status}): ${errorText}`);
-      }
-
-      return await res.json();
+      return await parseApiResponse(res, "Thanaton");
     } catch (err: any) {
       if (attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
@@ -192,33 +209,14 @@ const MNEMON_DIRECT_URL = process.env.MNEMON_DIRECT_URL || process.env.MNEMON_UR
 
 async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promise<any> {
   const envMnemon = process.env.MNEMON_DIRECT_URL || process.env.MNEMON_URL;
-  if (envMnemon) {
-    const url = `${envMnemon.replace(/\/+$/, "")}${endpoint}`;
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "User-Agent": USER_AGENT,
-      ...(options.headers as Record<string, string>),
-    };
-    const apiKey = await getOrResolveApiKey();
-    if (apiKey) {
-      headers["Authorization"] = `Bearer ${apiKey}`;
-      headers["X-API-Key"] = apiKey;
-    }
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000), ...options, headers });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => res.statusText);
-      throw new Error(`Mnemon API error (${res.status}): ${errText}`);
-    }
-    return res.json();
-  }
   const isMultiEngine = endpoint.startsWith("/v1/redis/") ||
                         endpoint.startsWith("/v1/mongodb/") ||
                         endpoint.startsWith("/v1/sqlite/") ||
                         endpoint.startsWith("/v1/qdrant/") ||
-                         endpoint.startsWith("/v1/tenants/") ||
-                         endpoint.startsWith("/v1/admin/") ||
-                         endpoint.startsWith("/v1/metrics/");
-  const base = isMultiEngine ? MNEMON_DIRECT_URL : MNEMON_API_URL;
+                        endpoint.startsWith("/v1/tenants/") ||
+                        endpoint.startsWith("/v1/admin/") ||
+                        endpoint.startsWith("/v1/metrics/");
+  const base = envMnemon ? envMnemon.replace(/\/+$/, "") : (isMultiEngine ? MNEMON_DIRECT_URL : MNEMON_API_URL);
   const url = `${base}${endpoint}`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -231,22 +229,20 @@ async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promi
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["X-API-Key"] = apiKey;
   }
+  delete headers["X-Tenant-ID"];
+  delete headers["X-User-Tier"];
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(65000), ...options, headers });
-      if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`Mnemon API error (${res.status}): ${txt}`);
-      }
-      return await res.json();
+      return await parseApiResponse(res, "Mnemon");
     } catch (err: any) {
       if (attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
       if (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed")) {
-        throw new Error(`Cannot reach Nephis database gateway at ${MNEMON_API_URL}. Ensure network connectivity or check service status.`);
+        throw new Error(`Cannot reach Nephis database gateway at ${base}. Ensure network connectivity or check service status.`);
       }
       throw err;
     }
@@ -264,17 +260,15 @@ async function callEschatonApi(endpoint: string, options: RequestInit = {}): Pro
   const apiKey = await getEschatonApiKey();
   headers["Authorization"] = `Bearer ${apiKey}`;
   headers["X-API-Key"] = apiKey;
-  if (options.method?.toUpperCase() === "POST" && endpoint === "/v1/execute") {
+  delete headers["X-Tenant-ID"];
+  delete headers["X-User-Tier"];
+  if (options.method?.toUpperCase() === "POST" && endpoint === "/v1/execute" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
     headers["Idempotency-Key"] = crypto.randomUUID();
   }
 
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(65000), ...options, headers });
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Eschaton API error (${res.status}): ${txt}`);
-    }
-    return await res.json();
+    return await parseApiResponse(res, "Eschaton");
   } catch (err: any) {
     if (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed")) {
       throw new Error(`Cannot reach Nephis gateway at ${ESCHATON_API_URL}. Ensure network connectivity or check service status.`);
@@ -295,6 +289,8 @@ const ENABLED_TOOLS = new Set<string>([
   "nephis_whoami",
   "nephis_get_wallet",
   "nephis_list_invoices",
+  "nephis_user_metrics",
+  "nephis_reliability",
   // Eschaton execution suites
   "eschaton_execute_suite",
   "eschaton_preflight_check",
@@ -351,6 +347,10 @@ const ENABLED_TOOLS = new Set<string>([
   "thanaton_sleep_sandbox",
   "thanaton_destroy_sandbox",
   "thanaton_create_project",
+  "thanaton_stop_project",
+  "thanaton_start_project",
+  "thanaton_stop_project_branch",
+  "thanaton_start_project_branch",
   "thanaton_manage_env",
   "thanaton_rollback",
   "thanaton_promote",
@@ -538,11 +538,59 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "thanaton_stop_project",
+    description: "Stop (sleep) a running Thanaton project workload and mark its state SLEEPING in Postgres.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Target project ID" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "thanaton_start_project",
+    description: "Start (wake) a stopped/sleeping Thanaton project workload and mark its state READY.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Target project ID" },
+      },
+      required: ["project_id"],
+    },
+  },
+  {
+    name: "thanaton_stop_project_branch",
+    description: "Stop (sleep) a running deployment branch workload and mark its state SLEEPING.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Target project ID" },
+        branch_id: { type: "string", description: "Target deployment branch ID or name (not 'main')" },
+      },
+      required: ["project_id", "branch_id"],
+    },
+  },
+  {
+    name: "thanaton_start_project_branch",
+    description: "Start (wake) a stopped/sleeping deployment branch workload and mark its state READY.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Target project ID" },
+        branch_id: { type: "string", description: "Target deployment branch ID or name (not 'main')" },
+      },
+      required: ["project_id", "branch_id"],
+    },
+  },
+  {
     name: "thanaton_deploy_code",
     description: "Deploy code directly to a Thanaton project or application slot. Automatically boots the workload and routes public domain traffic to it.",
     inputSchema: {
       type: "object",
-      properties: { project_id: { type: "string", description: "Target project ID" },
+      properties: {
+        project_slug: { type: "string", description: "Target project slug or ID" },
+        project_id: { type: "string", description: "Target project ID" },
         environment: {
           type: "string",
           enum: ["production", "staging"],
@@ -744,7 +792,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_configure_waf",
-    description: "Inspect or configure edge Web Application Firewall (WAF) Attack Mode, rate limits, allowlist, and blocklist.",
+    description: "Inspect or configure edge Web Application Firewall (WAF) Attack Mode, rate limits, and blocklist.",
     inputSchema: {
       type: "object",
       properties: {
@@ -752,7 +800,6 @@ const TOOLS: Tool[] = [
         action: { type: "string", enum: ["get", "set"], description: "Action to perform" },
         attack_mode: { type: "boolean", description: "Enable Under Attack Mode (cryptographic PoW challenge)" },
         rate_limit_rps: { type: "number", description: "Per-IP rate limit RPS threshold" },
-        allowlist: { type: "array", items: { type: "string" }, description: "CIDR allowlist IP blocks" },
         blocklist: { type: "array", items: { type: "string" }, description: "CIDR blocklist IP blocks" },
       },
       required: ["project_id", "action"],
@@ -1325,7 +1372,7 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        language_id: { type: "number", description: "Language ID (e.g. 54 for Python, 63 for JavaScript, 71 for Python 3)", default: 54 },
+        language_id: { type: "number", description: "Language ID (e.g. 54 for C++, 63 for JavaScript, 71/204 for Python 3)", default: 54 },
         source_code: { type: "string", description: "Source code to evaluate against tests" },
         tests: {
           type: "array",
@@ -1583,6 +1630,24 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "nephis_user_metrics",
+    description: "Read tenant-scoped usage metrics and execution analytics from /v1/user/metrics with real upstream source and freshness metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "nephis_reliability",
+    description: "Inspect real-time platform reliability for your tenant: live upstream Tier 1/2 engine readiness (Thanaton, Mnemon, Eschaton), your recent request traces with request_id/status/latency/errors, and active system alerts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Max recent tenant requests to return (default 25, max 100)" },
+      },
+    },
+  },
+  {
     name: "eschaton_execute_suite",
     description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Note: Apex suite is deprecated/degraded.",
     inputSchema: {
@@ -1670,7 +1735,7 @@ const TOOLS: Tool[] = [
       properties: {
         source_code: { type: "string", description: "Python database query/app code" },
         schema_sql: { type: "string", description: "DDL/DML SQL statements to seed the test database" },
-        database: { type: "string", enum: ["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "oracle", "qdrant"], default: "postgres", description: "Database engine backend (6-engine matrix: postgres, mysql, mariadb, mongodb, redis, sqlite, oracle, qdrant)" },
+        database: { type: "string", enum: ["sqlite", "postgres", "mysql", "oracle"], default: "sqlite", description: "Database engine backend (sqlite, postgres, mysql, oracle)" },
         expected_output: { type: "string", description: "Expected query stdout" },
         stdin: { type: "string", default: "", description: "Optional standard input" },
       },
@@ -1753,6 +1818,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         count: { type: "number", description: "Number of slots to provision (1-200)" },
+        cohort_id: { type: "string", description: "Optional explicit cohort ID" },
         name: { type: "string", description: "Optional cohort name" },
         template: { type: "string", description: "Template name (default: python)" },
         runtime: { type: "string", description: "Runtime (default: python)" },
@@ -1760,6 +1826,7 @@ const TOOLS: Tool[] = [
         profile: { type: "string", enum: ["warm_pool", "elastic"], description: "Runtime profile" },
         external_ids: { type: "array", items: { type: "string" }, description: "Optional external slot IDs" },
         webhook_url: { type: "string", description: "Optional webhook URL for cohort.ready" },
+        webhook_secret: { type: "string", description: "Optional HMAC secret for cohort.ready webhook" },
         idempotency_key: { type: "string", description: "Optional Idempotency-Key header" },
       },
       required: ["count"],
@@ -1823,6 +1890,7 @@ const TOOLS: Tool[] = [
         target_url: { type: "string", description: "Target URL for api jobs" },
         payload: { type: "object", description: "Job payload (e.g. source_code, language_id)" },
         webhook_url: { type: "string", description: "Optional webhook URL for job.completed" },
+        webhook_secret: { type: "string", description: "Optional HMAC secret for job.completed webhook" },
         idempotency_key: { type: "string", description: "Optional Idempotency-Key header" },
       },
     },
@@ -1913,8 +1981,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return disabledToolResponse(requestedName);
   }
 
+  const rawArgs = (args || {}) as Record<string, unknown>;
+  const scopedArgs: Record<string, unknown> = {
+    ...rawArgs,
+    tenant_id: rawArgs.tenant_id ?? (name.startsWith("mnemon_") ? rawArgs.project_id : undefined),
+  };
   const scope = checkTenantScope(
-    args as Record<string, unknown> | undefined,
+    scopedArgs,
     authenticatedTenantId,
     process.env.NEPHIS_ALLOW_CROSS_TENANT === "1"
   );
@@ -2015,19 +2088,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         let sandboxId = args?.sandbox_id as string | undefined;
 
         if (!sandboxId) {
-          // Find first running sandbox or create an ephemeral one
           const running = Array.from(localSandboxes.values()).find((s) => s.state === "running");
-          sandboxId = running ? running.id : `sbx_ephemeral_${crypto.randomUUID().slice(0, 8)}`;
+          sandboxId = running?.id;
         }
 
         try {
-          const res = await callThanatonApi(`/v1/sandboxes/${sandboxId}/exec`, {
-            method: "POST",
-            body: JSON.stringify({
-              command,
-              timeout_ms: timeoutMs,
-            }),
-          });
+          const res = sandboxId
+            ? await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`, {
+                method: "POST",
+                body: JSON.stringify({
+                  command,
+                  timeout_ms: timeoutMs,
+                }),
+              })
+            : await callThanatonApi("/v1/sandboxes/run", {
+                method: "POST",
+                body: JSON.stringify({
+                  command,
+                  timeout_ms: timeoutMs,
+                }),
+              });
 
           return {
             content: [
@@ -2035,7 +2115,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 type: "text",
                 text: JSON.stringify(
                   {
-                    sandbox_id: sandboxId,
+                    sandbox_id: res.sandbox_id ?? sandboxId ?? null,
                     command,
                     stdout: res.stdout ?? res.output ?? null,
                     stderr: res.stderr ?? null,
@@ -2148,32 +2228,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         } catch (err: any) {
           try {
-            const tenants = await callThanatonApi("/api/v1/sandboxes");
+            const resp = await callThanatonApi("/api/v1/sandboxes");
+            const list = Array.isArray(resp) ? resp : (resp?.sandboxes || resp?.projects || []);
             return {
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify({ total: tenants.length, sandboxes: tenants }, null, 2),
+                  text: JSON.stringify({ total: list.length, sandboxes: list }, null, 2),
                 },
               ],
             };
-          } catch {
-            const list = Array.from(localSandboxes.values());
+          } catch (fallbackErr: any) {
             return {
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify(
-                    {
-                      total: list.length,
-                      sandboxes: list,
-                      warning: `Daemon unreachable (${err.message}). Falling back to current session sandboxes.`,
-                    },
-                    null,
-                    2
-                  ),
+                  text: `Thanaton API Error: failed to list sandboxes (${fallbackErr?.message || err?.message || "unreachable"})`,
                 },
               ],
+              isError: true,
             };
           }
         }
@@ -2207,7 +2280,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             content: [
               {
                 type: "text",
-                text: JSON.stringify({ status: "woken", sandbox_id: sandboxId, latency_ms: res.wake_duration_ms ?? null }, null, 2),
+                text: JSON.stringify({ status: "woken", sandbox_id: sandboxId, latency_ms: res.result?.latency_ms ?? res.wake_duration_ms ?? null }, null, 2),
               },
             ],
           };
@@ -2231,7 +2304,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/sleep`, { method: "POST" });
+          const sleepRes = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/sleep`, { method: "POST" });
           let sbx = localSandboxes.get(sandboxId);
           if (sbx) {
             sbx.state = "sleeping";
@@ -2250,7 +2323,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             content: [
               {
                 type: "text",
-                text: JSON.stringify({ status: "hibernated", sandbox_id: sandboxId, ram_rss_bytes: 0 }, null, 2),
+                text: JSON.stringify(
+                  typeof sleepRes === "object" && sleepRes !== null
+                    ? { sandbox_id: sandboxId, ...sleepRes }
+                    : { status: "hibernated", sandbox_id: sandboxId },
+                  null,
+                  2
+                ),
               },
             ],
           };
@@ -2274,7 +2353,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          await callThanatonApi(`/v1/sandboxes/${sandboxId}`, { method: "DELETE" });
+          await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, { method: "DELETE" });
         } catch (apiErr: any) {
           if (isHttpApiError(apiErr)) {
             return {
@@ -2323,18 +2402,64 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
+      case "thanaton_stop_project": {
+        const a = (args || {}) as any;
+        const pid = String(a.project_id || "").trim();
+        if (!pid) return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(pid)}/stop`, { method: "POST" });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "thanaton_start_project": {
+        const a = (args || {}) as any;
+        const pid = String(a.project_id || "").trim();
+        if (!pid) return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(pid)}/start`, { method: "POST" });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "thanaton_stop_project_branch": {
+        const a = (args || {}) as any;
+        const pid = String(a.project_id || "").trim();
+        const bid = String(a.branch_id || "").trim();
+        if (!pid || !bid) return { content: [{ type: "text", text: "Error: 'project_id' and 'branch_id' are required." }], isError: true };
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(pid)}/branches/${encodeURIComponent(bid)}/stop`, { method: "POST" });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "thanaton_start_project_branch": {
+        const a = (args || {}) as any;
+        const pid = String(a.project_id || "").trim();
+        const bid = String(a.branch_id || "").trim();
+        if (!pid || !bid) return { content: [{ type: "text", text: "Error: 'project_id' and 'branch_id' are required." }], isError: true };
+        const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(pid)}/branches/${encodeURIComponent(bid)}/start`, { method: "POST" });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
       case "thanaton_deploy_code": {
         const a = (args || {}) as any;
-        const slug = String(a.project_slug || a.project_id || "");
+        const slug = String(a.project_slug || a.project_id || "").trim();
+        if (!slug) {
+          return {
+            content: [{ type: "text", text: "Error: 'project_slug' (or 'project_id') is required." }],
+            isError: true,
+          };
+        }
+        const runtime = String(a.runtime || "python");
+        const defaultFilename = runtime === "nodejs" ? "server.js" : "app.py";
+        const body: Record<string, any> = {
+          code: a.code || "",
+          filename: a.filename || defaultFilename,
+          runtime,
+          execution_mode: a.execution_mode || "sandbox",
+        };
+        if (a.environment) body.environment = String(a.environment);
+        if (a.branch) body.branch = String(a.branch);
+        if (a.bundle_tar_b64) body.bundle_tar_b64 = String(a.bundle_tar_b64);
+        if (a.image) body.image = String(a.image);
         const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/deploy`, {
           method: "POST",
-          body: JSON.stringify({
-            code: a.code || "",
-            filename: a.filename || "app.py",
-            runtime: a.runtime || "python",
-            execution_mode: a.execution_mode || "sandbox",
-            demo: !a.code,
-          }),
+          body: JSON.stringify(body),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
@@ -2522,8 +2647,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               project_id,
               attack_mode: Boolean(a.attack_mode),
               rate_limit_rps: a.rate_limit_rps || 1000,
-              allowlist: a.allowlist || [],
-              blocklist: a.blocklist || [],
+              blocked_ips: a.blocked_ips || a.blocklist || [],
             }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -2623,12 +2747,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_create_branch": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "prod-primary");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
         const new_branch = String(a.new_branch || "").trim();
         const parent_branch = String(a.parent_branch || "main");
         const target_lsn = Number(a.target_lsn || 0);
         const engine = String(a.engine || "postgres").toLowerCase();
 
+        if (!tenant_id) {
+          return {
+            content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }],
+            isError: true,
+          };
+        }
         if (!new_branch) {
           return {
             content: [{ type: "text", text: "Error: 'new_branch' argument is required and cannot be empty." }],
@@ -2637,16 +2767,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         try {
-          const res = await callMnemonApi("/v1/tenants/branch", {
-            method: "POST",
-            body: JSON.stringify({
-              tenant_id: tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1",
-              new_branch,
-              parent_branch,
-              target_lsn,
-              engine,
-            }),
-          });
+          let res: any;
+          if (engine === "sqlite" || engine === "redis" || engine === "mongodb" || engine === "qdrant") {
+            res = await callMnemonApi(`/v1/${engine}/tenants/branch`, {
+              method: "POST",
+              body: JSON.stringify({
+                parent_tenant: tenant_id,
+                new_branch,
+                ...(a.isolation_mode ? { isolation_mode: String(a.isolation_mode) } : {}),
+              }),
+            });
+          } else {
+            res = await callMnemonApi("/v1/tenants/branch", {
+              method: "POST",
+              body: JSON.stringify({
+                tenant_id,
+                new_branch,
+                parent_branch,
+                target_lsn,
+                engine,
+              }),
+            });
+          }
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           if (isHttpApiError(apiErr)) {
@@ -2682,7 +2824,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
           const res = await callMnemonApi(`/v1/redis/tenants/query`, {
             method: "POST",
-            body: JSON.stringify({ tenant_id, command: [command, ...cmdArgs].join(" ") }),
+            body: JSON.stringify({ tenant_id, command: [command, ...cmdArgs] }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
@@ -2867,7 +3009,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               method: "POST",
               body: JSON.stringify({ tenant_id }),
             });
-          } catch {}
+          } catch (provErr: any) {
+            if (!/\(409\b/.test(String(provErr?.message || ""))) {
+              throw provErr;
+            }
+          }
 
           const res = await callMnemonApi(`/v1/sqlite/tenants/query`, {
             method: "POST",
@@ -2939,7 +3085,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_diff_branch": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
         const branch_id = String(a.branch_id || a.branch || "main").trim();
         const parent_branch = String(a.parent_branch || "main");
         try {
@@ -3008,13 +3157,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const tenant_id = String(a.tenant_id || "");
         const min_acu = a.min_acu !== undefined ? Number(a.min_acu) : 0.0;
         const max_acu = a.max_acu !== undefined ? Number(a.max_acu) : 16.0;
-        const idle_timeout_sec = a.idle_timeout_sec !== undefined ? Number(a.idle_timeout_sec) : 300;
+        const idle_suspend_seconds = a.idle_suspend_seconds !== undefined ? Number(a.idle_suspend_seconds) : (a.idle_timeout_sec !== undefined ? Number(a.idle_timeout_sec) : 300);
         const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/scaling`, {
           method: "POST",
           body: JSON.stringify({
             min_acu,
             max_acu,
-            idle_timeout_sec,
+            idle_suspend_seconds,
           }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -3022,14 +3171,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_configure_pooler": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
+        if (a.pool_mode !== undefined || a.max_pool_size !== undefined) {
+          const body: Record<string, unknown> = {};
+          if (a.pool_mode !== undefined) body.pool_mode = a.pool_mode;
+          if (a.max_pool_size !== undefined) body.max_pool_size = Number(a.max_pool_size);
+          const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/pooler`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        }
         const res = await callMnemonApi(`/v1/tenants/pooler?tenant_id=${encodeURIComponent(tenant_id)}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_manage_extensions": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
         const action = String(a.action || "list");
         const extName = String(a.name || "");
         if (action === "list") {
@@ -3049,7 +3214,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_get_slow_queries": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
         const res = await callMnemonApi(`/v1/tenants/queries/slow?tenant_id=${encodeURIComponent(tenant_id)}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
@@ -3077,13 +3245,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_reconcile_schema": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
-        const branch = String(a.branch || a.branch_id || "main");
-        const sql = String(a.sql || "CREATE TABLE IF NOT EXISTS mcp_reconcile_tbl (id serial);");
-        const res = await callMnemonApi("/v1/tenants/branch/analyze-migration", {
-          method: "POST",
-          body: JSON.stringify({ tenant_id, branch, sql }),
-        });
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
+        const branch = String(a.branch || a.branch_id || "main").trim();
+        const target_branch = String(a.target_branch || "main").trim();
+        const res = a.sql && !a.target_branch
+          ? await callMnemonApi("/v1/tenants/branch/analyze-migration", {
+              method: "POST",
+              body: JSON.stringify({ tenant_id, branch, sql: String(a.sql) }),
+            })
+          : await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/branches/${encodeURIComponent(branch)}/reconcile`, {
+              method: "POST",
+              body: JSON.stringify({ target_branch }),
+            });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
@@ -3096,7 +3272,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_create_snapshot": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
         const name = a.name || `snap_${Date.now()}`;
         try {
           const res = await callMnemonApi("/v1/tenants/backups", {
@@ -3122,7 +3301,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_list_snapshots": {
         const a = (args || {}) as any;
-        const tenant_id = String(a.tenant_id || "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1");
+        const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
+        if (!tenant_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }], isError: true };
+        }
         try {
           const res = await callMnemonApi(`/v1/tenants/backups?tenant=${encodeURIComponent(tenant_id)}`);
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -3168,7 +3350,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const tenant_id = String(a.tenant_id || "default");
         const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/cdc/publish`, {
           method: "POST",
-          body: JSON.stringify({ table: a.table, action: a.action, data: a.data }),
+          body: JSON.stringify({ table: a.table, action: a.action, record: a.record ?? a.data }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
@@ -3282,10 +3464,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "thanaton_dual_probe": {
         const a = (args || {}) as any;
         const target = String(a.target || a.target_host || "sandbox_kernel");
+        const body: Record<string, any> = { target };
+        if (a.port !== undefined) body.port = Number(a.port);
+        if (a.health_path !== undefined) body.health_path = String(a.health_path);
         try {
           const res = await callThanatonApi("/api/v1/health/dual-probe", {
             method: "POST",
-            body: JSON.stringify({ target }),
+            body: JSON.stringify(body),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (err: any) {
@@ -3317,24 +3502,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       }
 
-      case "thanaton_reap_extents": {
-        try {
-          const res = await callThanatonApi("/api/v1/admin/reap-extents", { method: "POST" });
-          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-        } catch (apiErr: any) {
-          if (isHttpApiError(apiErr)) {
-            return {
-              content: [{ type: "text", text: `Thanaton API Error: ${apiErr.message}` }],
-              isError: true,
-            };
-          }
-          throw apiErr;
-        }
-      }
-
       case "mnemon_clone_vector": {
         const a = (args || {}) as any;
-        const project_id = String(a.project_id || a.tenant_id || "mcp_vector_test");
+        const project_id = String(a.project_id || a.tenant_id || authenticatedTenantId || "").trim();
+        if (!project_id) {
+          return { content: [{ type: "text", text: "Error: 'tenant_id' or 'project_id' is required." }], isError: true };
+        }
         const branch = String(a.branch || a.new_branch || `vec_clone_${Date.now()}`);
         try {
           const res = await callMnemonApi("/v1/qdrant/tenants/branch", {
@@ -3351,6 +3524,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "mnemon_autofreeze_policy": {
+        const a = (args || {}) as any;
+        if (a.idle_timeout_seconds !== undefined || a.preserve_buffer_pool !== undefined) {
+          return {
+            content: [{
+              type: "text",
+              text: "Error: mnemon_autofreeze_policy mutation is not supported (no write endpoint); omit mutation args to read stats.",
+            }],
+            isError: true,
+          };
+        }
         const res = await callMnemonApi("/v1/admin/autofreeze/stats");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
@@ -3358,11 +3541,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "eschaton_preflight_check": {
         const a = (args || {}) as any;
         const code = String(a.code || "");
-        const language = String(a.language || "python");
+        const language = String(a.language || "python").toLowerCase();
+        const langMap: Record<string, number> = {
+          c: 201, cpp: 202, "c++": 202, python: 204, py: 204, python3: 204,
+          java: 205, javascript: 63, js: 63, node: 63, typescript: 74, ts: 74,
+          go: 209, golang: 209, rust: 210, csharp: 208, php: 211, ruby: 216,
+          bash: 212, kotlin: 214, swift: 223, dart: 217, sql: 213,
+        };
+        const languageId = a.language_id ? Number(a.language_id) : (langMap[language] ?? 204);
         try {
           const res = await callEschatonApi("/v1/execute/preflight", {
             method: "POST",
-            body: JSON.stringify({ source_code: code, code, language }),
+            body: JSON.stringify({ source_code: code, code, language, language_id: languageId }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
@@ -3383,7 +3573,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (tests.length === 0 && Array.isArray(a.submissions) && a.submissions.length > 0) {
           tests = a.submissions.map((s: any) => ({
             stdin: s.stdin || "",
-            expected_output: s.expected_output || "",
+            ...(s.expected_output !== undefined ? { expected_output: s.expected_output } : {}),
           }));
           if (!code && a.submissions[0].source_code) {
             code = a.submissions[0].source_code;
@@ -3429,7 +3619,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "thanaton_pty_info": {
         const sandboxId = (args?.sandbox_id as string) || "";
         try {
-          const res = await callThanatonApi(`/v1/sandboxes/${sandboxId}/pty`);
+          const res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/pty`);
           return {
             content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
           };
@@ -3450,7 +3640,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const protocol = (args?.protocol as string) || "tcp";
         const serviceName = (args?.service_name as string) || "custom";
         try {
-          const res = await callThanatonApi(`/v1/sandboxes/${sandboxId}/ports`, {
+          const res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports`, {
             method: "POST",
             body: JSON.stringify({ guest_port: guestPort, protocol, service_name: serviceName }),
           });
@@ -3471,7 +3661,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "thanaton_list_ports": {
         const sandboxId = (args?.sandbox_id as string) || "";
         try {
-          const res = await callThanatonApi(`/v1/sandboxes/${sandboxId}/ports`);
+          const res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports`);
           return {
             content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
           };
@@ -3490,7 +3680,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const sandboxId = (args?.sandbox_id as string) || "";
         const hostPort = Number(args?.host_port || 0);
         try {
-          const res = await callThanatonApi(`/v1/sandboxes/${sandboxId}/ports/${hostPort}`, {
+          const res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports/${hostPort}`, {
             method: "DELETE",
           });
           return {
@@ -3542,10 +3732,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const projectId = args?.project_id as string | undefined;
         const targetTime = args?.target_time as string | undefined;
         const targetLsn = args?.target_lsn as string | undefined;
+        const tenantId = (args?.tenant_id as string | undefined) || projectId || sandboxId;
         try {
           const res = await callThanatonApi("/v1/sandboxes/wal/rewind", {
             method: "POST",
             body: JSON.stringify({
+              tenant_id: tenantId,
               sandbox_id: sandboxId,
               project_id: projectId,
               target_time: targetTime,
@@ -3727,13 +3919,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
+      case "nephis_user_metrics": {
+        const res = await callThanatonApi("/v1/user/metrics");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_reliability": {
+        const a = (args || {}) as any;
+        const limit = a.limit ? `?limit=${encodeURIComponent(String(a.limit))}` : "";
+        const res = await callThanatonApi(`/v1/user/reliability${limit}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
       case "eschaton_execute_suite": {
         const a = (args || {}) as any;
         const payload = {
           language_id: Number(a.language_id || 202),
           source_code: String(a.source_code || ""),
           suite: a.suite || "Apex",
-          test_cases: a.test_cases || [{ id: 1, stdin: "", expected_output: "" }],
+          test_cases: a.test_cases || [{ id: 1, stdin: "" }],
           database: a.database,
           checker_code: a.checker_code,
           checker_language_id: a.checker_language_id ? Number(a.checker_language_id) : undefined,
@@ -3763,13 +3967,56 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           if (!preflight || preflight.allowed === false || preflight.verdict === "blocked") {
             const language = ({
               50: "c", 201: "c", 221: "c", 54: "cpp", 202: "cpp", 222: "cpp",
-              71: "python", 204: "python", 205: "java", 206: "javascript", 207: "javascript",
-              209: "go", 210: "rust", 208: "csharp", 211: "php", 216: "ruby", 212: "bash",
-            } as Record<number, string>)[languageId] ?? "python";
-            const res = await callThanatonApi("/v1/execute", {
+              71: "python", 204: "python", 62: "java", 205: "java", 215: "java",
+              63: "javascript", 206: "javascript", 207: "javascript", 74: "typescript",
+              60: "go", 209: "go", 73: "rust", 210: "rust", 51: "csharp", 208: "csharp",
+              211: "php", 212: "bash", 214: "kotlin", 216: "ruby", 218: "scala",
+            } as Record<number, string>)[languageId];
+            if (!language) {
+              return {
+                content: [{ type: "text", text: `Unsupported language_id ${languageId} for thanaton_microvm fallback.` }],
+                isError: true,
+              };
+            }
+            const b64 = Buffer.from(sourceCode, "utf-8").toString("base64");
+            const cmdByLang: Record<string, string> = {
+              python: `python3 -c "import base64; exec(base64.b64decode('${b64}').decode('utf-8'))"`,
+              javascript: `node -e "eval(Buffer.from('${b64}', 'base64').toString('utf-8'))"`,
+              typescript: `printf '%s' '${b64}' | base64 -d > /tmp/main.ts && node --experimental-strip-types /tmp/main.ts`,
+              bash: `printf '%s' '${b64}' | base64 -d | bash`,
+              c: `printf '%s' '${b64}' | base64 -d > /tmp/main.c && gcc -O2 /tmp/main.c -o /tmp/a.out && /tmp/a.out`,
+              cpp: `printf '%s' '${b64}' | base64 -d > /tmp/main.cpp && g++ -O2 -std=c++20 /tmp/main.cpp -o /tmp/a.out && /tmp/a.out`,
+              go: `printf '%s' '${b64}' | base64 -d > /tmp/main.go && go run /tmp/main.go`,
+              rust: `printf '%s' '${b64}' | base64 -d > /tmp/main.rs && rustc -O /tmp/main.rs -o /tmp/a.out && /tmp/a.out`,
+              java: `printf '%s' '${b64}' | base64 -d > /tmp/Main.java && javac /tmp/Main.java && java -cp /tmp Main`,
+              kotlin: `printf '%s' '${b64}' | base64 -d > /tmp/Main.kt && kotlinc /tmp/Main.kt -include-runtime -d /tmp/Main.jar && java -jar /tmp/Main.jar`,
+              scala: `printf '%s' '${b64}' | base64 -d > /tmp/Main.scala && scalac -d /tmp /tmp/Main.scala && scala -cp /tmp Main`,
+              php: `printf '%s' '${b64}' | base64 -d | php`,
+              ruby: `printf '%s' '${b64}' | base64 -d | ruby`,
+            };
+            const cmd = cmdByLang[language];
+            if (!cmd) {
+              return {
+                content: [{ type: "text", text: `No thanaton_microvm runner configured for language '${language}'.` }],
+                isError: true,
+              };
+            }
+            const sbx: any = await callThanatonApi("/v1/sandboxes", {
               method: "POST",
-              body: JSON.stringify({ language, code: sourceCode, timeout_ms: 10000 }),
+              body: JSON.stringify({ runtime: "microvm", memory_mb: 256, with_db: false }),
             });
+            if (!sbx?.id) {
+              throw new Error(`Thanaton sandbox creation returned no id: ${JSON.stringify(sbx)}`);
+            }
+            let res: any;
+            try {
+              res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sbx.id)}/exec`, {
+                method: "POST",
+                body: JSON.stringify({ command: cmd, timeout_ms: 10000 }),
+              });
+            } finally {
+              await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sbx.id)}`, { method: "DELETE" }).catch(() => {});
+            }
             return {
               content: [{
                 type: "text",
@@ -3799,7 +4046,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             language_id: languageId,
             source_code: sourceCode,
             suite,
-            test_cases: a.test_cases || [{ id: 1, stdin: "", expected_output: "" }],
+            test_cases: a.test_cases || [{ id: 1, stdin: "" }],
           };
           const res = await callEschatonApi("/v1/execute", { method: "POST", body: JSON.stringify(payload) });
           return {
@@ -3848,11 +4095,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "eschaton_dbms_eval": {
         const a = (args || {}) as any;
+        const database = String(a.database || "sqlite");
+        let sourceCode = String(a.source_code || "");
+        if (database === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ")) {
+          sourceCode = `import sqlite3\nconn = sqlite3.connect('app.db')\nquery = ${JSON.stringify(sourceCode)}\nfor row in conn.execute(query):\n    print('|'.join(str(c) for c in row))\n`;
+        }
         const payload = {
           language_id: 204, // Python 3.11 for DBMS
-          source_code: String(a.source_code || ""),
+          source_code: sourceCode,
           suite: "DBMS",
-          database: a.database || "sqlite",
+          database,
           test_cases: [
             {
               id: 1,
@@ -3925,9 +4177,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const action = String(a.action || "ALL").toUpperCase();
         const expr = String(a.expression || "tenant_id = current_setting('app.current_tenant', true)");
         const sql = `ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY; DROP POLICY IF EXISTS "${policy_name}" ON "${table}"; CREATE POLICY "${policy_name}" ON "${table}" FOR ${action} USING (${expr}) WITH CHECK (${expr});`;
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/sql`, {
+        const res = await callMnemonApi("/v1/tenants/sql", {
           method: "POST",
-          body: JSON.stringify({ query: sql }),
+          body: JSON.stringify({ tenant_id, query: sql }),
         });
         return {
           content: [{
@@ -3966,6 +4218,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           method: "POST",
           headers,
           body: JSON.stringify({
+            cohort_id: a.cohort_id,
             name: a.name,
             count: a.count,
             template: a.template,
@@ -3974,6 +4227,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             profile: a.profile,
             external_ids: a.external_ids,
             webhook_url: a.webhook_url,
+            webhook_secret: a.webhook_secret,
           }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -4022,6 +4276,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             target_url: a.target_url,
             payload: a.payload,
             webhook_url: a.webhook_url,
+            webhook_secret: a.webhook_secret,
           }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -4091,6 +4346,15 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[Thanaton MCP] MicroVM server started on stdio transport.");
+
+  const shutdown = async () => {
+    try {
+      await server.close();
+    } catch {}
+    process.exit(0);
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 main().catch((err) => {

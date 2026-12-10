@@ -70,8 +70,15 @@ class SandboxManager:
 
     def list(self) -> List[Sandbox]:
         """List all active, frozen, or managed sandboxes."""
-        items = self._client._request("GET", "/v1/sandboxes")
-        return [Sandbox(self._client, item) for item in items]
+        data = self._client._request("GET", "/v1/sandboxes")
+        if isinstance(data, dict):
+            raw_items = data.get("sandboxes") or data.get("projects") or data.get("items") or []
+            items = raw_items if isinstance(raw_items, list) else []
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+        return [Sandbox(self._client, item) for item in items if isinstance(item, dict)]
 
     def destroy(self, sandbox_id: str) -> Dict[str, Any]:
         """Destroy a sandbox by ID."""
@@ -106,48 +113,6 @@ class Client:
         self.bus = SpeculationBus()
         self.speculation_engine = SpeculationEngine(self.bus)
 
-    def speculate(
-        self,
-        candidates: List[Any],
-        test_command: str = "pytest",
-        repo: Optional[str] = None,
-        base_commit: Optional[str] = None,
-        base_snapshot: Optional[str] = None,
-        timeout_ms: int = 5000,
-        strategy: str = "FASTEST_PASSING",
-        auto_hot_swap: bool = True,
-        tenant_id: str = "default",
-    ) -> SpeculationResult:
-        """Physical-State Multiverse: Evaluates candidate code patches across parallel hardware microVMs
-        and CoW database branches in sub-seconds using the SpeculationEngine."""
-        normalized_candidates = []
-        for i, c in enumerate(candidates):
-            if isinstance(c, str):
-                normalized_candidates.append({"id": f"patch_{i+1}", "code": c, "strategy": "default", "is_passing": False})
-            elif isinstance(c, dict):
-                cand_id = c.get("id", f"patch_{i+1}")
-                code = c.get("patch", c.get("code", ""))
-                strat = c.get("strategy", "default")
-                passing = c.get("is_passing", False)
-                flaw = c.get("flaw")
-                normalized_candidates.append({
-                    "id": str(cand_id),
-                    "code": code,
-                    "strategy": strat,
-                    "is_passing": passing,
-                    "flaw": flaw,
-                })
-
-        return self.speculation_engine.speculate(
-            candidates=normalized_candidates,
-            test_command=test_command,
-            base_snapshot=base_snapshot,
-            timeout_ms=timeout_ms,
-            strategy=strategy,
-            auto_hot_swap=auto_hot_swap,
-            tenant_id=tenant_id,
-        )
-
     def get_events(self, target: Optional[str] = None, limit: int = 50) -> Any:
         """Return the tenant's server-measured command journal, unchanged.
 
@@ -158,6 +123,14 @@ class Client:
         if target:
             params["target"] = target
         return self._request("GET", "/v1/events?" + urllib.parse.urlencode(params))
+
+    def reliability(self, limit: int = 25) -> Dict[str, Any]:
+        """Fetch real-time tenant-scoped platform reliability, upstream Tier 1/2 status, and recent request traces."""
+        return self._request("GET", f"/v1/user/reliability?limit={int(limit)}")
+
+    def user_metrics(self) -> Dict[str, Any]:
+        """Fetch tenant-scoped usage metrics and execution analytics."""
+        return self._request("GET", "/v1/user/metrics")
 
     def _request(
         self,
@@ -170,9 +143,10 @@ class Client:
         data = None
         headers = {
             "Accept": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-            "X-API-Key": str(self.api_key or ""),
         }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["X-API-Key"] = str(self.api_key)
         if extra_headers:
             headers.update(extra_headers)
 
@@ -197,6 +171,9 @@ class Client:
                     err_msg = parsed["error"]
             except Exception:
                 pass
+            req_id = e.headers.get("X-Request-ID") or e.headers.get("x-request-id") if e.headers else None
+            if req_id:
+                err_msg = f"{err_msg} [request_id={req_id}]"
 
             if e.code == 404:
                 raise SandboxNotFoundError(err_msg, status_code=404, response_body=err_body)
@@ -211,21 +188,36 @@ class Client:
 
     def run_code(self, code: str, language: str = "python") -> ExecResult:
         """Helper to run code in an ephemeral sandbox and destroy it immediately."""
-        import shlex
+        import base64
+        lang = language.lower()
+        b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
+        runners = {
+            "python": f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\"",
+            "py": f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\"",
+            "javascript": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "node": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "js": f"node -e \"eval(Buffer.from('{b64}','base64').toString('utf-8'))\"",
+            "typescript": f"printf '%s' '{b64}' | base64 -d > /tmp/main.ts && npx -y tsx /tmp/main.ts",
+            "ts": f"printf '%s' '{b64}' | base64 -d > /tmp/main.ts && npx -y tsx /tmp/main.ts",
+            "bash": f"printf '%s' '{b64}' | base64 -d | bash",
+            "sh": f"printf '%s' '{b64}' | base64 -d | sh",
+            "c": f"printf '%s' '{b64}' | base64 -d > /tmp/main.c && gcc -O2 /tmp/main.c -o /tmp/a.out && /tmp/a.out",
+            "cpp": f"printf '%s' '{b64}' | base64 -d > /tmp/main.cpp && g++ -O2 -std=c++20 /tmp/main.cpp -o /tmp/a.out && /tmp/a.out",
+            "go": f"printf '%s' '{b64}' | base64 -d > /tmp/main.go && go run /tmp/main.go",
+            "rust": f"printf '%s' '{b64}' | base64 -d > /tmp/main.rs && rustc -O /tmp/main.rs -o /tmp/a.out && /tmp/a.out",
+            "java": f"printf '%s' '{b64}' | base64 -d > /tmp/Main.java && javac /tmp/Main.java && java -cp /tmp Main",
+        }
+        cmd = runners.get(lang)
+        if not cmd:
+            raise ValueError(f"Unsupported sandbox language: {language!r}")
         sbx = self.sandboxes.create(runtime="silicon", memory_mb=256)
         try:
-            lang = language.lower()
-            if lang == "python":
-                cmd = f"python3 -c {shlex.quote(code)}"
-            elif lang in ("node", "javascript", "js"):
-                cmd = f"node -e {shlex.quote(code)}"
-            elif lang in ("bash", "sh"):
-                cmd = f"bash -c {shlex.quote(code)}"
-            else:
-                cmd = f"python3 -c {shlex.quote(code)}"
             return sbx.exec(cmd)
         finally:
-            sbx.destroy()
+            try:
+                sbx.destroy()
+            except Exception:
+                pass
 
     def upgrade_to_thanaton(
         self,
@@ -477,7 +469,7 @@ class Client:
             "candidates": candidates,
         }
         try:
-            return self._request("POST", "/v1/speculate/race", body=payload)
+            return self._request("POST", "/api/v1/speculate/race", body=payload)
         except Exception as exc:
             raise RuntimeError("race failed: %s. No result was measured." % exc)
     def rewind_database(
@@ -511,9 +503,13 @@ class Client:
         profile: Optional[str] = None,
         external_ids: Optional[List[str]] = None,
         webhook_url: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
+        cohort_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"count": count, "template": template, "runtime": runtime}
+        if cohort_id:
+            payload["cohort_id"] = cohort_id
         if name:
             payload["name"] = name
         if db_engine:
@@ -524,6 +520,8 @@ class Client:
             payload["external_ids"] = external_ids
         if webhook_url:
             payload["webhook_url"] = webhook_url
+        if webhook_secret:
+            payload["webhook_secret"] = webhook_secret
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         return self._request("POST", "/v1/cohorts/prewarm", body=payload, extra_headers=headers)
 
@@ -550,6 +548,7 @@ class Client:
         external_id: Optional[str] = None,
         target_url: Optional[str] = None,
         webhook_url: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"kind": kind}
@@ -563,6 +562,8 @@ class Client:
             body["target_url"] = target_url
         if webhook_url:
             body["webhook_url"] = webhook_url
+        if webhook_secret:
+            body["webhook_secret"] = webhook_secret
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         return self._request("POST", "/v1/jobs/submit", body=body, extra_headers=headers)
 

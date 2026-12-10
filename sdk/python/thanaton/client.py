@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Optional
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -49,16 +50,19 @@ class SandboxManager:
         with_db: bool = False,
         memory_mb: int = 256,
         cpu_quota_pct: int = 100,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> Sandbox:
         """Provision a new isolated sandbox instance."""
-        payload = {
+        payload: Dict[str, Any] = {
             "runtime": runtime,
             "with_db": with_db,
             "memory_mb": memory_mb,
             "cpu_quota_pct": cpu_quota_pct,
             "tenant_id": tenant_id or "default"
         }
+        if env:
+            payload["env"] = env
         data = self._client._request("POST", "/v1/sandboxes", body=payload)
         return Sandbox(self._client, data)
 
@@ -168,6 +172,22 @@ class ProjectManager:
         }
         return self._client._request("POST", "/api/v1/projects", body=payload)
 
+    def stop(self, project_id: str) -> Dict[str, Any]:
+        """Stop (sleep) a running project workload and set its state to SLEEPING."""
+        return self._client._request("POST", f"/api/v1/projects/{project_id}/stop")
+
+    def start(self, project_id: str) -> Dict[str, Any]:
+        """Start (wake) a stopped project workload and set its state to READY."""
+        return self._client._request("POST", f"/api/v1/projects/{project_id}/start")
+
+    def stop_branch(self, project_id: str, branch_id: str) -> Dict[str, Any]:
+        """Stop (sleep) a deployment branch workload and set its state to SLEEPING."""
+        return self._client._request("POST", f"/api/v1/projects/{project_id}/branches/{branch_id}/stop")
+
+    def start_branch(self, project_id: str, branch_id: str) -> Dict[str, Any]:
+        """Start (wake) a deployment branch workload and set its state to READY."""
+        return self._client._request("POST", f"/api/v1/projects/{project_id}/branches/{branch_id}/start")
+
     def deploy(
         self,
         slug: str,
@@ -212,7 +232,7 @@ class ProjectManager:
 
     def get_cluster_metrics(self) -> Dict[str, Any]:
         """Fetch physical cluster host telemetry (CPU, RAM used/total, active sandboxes, PPS)."""
-        return self._client._request("GET", "/api/v1/admin/live-metrics")
+        return self._client._request("GET", "/api/v1/admin/metrics/live")
 
     def rollback(self, project_id: str, deployment_id: Optional[str] = None, atomic: bool = True) -> Dict[str, Any]:
         """Roll back production traffic. Defaults to atomic sub-millisecond rollback."""
@@ -240,16 +260,16 @@ class ProjectManager:
 
     def environments(self, project_id: str) -> Dict[str, Any]:
         """Inspect dual-slot environment state (Staging preview slot vs Production live slot) with Mnemon DB branches."""
-        return self._client._request("GET", f"/api/v1/projects/environments?project_id={project_id}")
+        return self._client._request("GET", f"/api/v1/projects/environments?project_id={urllib.parse.quote(project_id, safe='')}")
 
     def diff(self, project_id: str, from_tag: Optional[str] = None, to_tag: Optional[str] = None) -> Dict[str, Any]:
         """Inspect Git commit log, physical unified code diff, and Mnemon zero-copy schema diff between snapshots."""
-        url = f"/api/v1/projects/diff?project_id={project_id}"
+        params: Dict[str, str] = {"project_id": project_id}
         if from_tag:
-            url += f"&from={from_tag}"
+            params["from"] = from_tag
         if to_tag:
-            url += f"&to={to_tag}"
-        return self._client._request("GET", url)
+            params["to"] = to_tag
+        return self._client._request("GET", f"/api/v1/projects/diff?{urllib.parse.urlencode(params)}")
 
     def deploy_blue_green(self, project_id: str, version_tag: str = "v2") -> Dict[str, Any]:
         """Perform an atomic blue/green deployment swap with dual-probe health and zero dropped requests."""
@@ -257,7 +277,7 @@ class ProjectManager:
         return self._client._request("POST", "/api/v1/projects/blue-green/deploy", body=payload)
 
     def env_list(self, project_id: str) -> List[Dict[str, Any]]:
-        res = self._client._request("GET", f"/api/v1/projects/env?project_id={project_id}")
+        res = self._client._request("GET", f"/api/v1/projects/env?project_id={urllib.parse.quote(project_id, safe='')}")
         return res.get("env_vars", []) if isinstance(res, dict) else []
 
     def env_set(self, project_id: str, key: str, value: str, environment: str = "all") -> Dict[str, Any]:
@@ -265,10 +285,11 @@ class ProjectManager:
         return self._client._request("POST", "/api/v1/projects/env", body=payload)
 
     def env_delete(self, project_id: str, key: str) -> Dict[str, Any]:
-        return self._client._request("DELETE", f"/api/v1/projects/env?project_id={project_id}&key={key}")
+        qs = urllib.parse.urlencode({"project_id": project_id, "key": key})
+        return self._client._request("DELETE", f"/api/v1/projects/env?{qs}")
 
     def domains_list(self, project_id: str) -> List[Dict[str, Any]]:
-        res = self._client._request("GET", f"/api/v1/projects/domains?project_id={project_id}")
+        res = self._client._request("GET", f"/api/v1/projects/domains?project_id={urllib.parse.quote(project_id, safe='')}")
         return res.get("domains", []) if isinstance(res, dict) else []
 
     def domains_add(self, project_id: str, domain: str) -> Dict[str, Any]:
@@ -276,10 +297,11 @@ class ProjectManager:
         return self._client._request("POST", "/api/v1/projects/domains", body=payload)
 
     def domains_delete(self, project_id: str, domain: str) -> Dict[str, Any]:
-        return self._client._request("DELETE", f"/api/v1/projects/domains?project_id={project_id}&domain={domain}")
+        qs = urllib.parse.urlencode({"project_id": project_id, "domain": domain})
+        return self._client._request("DELETE", f"/api/v1/projects/domains?{qs}")
 
     def crons_list(self, project_id: str) -> List[Dict[str, Any]]:
-        res = self._client._request("GET", f"/api/v1/projects/crons?project_id={project_id}")
+        res = self._client._request("GET", f"/api/v1/projects/crons?project_id={urllib.parse.quote(project_id, safe='')}")
         return res.get("crons", []) if isinstance(res, dict) else []
 
     def crons_add(self, project_id: str, path: str, schedule: str) -> Dict[str, Any]:
@@ -287,10 +309,11 @@ class ProjectManager:
         return self._client._request("POST", "/api/v1/projects/crons", body=payload)
 
     def crons_delete(self, project_id: str, cron_id: str) -> Dict[str, Any]:
-        return self._client._request("DELETE", f"/api/v1/projects/crons?project_id={project_id}&cron_id={cron_id}")
+        qs = urllib.parse.urlencode({"project_id": project_id, "cron_id": cron_id})
+        return self._client._request("DELETE", f"/api/v1/projects/crons?{qs}")
 
     def deploy_hooks_list(self, project_id: str) -> List[Dict[str, Any]]:
-        res = self._client._request("GET", f"/api/v1/projects/deploy-hooks?project_id={project_id}")
+        res = self._client._request("GET", f"/api/v1/projects/deploy-hooks?project_id={urllib.parse.quote(project_id, safe='')}")
         return res.get("deploy_hooks", []) if isinstance(res, dict) else []
 
     def deploy_hooks_create(self, project_id: str, name: str, branch: str = "main") -> Dict[str, Any]:
@@ -298,30 +321,30 @@ class ProjectManager:
         return self._client._request("POST", "/api/v1/projects/deploy-hooks", body=payload)
 
     def deploy_hooks_delete(self, project_id: str, hook_id: str) -> Dict[str, Any]:
-        return self._client._request("DELETE", f"/api/v1/projects/deploy-hooks?project_id={project_id}&hook_id={hook_id}")
+        qs = urllib.parse.urlencode({"project_id": project_id, "hook_id": hook_id})
+        return self._client._request("DELETE", f"/api/v1/projects/deploy-hooks?{qs}")
 
     def waf_get(self, project_id: str) -> Dict[str, Any]:
-        return self._client._request("GET", f"/api/v1/projects/waf?project_id={project_id}")
+        return self._client._request("GET", f"/api/v1/projects/waf?project_id={urllib.parse.quote(project_id, safe='')}")
 
     def waf_set(
         self,
         project_id: str,
         attack_mode: bool = False,
         rate_limit_rps: int = 1000,
-        allowlist: Optional[List[str]] = None,
+        blocked_ips: Optional[List[str]] = None,
         blocklist: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         payload = {
             "project_id": project_id,
             "attack_mode": attack_mode,
             "rate_limit_rps": rate_limit_rps,
-            "allowlist": allowlist or [],
-            "blocklist": blocklist or [],
+            "blocked_ips": blocked_ips if blocked_ips is not None else (blocklist or []),
         }
         return self._client._request("POST", "/api/v1/projects/waf", body=payload)
 
     def log_drains_list(self, project_id: str) -> List[Dict[str, Any]]:
-        res = self._client._request("GET", f"/api/v1/projects/log-drains?project_id={project_id}")
+        res = self._client._request("GET", f"/api/v1/projects/log-drains?project_id={urllib.parse.quote(project_id, safe='')}")
         return res.get("log_drains", []) if isinstance(res, dict) else []
 
     def log_drains_add(
@@ -331,22 +354,25 @@ class ProjectManager:
         drain_type: str,
         url: str,
         api_token: Optional[str] = None,
+        batch_size: int = 100,
     ) -> Dict[str, Any]:
         payload = {
             "project_id": project_id,
             "name": name,
-            "type": drain_type,
+            "provider": drain_type,
             "url": url,
             "api_token": api_token or "",
+            "batch_size": batch_size,
         }
         return self._client._request("POST", "/api/v1/projects/log-drains", body=payload)
 
     def log_drains_delete(self, project_id: str, drain_id: str) -> Dict[str, Any]:
-        return self._client._request("DELETE", f"/api/v1/projects/log-drains?project_id={project_id}&drain_id={drain_id}")
+        qs = urllib.parse.urlencode({"project_id": project_id, "drain_id": drain_id})
+        return self._client._request("DELETE", f"/api/v1/projects/log-drains?{qs}")
 
     def scaling_get(self, project_id: str) -> Dict[str, Any]:
         """Fetch project compute scaling, execution mode (Serverless vs Always-On), and resource allocations."""
-        return self._client._request("GET", f"/api/v1/projects/scaling?project_id={project_id}")
+        return self._client._request("GET", f"/api/v1/projects/scaling?project_id={urllib.parse.quote(project_id, safe='')}")
 
     def scaling_update(
         self,
@@ -412,8 +438,15 @@ class BillingManager:
 class Client:
     """Thanaton Control Plane Client."""
 
-    def __init__(self, base_url: str = "https://nephis.theeducode.com", api_key: Optional[str] = None, timeout: float = 30.0, admin_secret: Optional[str] = None, api_url: Optional[str] = None):
-        target_url = api_url or os.environ.get("NEPHIS_BASE_URL") or os.environ.get("THANATON_BASE_URL") or os.environ.get("THANATON_URL") or base_url
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 30.0, admin_secret: Optional[str] = None, api_url: Optional[str] = None):
+        target_url = (
+            api_url
+            or base_url
+            or os.environ.get("NEPHIS_BASE_URL")
+            or os.environ.get("THANATON_BASE_URL")
+            or os.environ.get("THANATON_URL")
+            or "https://nephis.theeducode.com"
+        )
         self.base_url = target_url.rstrip("/")
         self.api_key = api_key or os.environ.get("THANATON_API_KEY") or os.environ.get("NEPHIS_API_KEY") or os.environ.get("ANANKE_API_KEY")
         self.admin_secret = admin_secret or os.environ.get("THANATON_ADMIN_SECRET")
@@ -423,6 +456,24 @@ class Client:
         self.volumes = VolumeManager(self)
         self.secrets = SecretsManager(self)
         self.billing = BillingManager(self)
+
+        # Unified Mnemon Serverless PostgreSQL Substrate Access
+        try:
+            from mnemon.client import Client as MnemonClient
+            mnemon_url = os.environ.get("MNEMON_API_URL", f"{self.base_url}/v1/db")
+            proxy_h = self.base_url.split("://")[-1].split(":")[0]
+            self.mnemon = MnemonClient(api_url=mnemon_url, api_key=self.api_key, proxy_host=proxy_h)
+            self.db = self.mnemon
+        except Exception:
+            self.mnemon = None
+            self.db = None
+
+        # Dedicated Eschaton Execution Substrate Access
+        try:
+            from eschaton.client import EschatonClient
+            self.eschaton = EschatonClient(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
+        except Exception:
+            self.eschaton = None
 
     def list_deployments(self, project_id: str) -> Dict[str, Any]:
         return self.projects.list_deployments(project_id)
@@ -447,25 +498,6 @@ class Client:
 
     def diff_deployments(self, project_id: str, from_tag: Optional[str] = None, to_tag: Optional[str] = None) -> Dict[str, Any]:
         return self.projects.diff(project_id, from_tag, to_tag)
-
-
-        # Unified Mnemon Serverless PostgreSQL Substrate Access
-        try:
-            from mnemon.client import Client as MnemonClient
-            mnemon_url = os.environ.get("MNEMON_API_URL", f"{self.base_url}/v1/db")
-            proxy_h = self.base_url.split("://")[-1].split(":")[0]
-            self.mnemon = MnemonClient(api_url=mnemon_url, api_key=self.api_key, proxy_host=proxy_h)
-            self.db = self.mnemon
-        except Exception:
-            self.mnemon = None
-            self.db = None
-
-        # Dedicated Eschaton Execution Substrate Access
-        try:
-            from eschaton.client import EschatonClient
-            self.eschaton = EschatonClient(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
-        except Exception:
-            self.eschaton = None
 
     def get_events(self, target: Optional[str] = None, limit: int = 50) -> Any:
         """Return the tenant's server-measured command journal, unchanged.
@@ -499,6 +531,8 @@ class Client:
             req_headers["X-Admin-Secret"] = self.admin_secret
         if headers:
             req_headers.update(headers)
+        if method.upper() == "POST" and path == "/v1/execute" and "Idempotency-Key" not in req_headers:
+            req_headers["Idempotency-Key"] = str(uuid.uuid4())
 
         last_error = None
         for attempt in range(3):
@@ -515,15 +549,25 @@ class Client:
                 # In-Flight Transparent Replay Protocol (X-Nephis-Replay)
                 if e.code == 503 and e.headers and e.headers.get("X-Nephis-Replay"):
                     replay_header = e.headers.get("X-Nephis-Replay")
-                    replay_count = int(e.headers.get("X-Nephis-Replay-Count", "1"))
+                    replay_count = int((headers or {}).get("X-Nephis-Replay-Count") or e.headers.get("X-Nephis-Replay-Count", "1"))
                     if replay_count <= 3:
                         target_addr = None
                         for part in replay_header.split(";"):
                             if part.strip().startswith("addr="):
                                 target_addr = part.strip().split("=", 1)[1]
                         if target_addr and target_addr != self.base_url:
-                            replay_client = Client(base_url=target_addr, api_key=self.api_key, timeout=self.timeout)
-                            return replay_client._request(method, path, body=body)
+                            cur_parsed = urllib.parse.urlparse(self.base_url)
+                            tgt_parsed = urllib.parse.urlparse(target_addr)
+                            if tgt_parsed.scheme in ("https", cur_parsed.scheme) and tgt_parsed.hostname == cur_parsed.hostname:
+                                replay_client = Client(
+                                    base_url=target_addr,
+                                    api_key=self.api_key,
+                                    timeout=self.timeout,
+                                    admin_secret=self.admin_secret,
+                                )
+                                next_headers = dict(headers or {})
+                                next_headers["X-Nephis-Replay-Count"] = str(replay_count + 1)
+                                return replay_client._request(method, path, body=body, headers=next_headers)
 
                 if e.code in (502, 503, 504) and attempt < 2:
                     time.sleep(0.5 * (attempt + 1))
@@ -556,25 +600,20 @@ class Client:
         return self._request("GET", "/api/v1/auth/whoami")
 
     def create_ram_snapshot(self, sandbox_id: str, warm_packages: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Capture running guest RAM state directly to /dev/shm in ."""
-        payload = {"warm_packages": warm_packages or []}
-        return self._request("POST", f"/v1/sandboxes/{sandbox_id}/ram-snapshot", body=payload)
+        """Not implemented: control plane exposes /api/v1/snapshots instead of /ram-snapshot."""
+        raise NotImplementedError("ram-snapshot endpoint is not implemented by the control plane")
 
     def restore_ram_snapshot(self, snapshot_id: str, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
-        """Restore guest memory state from RAM snapshot in ."""
-        target_sbx = sandbox_id or "default"
-        payload = {"snapshot_id": snapshot_id}
-        return self._request("POST", f"/v1/sandboxes/{target_sbx}/ram-snapshot/restore", body=payload)
+        """Not implemented: control plane exposes /api/v1/snapshots instead of /ram-snapshot/restore."""
+        raise NotImplementedError("ram-snapshot/restore endpoint is not implemented by the control plane")
 
-    def configure_secret_shield(self, sandbox_id: str, action: str = "get") -> Dict[str, Any]:
-        """Inspect or configure eBPF kernel TAP outbound secret exfiltration firewall."""
-        if action == "get":
-            return self._request("GET", f"/v1/sandboxes/{sandbox_id}/shield")
-        return self._request("POST", f"/v1/sandboxes/{sandbox_id}/shield", body={"action": action})
+    def configure_secret_shield(self, sandbox_id: str, options: Dict[str, Any] = None, action: str = "get") -> Dict[str, Any]:
+        """Not implemented: secret shield endpoint is not exposed by the control plane."""
+        raise NotImplementedError("sandboxes/shield endpoint is not implemented by the control plane")
 
     def capture_browser_display(self, sandbox_id: str, format: str = "jpeg", quality: int = 80) -> Dict[str, Any]:
-        """Capture real-time screenshot or CDP stream frame from headless browser canvas."""
-        return self._request("GET", f"/v1/sandboxes/{sandbox_id}/display?format={format}&quality={quality}")
+        """Not implemented: browser display endpoint is not exposed by the control plane."""
+        raise NotImplementedError("sandboxes/display endpoint is not implemented by the control plane")
 
     def live_migrate(
         self,
@@ -584,17 +623,8 @@ class Client:
         socket_fd: Optional[int] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Live-migrate a running microVM or active TCP socket across nodes (AMD64 <-> ARM64)
-        using Acheron Linux TCP_REPAIR with cutover."""
-        payload = {
-            "source_node": source_node,
-            "target_node": target_node,
-            "pid": pid,
-            "dry_run": dry_run,
-        }
-        if socket_fd is not None:
-            payload["socket_fd"] = socket_fd
-        return self._request("POST", "/v1/sandboxes/migrate", body=payload)
+        """Not implemented: live migration endpoint is not exposed by the control plane."""
+        raise NotImplementedError("sandboxes/migrate endpoint is not implemented by the control plane")
 
     def create_checkpoint(
         self,
@@ -602,20 +632,13 @@ class Client:
         name: Optional[str] = None,
         snapshot_type: str = "ram",
     ) -> Dict[str, Any]:
-        """Snapshot a running sandbox memory & filesystem state to persistent storage."""
-        payload = {
-            "name": name or f"snap_{int(time.time())}",
-            "snapshot_type": snapshot_type,
-        }
-        return self._request("POST", f"/v1/sandboxes/{sandbox_id}/checkpoint", body=payload)
+        """Not implemented: use /api/v1/snapshots instead of /checkpoint."""
+        raise NotImplementedError("sandboxes/checkpoint endpoint is not implemented by the control plane")
 
     def run_code(self, code: str, language: str = "python") -> ExecResult:
         """Helper to run code in an ephemeral sandbox and destroy it immediately."""
-        sbx = self.sandboxes.create(runtime="microvm", memory_mb=256)
-        try:
+        with self.sandboxes.create(runtime="microvm", memory_mb=256) as sbx:
             return sbx.run_code(code, language=language)
-        finally:
-            sbx.destroy()
 
     def race(
         self,
@@ -632,7 +655,7 @@ class Client:
             "timeout_ms": timeout_ms,
             "candidates": candidates,
         }
-        return self._request("POST", "/v1/speculate/race", body=payload)
+        return self._request("POST", "/api/v1/speculate/race", body=payload)
 
     def rewind_database(
         self,
@@ -866,16 +889,16 @@ class Client:
     def create_snapshot(self, project_id: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Create a zero-copy NVMe volume snapshot of a microVM project."""
         payload = {"name": name} if name else {}
-        return self._request("POST", f"/api/v1/projects/{project_id}/snapshots", body=payload)
+        return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots", body=payload)
 
     def list_snapshots(self, project_id: str) -> List[Dict[str, Any]]:
         """List all volume snapshots for a microVM project."""
-        resp = self._request("GET", f"/api/v1/projects/{project_id}/snapshots")
+        resp = self._request("GET", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots")
         return resp.get("snapshots", [])
 
     def restore_snapshot(self, project_id: str, snapshot_id: str) -> Dict[str, Any]:
         """Restore a microVM project to a historical volume snapshot."""
-        return self._request("POST", f"/api/v1/projects/{project_id}/snapshots/{snapshot_id}/restore")
+        return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots/{urllib.parse.quote(snapshot_id, safe='')}/restore")
 
     def get_fleet_overview(self) -> Dict[str, Any]:
         """Retrieve unified multi-engine fleet overview for admin governance."""
@@ -944,12 +967,21 @@ class Client:
         stdin: str = "",
     ) -> Dict[str, Any]:
         """Automated SQL database grading with ephemeral schema injection across SQLite, Postgres, MySQL, Oracle."""
+        actual_source = source_code
+        if database == "sqlite" and not ("import sqlite3" in source_code or "def " in source_code):
+            actual_source = (
+                "import sqlite3\n"
+                "conn = sqlite3.connect('app.db')\n"
+                f"query = {source_code!r}\n"
+                "for row in conn.execute(query):\n"
+                "    print('|'.join(str(c) for c in row))\n"
+            )
         tc: Dict[str, Any] = {"id": 1, "schema_sql": schema_sql, "stdin": stdin}
         if expected_output:
             tc["expected_output"] = expected_output
         payload = {
             "language_id": 204,
-            "source_code": source_code,
+            "source_code": actual_source,
             "suite": "DBMS",
             "database": database,
             "test_cases": [tc],
@@ -1127,6 +1159,37 @@ class Client:
 
     def reset_project_workspace(self, slug: str) -> Dict[str, Any]:
         return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(slug, safe='')}/reset-workspace")
+
+    def preflight_check(self, source_code: str, language_id: Any = 204, suite: str = "Apex") -> Dict[str, Any]:
+        """Run AST preflight check via Eschaton."""
+        if self.eschaton is None:
+            raise RuntimeError("EschatonClient is unavailable")
+        return self.eschaton.preflight_check(source_code=source_code, language_id=language_id, suite=suite)
+
+    def execute_routed(
+        self,
+        source_code: str,
+        language_id: Any = 204,
+        suite: str = "Apex",
+        test_cases: Optional[List[Dict[str, Any]]] = None,
+        db_backend: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        sql: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Route execution across Eschaton, Thanaton MicroVM, or Mnemon based on preflight verdict."""
+        if self.eschaton is None:
+            raise RuntimeError("EschatonClient is unavailable")
+        return self.eschaton.execute_routed(
+            source_code=source_code,
+            language_id=language_id,
+            suite=suite,
+            test_cases=test_cases,
+            db_backend=db_backend,
+            tenant_id=tenant_id,
+            sql=sql,
+            thanaton_client=self,
+            mnemon_client=self.mnemon,
+        )
 
 
 ThanatonClient = Client
