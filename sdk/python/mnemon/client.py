@@ -126,14 +126,29 @@ class MnemonClient:
 
     def create_database(self, tenant_id: str, memory_mb: int = 512, vcpus: int = 2, engine: str = "postgres") -> Dict[str, Any]:
         """Provision a tenant on any supported engine via the live daemon API."""
-        payload = {
-            "tenant_id": tenant_id,
-            "engine": engine,
-            "memory_mb": memory_mb,
-            "vcpus": vcpus,
-        }
+        eng = engine.lower()
+        if eng == "sqlite":
+            path = "/v1/sqlite/tenants"
+            payload: Dict[str, Any] = {"tenant_id": tenant_id}
+        elif eng == "redis":
+            path = "/v1/redis/tenants"
+            payload = {"tenant_id": tenant_id, "max_memory_mb": memory_mb}
+        elif eng == "mongodb":
+            path = "/v1/mongodb/tenants"
+            payload = {"tenant_id": tenant_id, "memory_max_mb": memory_mb}
+        elif eng == "qdrant":
+            path = "/v1/qdrant/tenants"
+            payload = {"tenant_id": tenant_id}
+        else:
+            path = "/v1/tenants/provision"
+            payload = {
+                "tenant_id": tenant_id,
+                "engine": eng,
+                "memory_mb": memory_mb,
+                "vcpus": vcpus,
+            }
         resp = _session.post(
-            f"{self.api_url}/v1/tenants/provision",
+            f"{self.api_url}{path}",
             json=payload,
             headers=self._headers(),
             timeout=30,
@@ -157,7 +172,13 @@ class MnemonClient:
             raise NotImplementedError("The Mnemon branch API currently supports PostgreSQL only.")
         if mask_pii:
             raise NotImplementedError("The configured branch API does not support PII masking yet.")
-        payload: Dict[str, Any] = {"name": new_branch, "parent_branch": parent_branch}
+        payload: Dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "new_branch": new_branch,
+            "parent_branch": parent_branch,
+            "mask_pii": mask_pii,
+            "engine": engine.lower(),
+        }
         if target_lsn:
             if isinstance(target_lsn, str) and "/" in target_lsn:
                 hi, lo = target_lsn.split("/", 1)
@@ -165,7 +186,7 @@ class MnemonClient:
             else:
                 payload["target_lsn"] = int(target_lsn, 0) if isinstance(target_lsn, str) else int(target_lsn)
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches",
+            f"{self.api_url}/v1/tenants/branch",
             json=payload,
             headers=self._headers(),
             timeout=30,

@@ -8,10 +8,17 @@ import hmac
 import hashlib
 import json
 import base64
+import os
 import time
 from typing import Dict, Any, List, Optional
 
-DEFAULT_SECRET = "ananke_enterprise_signing_secret_prod_2026"
+def _resolve_license_secret(secret: Optional[str] = None) -> str:
+    return (
+        secret
+        or os.environ.get("THANATON_LICENSE_SECRET")
+        or os.environ.get("ANANKE_LICENSE_SECRET")
+        or ""
+    )
 
 TIERS = {
     "community": {
@@ -74,15 +81,18 @@ class LicenseError(Exception):
 
 
 class LicenseToken:
-    def __init__(self, tenant_id: str, tier: str = "community", expires_in_days: int = 365, secret: str = DEFAULT_SECRET):
+    def __init__(self, tenant_id: str, tier: str = "community", expires_in_days: int = 365, secret: Optional[str] = None):
         if tier not in TIERS:
             raise ValueError(f"Unknown tier: {tier}. Must be one of: {list(TIERS.keys())}")
+        resolved_secret = _resolve_license_secret(secret)
+        if not resolved_secret:
+            raise LicenseError("License signing secret not configured (set THANATON_LICENSE_SECRET).")
         self.tenant_id = tenant_id
         self.tier = tier
         self.issued_at = int(time.time())
         self.expires_at = self.issued_at + (expires_in_days * 86400)
         self.entitlements = TIERS[tier]
-        self.secret = secret
+        self.secret = resolved_secret
 
     def generate(self) -> str:
         """Create a cryptographically signed license token string."""
@@ -101,8 +111,11 @@ class LicenseToken:
         return f"ank_lic_{b64_payload}.{sig}"
 
     @classmethod
-    def verify(cls, token: str, secret: str = DEFAULT_SECRET) -> Dict[str, Any]:
+    def verify(cls, token: str, secret: Optional[str] = None) -> Dict[str, Any]:
         """Validate signature, expiration, and return license claims."""
+        resolved_secret = _resolve_license_secret(secret)
+        if not resolved_secret:
+            raise LicenseError("License signing secret not configured (set THANATON_LICENSE_SECRET).")
         if not token or not token.startswith("ank_lic_"):
             raise LicenseError("Invalid license token format. Must start with 'ank_lic_'")
 
@@ -113,7 +126,7 @@ class LicenseToken:
         payload_b64, sig = token_body.rsplit(".", 1)
 
         # Verify HMAC
-        expected_sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        expected_sig = hmac.new(resolved_secret.encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected_sig):
             raise LicenseError("Cryptographic signature verification failed: invalid or tampered license.")
 
@@ -135,12 +148,12 @@ class LicenseToken:
 
 class LicenseAuthority:
     """Authority controller used across CLI, SDK, and MicroVM engines."""
-    def __init__(self, token: Optional[str] = None, secret: str = DEFAULT_SECRET):
-        self.secret = secret
+    def __init__(self, token: Optional[str] = None, secret: Optional[str] = None):
+        self.secret = _resolve_license_secret(secret)
         self.token = token
         if token:
             try:
-                self.claims = LicenseToken.verify(token, secret)
+                self.claims = LicenseToken.verify(token, self.secret)
                 self.tier = self.claims.get("tier", "community")
                 self.tenant_id = self.claims.get("tid", "default")
                 self.entitlements = self.claims.get("ent", TIERS["community"])

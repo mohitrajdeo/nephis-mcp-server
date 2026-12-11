@@ -1492,6 +1492,75 @@ def main():
     p_gh_br.add_argument("repo", help="Repository name")
     p_gh.set_defaults(func=cmd_github)
 
+    def cmd_agent_env(args):
+        c = get_client()
+        if args.agent_env_action == "up":
+            dbs = [d.strip() for d in args.databases.split(",") if d.strip()] if args.databases else None
+            db_projects = json.loads(args.db_projects) if args.db_projects else None
+            res = c.agentEnv.up(
+                name=args.name,
+                base_env_id=args.base_env_id,
+                project_id=args.project_id,
+                parent_branch=args.parent_branch,
+                branch_name=args.branch_name,
+                runtime=args.runtime,
+                template=args.template,
+                databases=dbs,
+                db_projects=db_projects,
+            )
+        elif args.agent_env_action == "checkpoint":
+            res = c.agentEnv.checkpoint(args.env_id)
+        elif args.agent_env_action == "rollback":
+            res = c.agentEnv.rollback(args.env_id, args.checkpoint_id)
+        elif args.agent_env_action == "speculate":
+            candidates = json.loads(args.candidates) if args.candidates else []
+            if args.candidates_file:
+                with open(args.candidates_file, "r", encoding="utf-8") as fh:
+                    candidates = json.load(fh)
+            res = c.agentEnv.speculate(
+                base_env_id=args.base_env_id,
+                candidates=candidates,
+                verify_command=args.verify_command,
+                eschaton_suite=args.eschaton_suite,
+                keep_winner=not args.discard_winner,
+                timeout_sec=args.timeout_sec,
+            )
+        else:
+            raise SystemExit("Unknown agent-env action")
+        print(json.dumps(res, indent=2))
+
+    p_ae = subparsers.add_parser("agent-env", help="Speculative parallel agent sandbox (Code + 6-DB + Grader)")
+    p_ae_sub = p_ae.add_subparsers(dest="agent_env_action", required=True)
+
+    p_ae_up = p_ae_sub.add_parser("up", help="Provision or clone a paired app + selective 6-DB agent environment")
+    p_ae_up.add_argument("--name", help="Environment name")
+    p_ae_up.add_argument("--base-env-id", help="Clone from existing env_id")
+    p_ae_up.add_argument("--project-id", help="Branch from existing Thanaton project_id")
+    p_ae_up.add_argument("--parent-branch", help="Parent branch name")
+    p_ae_up.add_argument("--branch-name", help="Target branch name")
+    p_ae_up.add_argument("--runtime", help="Runtime (node, python, go)")
+    p_ae_up.add_argument("--template", help="Starter template")
+    p_ae_up.add_argument("--databases", help="Comma-separated 6-DB engines (postgres,mysql,sqlite,mongodb,redis,qdrant)")
+    p_ae_up.add_argument("--db-projects", help="JSON map of engine -> mnemon_project_id")
+
+    p_ae_ckpt = p_ae_sub.add_parser("checkpoint", help="Snapshot paired app + DB branch(es)")
+    p_ae_ckpt.add_argument("env_id", help="Agent environment ID")
+
+    p_ae_rb = p_ae_sub.add_parser("rollback", help="Restore paired app + DB branch(es) to checkpoint_id")
+    p_ae_rb.add_argument("env_id", help="Agent environment ID")
+    p_ae_rb.add_argument("checkpoint_id", help="Checkpoint ID")
+
+    p_ae_sp = p_ae_sub.add_parser("speculate", help="Clone N isolated branches, test candidates concurrently, keep winner")
+    p_ae_sp.add_argument("base_env_id", help="Base agent environment ID")
+    p_ae_sp.add_argument("--candidates", help="JSON array of candidate specs")
+    p_ae_sp.add_argument("--candidates-file", help="Path to JSON file with candidate specs")
+    p_ae_sp.add_argument("--verify-command", help="Verification command to run on each branch")
+    p_ae_sp.add_argument("--eschaton-suite", help="Eschaton grading suite")
+    p_ae_sp.add_argument("--discard-winner", action="store_true", help="Tear down even the winning branch")
+    p_ae_sp.add_argument("--timeout-sec", type=int, default=30, help="Per-candidate timeout in seconds")
+
+    p_ae.set_defaults(func=cmd_agent_env)
+
     args = parser.parse_args()
     if args.subcommand == "exec" and args.command and args.command[0] == "--":
         args.command = args.command[1:]

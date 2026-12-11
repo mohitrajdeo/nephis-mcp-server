@@ -50,7 +50,7 @@ def test_eschaton_dbms_and_fileio():
     # Real Ephemeral SQLite DBMS evaluation
     db = client.dbms_eval(
         source_code="SELECT * FROM students WHERE score > 80;",
-        schema_sql="CREATE TABLE students(id INT, name TEXT, score INT); INSERT INTO students VALUES (1, 'Arun', 95), (2, 'Bala', 72);",
+        schema_sql="DROP TABLE IF EXISTS students; CREATE TABLE students(id INT, name TEXT, score INT); INSERT INTO students VALUES (1, 'Arun', 95), (2, 'Bala', 72);",
         database="sqlite"
     )
     assert len(db.get("Results", [])) >= 1

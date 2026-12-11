@@ -184,15 +184,27 @@ export class MnemonClient {
     tenantId: string,
     options: { memoryMb?: number; vcpus?: number; engine?: import("./types.js").DatabaseEngine } = {}
   ): Promise<any> {
-    const engine = options.engine || "postgres";
-    const payload = {
-      tenant_id: tenantId,
-      engine,
-      memory_mb: options.memoryMb ?? 512,
-      vcpus: options.vcpus ?? 2,
-      port: 0,
-    };
-    const res = await this.request("POST", "/v1/tenants/provision", { body: payload });
+    const engine = String(options.engine || "postgres").toLowerCase() as import("./types.js").DatabaseEngine;
+    const memoryMb = options.memoryMb ?? 512;
+    let res: any;
+    if (engine === "sqlite") {
+      res = await this.request("POST", "/v1/sqlite/tenants", { body: { tenant_id: tenantId } });
+    } else if (engine === "redis") {
+      res = await this.request("POST", "/v1/redis/tenants", { body: { tenant_id: tenantId, max_memory_mb: memoryMb } });
+    } else if (engine === "mongodb") {
+      res = await this.request("POST", "/v1/mongodb/tenants", { body: { tenant_id: tenantId, memory_max_mb: memoryMb } });
+    } else if (engine === "qdrant") {
+      res = await this.request("POST", "/v1/qdrant/tenants", { body: { tenant_id: tenantId } });
+    } else {
+      const payload = {
+        tenant_id: tenantId,
+        engine,
+        memory_mb: memoryMb,
+        vcpus: options.vcpus ?? 2,
+        port: 0,
+      };
+      res = await this.request("POST", "/v1/tenants/provision", { body: payload });
+    }
     res.engine = engine;
     if (!res.connection_string && (res.uri || res.dsn)) {
       res.connection_string = res.uri || res.dsn;

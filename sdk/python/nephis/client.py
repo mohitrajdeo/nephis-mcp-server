@@ -103,6 +103,8 @@ class Client:
         
         # Core MicroVM Sandboxes
         self.sandboxes = SandboxManager(self)
+        self.agentEnv = AgentEnvManager(self)
+        self.agent_env = self.agentEnv
         
         # Ananke Series Infrastructure Engines
         self.webhooks = WebhookManager(self, self.authority)
@@ -641,3 +643,80 @@ class Client:
             "GET",
             f"/v1/github/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/branches",
         )
+
+
+class AgentEnvManager:
+    """Composite Speculative Parallel Agent Sandbox (Code + 6-DB + Eschaton Grader)."""
+
+    def __init__(self, client: "Client"):
+        self.client = client
+
+    def up(
+        self,
+        *,
+        name: Optional[str] = None,
+        base_env_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        branch_name: Optional[str] = None,
+        runtime: Optional[str] = None,
+        template: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        db_projects: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if name:
+            payload["name"] = name
+        if base_env_id:
+            payload["base_env_id"] = base_env_id
+        if project_id:
+            payload["project_id"] = project_id
+        if parent_branch:
+            payload["parent_branch"] = parent_branch
+        if branch_name:
+            payload["branch_name"] = branch_name
+        if runtime:
+            payload["runtime"] = runtime
+        if template:
+            payload["template"] = template
+        if databases is not None:
+            payload["databases"] = databases
+        if db_projects is not None:
+            payload["db_projects"] = db_projects
+        return self.client._request("POST", "/v1/agent-env/up", body=payload)
+
+    def checkpoint(self, env_id: str) -> Dict[str, Any]:
+        return self.client._request(
+            "POST",
+            f"/v1/agent-env/{urllib.parse.quote(env_id, safe='')}/checkpoint",
+            body={},
+        )
+
+    def rollback(self, env_id: str, checkpoint_id: str) -> Dict[str, Any]:
+        return self.client._request(
+            "POST",
+            f"/v1/agent-env/{urllib.parse.quote(env_id, safe='')}/rollback",
+            body={"checkpoint_id": checkpoint_id},
+        )
+
+    def speculate(
+        self,
+        base_env_id: str,
+        candidates: List[Dict[str, Any]],
+        *,
+        verify_command: Optional[str] = None,
+        eschaton_suite: Optional[str] = None,
+        keep_winner: bool = True,
+        timeout_sec: int = 30,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "base_env_id": base_env_id,
+            "candidates": candidates,
+            "keep_winner": keep_winner,
+            "timeout_sec": timeout_sec,
+        }
+        if verify_command:
+            payload["verify_command"] = verify_command
+        if eschaton_suite:
+            payload["eschaton_suite"] = eschaton_suite
+        return self.client._request("POST", "/v1/agent-env/speculate", body=payload)

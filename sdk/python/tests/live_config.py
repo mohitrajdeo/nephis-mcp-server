@@ -6,8 +6,7 @@ import urllib.request
 _BUNDLE_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "configs", "tls", "nephis-ca-bundle.pem")
 )
-if os.path.exists(_BUNDLE_PATH):
-    os.environ.setdefault("NEPHIS_CA_BUNDLE", _BUNDLE_PATH)
+os.environ.setdefault("NEPHIS_CA_BUNDLE", _BUNDLE_PATH)
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -50,5 +49,4 @@ def get_live_api_key():
             _cached_key = data.get("api_key") or data.get("session_token")
             return _cached_key
     except Exception as e:
-        # Fallback to persistent test key
-        return "mrd_live_63bb486dd0718806c08fb3ec9428cbd9dc8e7e88e20073f1"
+        raise RuntimeError(f"NEPHIS_API_KEY is unset and developer-session lookup failed: {e}") from e

@@ -274,6 +274,7 @@ export class ThanatonClient {
   public mnemon: MnemonClient;
   public db: MnemonClient;
   public eschaton: EschatonClient;
+  public agentEnv: AgentEnvManager;
 
   constructor(options: ClientOptions & { tenantId?: string } = {}) {
     this.baseUrl = (options.baseUrl || (typeof process !== "undefined" ? (process.env?.NEPHIS_BASE_URL || process.env?.NEPHIS_API_URL || process.env?.CIEL_BASE_URL || process.env?.THANATON_API_URL) : "") || "https://nephis.theeducode.com").replace(/\/$/, "");
@@ -323,6 +324,7 @@ export class ThanatonClient {
     this.mnemon = new MnemonClient({ apiUrl: mnemonUrl, apiKey: this.apiKey });
     this.db = this.mnemon;
     this.eschaton = new EschatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, timeoutMs: this.timeoutMs });
+    this.agentEnv = new AgentEnvManager(this);
   }
 
   /**
@@ -1447,5 +1449,127 @@ for row in conn.execute(query):
       "GET",
       `/v1/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`
     );
+  }
+}
+
+export interface AgentEnvUpOptions {
+  name?: string;
+  base_env_id?: string;
+  project_id?: string;
+  parent_branch?: string;
+  branch_name?: string;
+  runtime?: string;
+  template?: string;
+  databases?: Array<"postgres" | "mysql" | "sqlite" | "mongodb" | "redis" | "qdrant">;
+  db_projects?: Record<string, string>;
+}
+
+export interface AgentEnvUpResult {
+  env_id: string;
+  name?: string;
+  project_id?: string;
+  branch_id?: string;
+  branch_name?: string;
+  preview_url: string;
+  db_urls: Record<string, string>;
+  pty_ticket: string;
+  pty_ticket_error?: string;
+  created_at?: string;
+}
+
+export interface AgentEnvCheckpointResult {
+  checkpoint_id: string;
+  env_id: string;
+  app_branch: string;
+  app_branch_id?: string;
+  db_checkpoints: Record<string, any>;
+  created_at: string;
+}
+
+export interface AgentEnvRollbackResult {
+  env_id: string;
+  checkpoint_id: string;
+  status: string;
+  partial_failure: boolean;
+  app_restored: boolean;
+  app_error?: string;
+  db_results: Record<string, { restored: boolean; error?: string; db_url?: string }>;
+}
+
+export interface AgentEnvSpeculateCandidate {
+  id?: string;
+  name?: string;
+  patch?: string;
+  files?: Record<string, string>;
+  command?: string;
+  language?: string;
+  source_code?: string;
+  suite?: string;
+}
+
+export interface AgentEnvSpeculateOptions {
+  base_env_id: string;
+  verify_command?: string;
+  eschaton_suite?: string;
+  keep_winner?: boolean;
+  timeout_sec?: number;
+  candidates: AgentEnvSpeculateCandidate[];
+}
+
+export interface AgentEnvSpeculateResult {
+  base_env_id: string;
+  winner_branch_id: string;
+  winner_candidate_id: string;
+  winner_env_id?: string;
+  winner_preview_url?: string;
+  winner_db_urls?: Record<string, string>;
+  results: Array<{
+    candidate_id: string;
+    branch_id?: string;
+    branch_name?: string;
+    env_id?: string;
+    preview_url?: string;
+    db_urls?: Record<string, string>;
+    passed: boolean;
+    exit_code: number;
+    stdout?: string;
+    stderr?: string;
+    eschaton_grade?: any;
+    duration_ms: number;
+    error?: string;
+    torn_down: boolean;
+    teardown_error?: string;
+  }>;
+}
+
+export class AgentEnvManager {
+  constructor(private readonly client: ThanatonClient) {}
+
+  async up(options: AgentEnvUpOptions = {}): Promise<AgentEnvUpResult> {
+    return this.client.request<AgentEnvUpResult>("POST", "/v1/agent-env/up", {
+      body: options,
+    });
+  }
+
+  async checkpoint(envId: string): Promise<AgentEnvCheckpointResult> {
+    return this.client.request<AgentEnvCheckpointResult>(
+      "POST",
+      `/v1/agent-env/${encodeURIComponent(envId)}/checkpoint`,
+      { body: {} }
+    );
+  }
+
+  async rollback(envId: string, checkpointId: string): Promise<AgentEnvRollbackResult> {
+    return this.client.request<AgentEnvRollbackResult>(
+      "POST",
+      `/v1/agent-env/${encodeURIComponent(envId)}/rollback`,
+      { body: { checkpoint_id: checkpointId } }
+    );
+  }
+
+  async speculate(options: AgentEnvSpeculateOptions): Promise<AgentEnvSpeculateResult> {
+    return this.client.request<AgentEnvSpeculateResult>("POST", "/v1/agent-env/speculate", {
+      body: options,
+    });
   }
 }

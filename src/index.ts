@@ -327,6 +327,11 @@ const ENABLED_TOOLS = new Set<string>([
   "nephis_jobs_leaderboard",
   "nephis_runtime_profile",
   "nephis_list_mesh_nodes",
+  // Speculative Parallel Agent Sandbox (Code + 6-DB + Grader)
+  "nephis_agent_env_up",
+  "nephis_agent_checkpoint",
+  "nephis_agent_rollback",
+  "nephis_agent_speculate",
   // Mnemon engines — all six publicly verified on 2026-11-29
   "mnemon_create_branch",
   "mnemon_mongo_query",
@@ -1528,6 +1533,86 @@ const TOOLS: Tool[] = [
         timeout_ms: { type: "number", default: 30000, description: "Maximum race timeout in milliseconds" },
       },
       required: ["candidates"],
+    },
+  },
+  {
+    name: "nephis_agent_env_up",
+    description: "Provision or clone a paired app branch and selective Mnemon 6-DB branch(es) for an AI coding agent, returning env_id, preview_url, db_urls, and pty_ticket.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Optional environment name" },
+        base_env_id: { type: "string", description: "Optional existing env_id to clone from" },
+        project_id: { type: "string", description: "Optional existing Thanaton project_id to branch from" },
+        parent_branch: { type: "string", description: "Parent branch name (default: main)" },
+        branch_name: { type: "string", description: "Target branch name" },
+        runtime: { type: "string", description: "Runtime (e.g., node, python, go)" },
+        template: { type: "string", description: "Optional project template" },
+        databases: {
+          type: "array",
+          items: { type: "string", enum: ["postgres", "mysql", "sqlite", "mongodb", "redis", "qdrant"] },
+          description: "Selective Mnemon 6-DB engines to provision or clone",
+        },
+        db_projects: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional map of engine -> existing Mnemon project_id to branch from",
+        },
+      },
+    },
+  },
+  {
+    name: "nephis_agent_checkpoint",
+    description: "Snapshot the paired app state and Mnemon DB branch(es) of an agent environment, returning a checkpoint_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        env_id: { type: "string", description: "Target agent environment ID" },
+      },
+      required: ["env_id"],
+    },
+  },
+  {
+    name: "nephis_agent_rollback",
+    description: "Restore the paired app state and Mnemon DB branch(es) of an agent environment to a checkpoint_id in lockstep.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        env_id: { type: "string", description: "Target agent environment ID" },
+        checkpoint_id: { type: "string", description: "Checkpoint ID to roll back to" },
+      },
+      required: ["env_id", "checkpoint_id"],
+    },
+  },
+  {
+    name: "nephis_agent_speculate",
+    description: "Clone N isolated app+DB branches in parallel from base_env_id, apply candidate patches/commands, verify/grade each with Eschaton, tear down losers, and return ranked results + winner_branch_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        base_env_id: { type: "string", description: "Base agent environment ID to clone from" },
+        verify_command: { type: "string", description: "Verification command to run on each branch (e.g., pytest -q)" },
+        eschaton_suite: { type: "string", description: "Optional Eschaton suite (Void, Apex, DBMS, FileIO)" },
+        keep_winner: { type: "boolean", default: true, description: "Whether to keep the winning branch alive" },
+        timeout_sec: { type: "number", default: 30, description: "Per-candidate timeout in seconds" },
+        candidates: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Candidate ID" },
+              patch: { type: "string", description: "Optional unified diff patch" },
+              files: { type: "object", additionalProperties: { type: "string" }, description: "Optional files map" },
+              command: { type: "string", description: "Command to execute in the branch" },
+              language: { type: "string", description: "Optional language for Eschaton" },
+              source_code: { type: "string", description: "Optional source code for Eschaton" },
+              suite: { type: "string", description: "Optional Eschaton suite override" },
+            },
+          },
+          description: "Candidate patches/commands to test concurrently",
+        },
+      },
+      required: ["base_env_id", "candidates"],
     },
   },
   {
@@ -3319,14 +3404,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          // MySQL tenants use a namespaced identifier so one account can own
-          // both a PostgreSQL and a MySQL database without an ID collision.
-          const engineTenantId = name === "mnemon_mysql_query" && !tenant_id.startsWith("mysql_")
-            ? `mysql_${tenant_id}`
-            : tenant_id;
           const res = await callMnemonApi("/v1/tenants/sql", {
             method: "POST",
-            body: JSON.stringify({ tenant_id: engineTenantId, query }),
+            body: JSON.stringify({ tenant_id, query }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
@@ -3915,6 +3995,109 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           if (isHttpApiError(apiErr)) {
             return {
               content: [{ type: "text", text: `Thanaton API Error: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
+      case "nephis_agent_env_up": {
+        try {
+          const res = await callThanatonApi("/v1/agent-env/up", {
+            method: "POST",
+            body: JSON.stringify(args || {}),
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `AgentEnv API Error: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
+      case "nephis_agent_checkpoint": {
+        const envId = String(args?.env_id || "").trim();
+        if (!envId) {
+          return {
+            content: [{ type: "text", text: "Error: env_id is required" }],
+            isError: true,
+          };
+        }
+        try {
+          const res = await callThanatonApi(`/v1/agent-env/${encodeURIComponent(envId)}/checkpoint`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `AgentEnv API Error: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
+      case "nephis_agent_rollback": {
+        const envId = String(args?.env_id || "").trim();
+        const checkpointId = String(args?.checkpoint_id || "").trim();
+        if (!envId || !checkpointId) {
+          return {
+            content: [{ type: "text", text: "Error: env_id and checkpoint_id are required" }],
+            isError: true,
+          };
+        }
+        try {
+          const res = await callThanatonApi(`/v1/agent-env/${encodeURIComponent(envId)}/rollback`, {
+            method: "POST",
+            body: JSON.stringify({ checkpoint_id: checkpointId }),
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `AgentEnv API Error: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
+      case "nephis_agent_speculate": {
+        const baseEnvId = String(args?.base_env_id || "").trim();
+        const candidates = (args?.candidates as any[]) || [];
+        if (!baseEnvId || candidates.length === 0) {
+          return {
+            content: [{ type: "text", text: "Error: base_env_id and at least one candidate are required" }],
+            isError: true,
+          };
+        }
+        try {
+          const res = await callThanatonApi("/v1/agent-env/speculate", {
+            method: "POST",
+            body: JSON.stringify(args),
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+          };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `AgentEnv API Error: ${apiErr.message}` }],
               isError: true,
             };
           }

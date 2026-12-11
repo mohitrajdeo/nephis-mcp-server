@@ -45,13 +45,26 @@ _LANGUAGE_ALIASES: Dict[str, int] = {
     "js": 63,
     "node": 63,
     "nodejs": 63,
-    "go": 60,
-    "golang": 60,
-    "rust": 73,
-    "rs": 73,
-    "bash": 46,
-    "sh": 46,
-    "shell": 46,
+    "typescript": 74,
+    "ts": 74,
+    "go": 209,
+    "golang": 209,
+    "rust": 210,
+    "rs": 210,
+    "csharp": 208,
+    "cs": 208,
+    "c#": 208,
+    "php": 211,
+    "ruby": 216,
+    "rb": 216,
+    "bash": 212,
+    "sh": 212,
+    "shell": 212,
+    "kotlin": 214,
+    "kt": 214,
+    "swift": 223,
+    "dart": 217,
+    "sql": 213,
 }
 
 
@@ -176,7 +189,7 @@ class EschatonClient:
         database: Optional[str] = None,
         checker_code: Optional[str] = None,
         checker_language_id: Optional[Union[int, str]] = None,
-        verbose: Optional[bool] = None,
+        verbose: Optional[Union[bool, int]] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dispatch submission against any of the Eschaton assessment suites:
@@ -189,7 +202,7 @@ class EschatonClient:
             "language_id": resolved_lang_id,
             "source_code": source_code,
             "suite": suite,
-            "test_cases": test_cases or [{"id": 1, "stdin": "", "expected_output": ""}],
+            "test_cases": test_cases or [{"id": 1, "stdin": ""}],
         }
         if database:
             payload["database"] = database
@@ -201,7 +214,7 @@ class EschatonClient:
                 else resolved_lang_id
             )
         if verbose is not None:
-            payload["verbose"] = verbose
+            payload["verbose"] = int(verbose) if isinstance(verbose, bool) else verbose
         return self._request("POST", "/v1/execute", body=payload, idempotency_key=idempotency_key)
 
     def batch_execute(
@@ -260,10 +273,7 @@ class EschatonClient:
         if database == "sqlite" and not ("import sqlite3" in source_code or "def " in source_code):
             actual_source = (
                 "import sqlite3\n"
-                "conn = sqlite3.connect(':memory:')\n"
-                f"schema = {schema_sql!r}\n"
-                "if schema:\n"
-                " conn.executescript(schema)\n"
+                "conn = sqlite3.connect('app.db')\n"
                 f"query = {source_code!r}\n"
                 "for row in conn.execute(query):\n"
                 " print('|'.join(str(c) for c in row))\n"
@@ -360,7 +370,7 @@ class EschatonClient:
     def execute_routed(
         self,
         source_code: str,
-        language_id: int = 71,
+        language_id: Union[int, str] = 71,
         suite: str = "Apex",
         test_cases: Optional[List[Dict[str, Any]]] = None,
         db_backend: Optional[str] = None,
@@ -375,7 +385,8 @@ class EschatonClient:
         sent to an ephemeral Thanaton microVM. DBMS work with db_backend="mnemon"
         is sent to a real Mnemon tenant database.
         """
-        verdict = self.preflight_check(source_code, language_id=language_id)
+        resolved_lang_id = _resolve_language_id(language_id)
+        verdict = self.preflight_check(source_code, language_id=resolved_lang_id)
         if not isinstance(verdict, dict):
             raise EschatonError("preflight returned a non-object verdict")
 
@@ -387,7 +398,7 @@ class EschatonClient:
                 from thanaton.client import Client as ThanatonClient
 
                 thanaton_client = ThanatonClient(base_url=self.base_url, api_key=self.api_key)
-            result = thanaton_client.run_code(source_code, language=self._thanaton_language(language_id))
+            result = thanaton_client.run_code(source_code, language=self._thanaton_language(resolved_lang_id))
             return {
                 "routed_to": "thanaton_microvm",
                 "preflight": verdict,
@@ -410,7 +421,7 @@ class EschatonClient:
 
         result = self.execute_suite(
             source_code=source_code,
-            language_id=language_id,
+            language_id=resolved_lang_id,
             suite=suite,
             test_cases=test_cases,
         )
@@ -418,15 +429,21 @@ class EschatonClient:
 
     @staticmethod
     def _thanaton_language(language_id: int) -> str:
-        return {
+        lang = {
             50: "c", 201: "c", 221: "c",
             54: "cpp", 202: "cpp", 222: "cpp",
             71: "python", 204: "python",
-            205: "java", 214: "java", 218: "java",
-            206: "javascript", 207: "javascript",
-            209: "go", 210: "rust", 208: "csharp",
+            62: "java", 205: "java", 215: "java",
+            214: "kotlin", 218: "scala",
+            63: "javascript", 206: "javascript", 207: "javascript",
+            74: "typescript",
+            60: "go", 209: "go", 73: "rust", 210: "rust",
+            51: "csharp", 208: "csharp",
             211: "php", 216: "ruby", 212: "bash",
-        }.get(language_id, "python")
+        }.get(language_id)
+        if lang is None:
+            raise EschatonError(f"unsupported language_id {language_id} for thanaton_microvm routing")
+        return lang
 
     @staticmethod
     def _route_result(result: Any) -> Any:

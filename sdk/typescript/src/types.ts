@@ -147,8 +147,12 @@ export interface StoragePipeBenchOptions {
 
 export interface PTYInfo {
   sandbox_id: string;
-  pty_endpoint: string;
+  pty_endpoint?: string;
   terminal: string;
+  cols?: number;
+  rows?: number;
+  websocket?: boolean;
+  transport?: string;
   status: string;
 }
 
@@ -179,12 +183,14 @@ export interface CandidateRaceResult {
 }
 
 export interface SpeculativeRaceResult {
-  problem_id: string;
-  winner_candidate_id: string | null;
-  total_candidates: number;
+  problem_id?: string;
+  winner_id?: string | null;
+  winner_candidate_id?: string | null;
+  total_candidates?: number;
   race_duration_ms: number;
   strategy: string;
-  results: CandidateRaceResult[];
+  branches?: CandidateRaceResult[];
+  results?: CandidateRaceResult[];
 }
 
 export interface WALRewindOptions {
@@ -201,8 +207,10 @@ export interface WALRewindResult {
   branch_id: string;
   target_time?: string;
   target_lsn?: string;
-  connection_string: string;
-  rewind_latency_ms: number;
+  db_url?: string;
+  connection_string?: string;
+  replay_duration?: number;
+  rewind_latency_ms?: number;
   message: string;
 }
 
@@ -273,7 +281,7 @@ export interface ExecuteSuiteOptions {
   database?: DatabaseEngine;
   checkerCode?: string;
   checkerLanguageId?: number;
-  verbose?: boolean;
+  verbose?: boolean | 0 | 1;
   /** Stable caller-generated key; reuse it when retrying the same request. */
   idempotencyKey?: string;
 }

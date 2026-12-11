@@ -17,6 +17,7 @@ from thanaton.exceptions import (
     EscalationRequiredException,
 )
 
+from nephis.client import AgentEnvManager
 from nephis.auth import (
     resolve_base_url,
     resolve_api_key,
@@ -108,6 +109,8 @@ class NephisClient(ThanatonClient):
         self.lazylog = LazyLogManager(self)
         self.anvil = AnvilManager(self)
         self.research = ResearchManager(self)
+        self.agentEnv = AgentEnvManager(self)
+        self.agent_env = self.agentEnv
 
     def fast_batch(self, language_id: int, source_code: str, tests: List[Dict[str, str]]) -> Dict[str, Any]:
         """

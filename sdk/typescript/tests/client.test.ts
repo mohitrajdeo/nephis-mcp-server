@@ -90,7 +90,7 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
   it("should evaluate SQL queries with ephemeral schema in DBMS suite", async () => {
     const res = await client.dbmsEval({
       sourceCode: "SELECT * FROM users WHERE id = 1;",
-      schemaSql: "CREATE TABLE users(id INT, name TEXT); INSERT INTO users VALUES (1, 'Alice');",
+      schemaSql: "DROP TABLE IF EXISTS users; CREATE TABLE users(id INT, name TEXT); INSERT INTO users VALUES (1, 'Alice');",
       database: "sqlite",
     });
 
@@ -144,11 +144,11 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
     assert.ok(res.Results[0].stdout.includes("from standalone eschaton client"));
   });
 
-  it("should fail closed with 503 on unconfigured /v1/sandboxes/run", async () => {
-    await assert.rejects(
-      () => client.request("POST", "/v1/sandboxes/run", { command: "echo test" }),
-      (err: any) => err.name === "ThanatonCapacityError" || err.statusCode === 503
-    );
+  it("should execute command via live /v1/sandboxes/run", async () => {
+    const res: any = await client.request("POST", "/v1/sandboxes/run", { command: "echo test" });
+    assert.equal(res.status, "success");
+    assert.equal(res.exit_code, 0);
+    assert.ok(String(res.stdout).includes("test"), `Unexpected stdout: ${res.stdout}`);
   });
 
   it("should fail closed with 503 on unconfigured L4 port forwarding", async () => {
@@ -171,12 +171,9 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
   it("should execute live PostgreSQL 16 SQL and zero-copy reflink branch in Mnemon", async () => {
     const { MnemonClient } = await import("../dist/mnemon.js");
     const mnemon = new MnemonClient({ apiUrl: "https://nephis.theeducode.com/v1/db", apiKey: API_KEY });
+    const me: any = await client.request("GET", "/v1/account");
     const dbs: any[] = await mnemon.listDatabases();
-    let tenantId = dbs.find((d: any) => (!d.engine || d.engine === "postgres") && d.status === "running")?.tenant_id;
-    if (!tenantId) {
-      tenantId = `ts_eval_${Date.now()}`;
-      await mnemon.createDatabase(tenantId, { memoryMb: 256, vcpus: 1 });
-    }
+    let tenantId = dbs.find((d: any) => d.tenant_id === me.tenant_id && (!d.engine || d.engine === "postgres") && d.status === "running")?.tenant_id || me.tenant_id;
 
     const sqlData = await mnemon.executeSql(tenantId, "SELECT 99 as value;");
     assert.equal(sqlData.row_count, 1);
@@ -279,18 +276,18 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
   it("should perform physical health probe via client.dualProbe", async () => {
     const probe = await client.dualProbe("all");
     assert.ok(probe);
-    assert.ok(["HEALTHY", "HEALTHY_HTTP", "DEGRADED"].includes(probe.status), `Unexpected status: ${probe.status}`);
+    assert.ok(
+      ["HEALTHY", "HEALTHY_HTTP", "DEGRADED", "OK"].includes(String(probe.status).toUpperCase()),
+      `Unexpected status: ${probe.status}`
+    );
   });
 
   it("should list extensions via MnemonClient", async () => {
     const { MnemonClient } = await import("../dist/mnemon.js");
     const mnemon = new MnemonClient({ apiUrl: "https://nephis.theeducode.com/v1/db", apiKey: API_KEY });
+    const me: any = await client.request("GET", "/v1/account");
     const dbs: any[] = await mnemon.listDatabases();
-    let tenantId = dbs.find((d: any) => (!d.engine || d.engine === "postgres") && d.status === "running")?.tenant_id;
-    if (!tenantId) {
-      tenantId = `ts_mn_${Date.now()}`;
-      await mnemon.createDatabase(tenantId, { memoryMb: 256, vcpus: 1 });
-    }
+    let tenantId = dbs.find((d: any) => d.tenant_id === me.tenant_id && (!d.engine || d.engine === "postgres") && d.status === "running")?.tenant_id || me.tenant_id;
 
     const ext = await mnemon.listExtensions(tenantId);
     assert.ok(ext);

@@ -8,6 +8,9 @@ Provides high-speed microVM sandboxing, execution, and deterministic infrastruct
 import sys
 import os
 import json
+import shlex
+import time
+import urllib.parse
 import urllib.request
 import urllib.error
 import ssl
@@ -97,7 +100,7 @@ def get_client():
     return NephisCoreClient(base_url=NEPHIS_URL, api_key=get_current_api_key(), license_key=lic)
 
 
-def api_call(method, path, body=None, timeout=30):
+def api_call(method, path, body=None, timeout=30, extra_headers=None):
     global API_KEY
     if not API_KEY:
         API_KEY = get_current_api_key()
@@ -109,6 +112,8 @@ def api_call(method, path, body=None, timeout=30):
     if API_KEY:
         headers["Authorization"] = f"Bearer {API_KEY}"
         headers["X-API-Key"] = API_KEY
+    if extra_headers:
+        headers.update(extra_headers)
     if method.upper() == "POST" and path == "/v1/execute":
         headers["Idempotency-Key"] = str(uuid.uuid4())
     data = None
@@ -943,22 +948,22 @@ def handle_request(req):
                         }
                     }
                 except Exception:
-                    sbx = client.sandboxes.create(runtime="microvm", memory_mb=128)
-                    filename = f"main.{lang}" if lang != "python" else "main.py"
-                    client.sandboxes.write_file(sbx.id, f"/workspace/{filename}", code)
-                    cmd = f"python3 /workspace/{filename}" if lang == "python" else f"sh /workspace/{filename}"
-                    exec_res = client.sandboxes.exec(sbx.id, cmd, timeout_ms=timeout_ms)
-                    client.sandboxes.destroy(sbx.id)
+                    run_res = api_call("POST", "/v1/sandboxes/run", {
+                        "language": lang,
+                        "source_code": code,
+                        "stdin": stdin,
+                        "timeout_ms": timeout_ms,
+                    }, timeout=max(30, int(timeout_ms / 1000) + 15))
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{"type": "text", "text": exec_res.get("stdout", "") or exec_res.get("stderr", "")}],
-                            "stdout": exec_res.get("stdout", ""),
-                            "stderr": exec_res.get("stderr", ""),
-                            "exit_code": exec_res.get("exit_code", 0),
-                            "isError": exec_res.get("exit_code", 0) != 0
-                        }
+                            "content": [{"type": "text", "text": run_res.get("stdout", "") or run_res.get("stderr", "")}],
+                            "stdout": run_res.get("stdout", ""),
+                            "stderr": run_res.get("stderr", ""),
+                            "exit_code": run_res.get("exit_code", 0),
+                            "isError": run_res.get("exit_code", 0) != 0,
+                        },
                     }
 
             elif tool_name in ("ananke_fast_batch", "ananke_submissions_fast_batch", "ananke_eschaton_fast_batch"):
@@ -1070,36 +1075,50 @@ def handle_request(req):
                 }
                 
             elif tool_name == "ananke_read_file":
-                sbx_id = args.get("sandbox_id")
-                path = args.get("path")
-                import urllib.parse
-                q = urllib.parse.urlencode({"path": path})
-                res = api_call("GET", f"/v1/sandboxes/{sbx_id}/files/read?{q}")
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": res.get("content", "")}],
-                        "isError": False
+                sbx_id = urllib.parse.quote(str(args.get("sandbox_id", "")), safe="")
+                path = str(args.get("path", ""))
+                try:
+                    res = api_call("POST", f"/v1/sandboxes/{sbx_id}/exec", {
+                        "command": f"cat -- {shlex.quote(path)}"
+                    })
+                    if res.get("exit_code", 0) != 0:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{"type": "text", "text": res.get("stderr") or f"failed to read {path}"}],
+                                "isError": True,
+                            },
+                        }
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": res.get("stdout", "")}],
+                            "isError": False,
+                        },
                     }
-                }
-                
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_read_file", exc)
+
             elif tool_name == "ananke_write_file":
-                sbx_id = args.get("sandbox_id")
-                path = args.get("path")
-                content = args.get("content")
-                res = api_call("POST", f"/v1/sandboxes/{sbx_id}/files/write", {
-                    "path": path,
-                    "content": content
-                })
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": "File written successfully"}],
-                        "isError": False
+                sbx_id = urllib.parse.quote(str(args.get("sandbox_id", "")), safe="")
+                path = str(args.get("path", ""))
+                content = str(args.get("content", ""))
+                try:
+                    api_call("PUT", f"/v1/sandboxes/{sbx_id}/files", {
+                        "files": [{"path": path, "content": content}]
+                    })
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": "File written successfully"}],
+                            "isError": False,
+                        },
                     }
-                }
+                except Exception as exc:
+                    return _api_error(req_id, "ananke_write_file", exc)
                 
             elif tool_name == "ananke_destroy_sandbox":
                 sbx_id = args.get("sandbox_id")
@@ -1390,55 +1409,67 @@ def handle_request(req):
 
             # Admin & Security Killswitch Handlers
             elif tool_name in ("ananke_admin_quarantine_tenant", "ananke_quarantine_tenant"):
-                tid = args.get("tenant_id", "tenant-default")
+                tid = args.get("tenant_id")
+                if not tid:
+                    return _api_error(req_id, tool_name, ValueError("tenant_id is required"))
+                admin_secret = os.environ.get("THANATON_ADMIN_SECRET") or os.environ.get("ADMIN_API_KEY") or ""
+                if not admin_secret:
+                    return _api_error(req_id, tool_name, RuntimeError("THANATON_ADMIN_SECRET or ADMIN_API_KEY is required"))
                 reason = args.get("reason", "Security isolation trigger")
-                res = {
-                    "status": "quarantined",
-                    "tenant_id": tid,
-                    "reason": reason,
-                    "tokens_evicted": True,
-                    "sandboxes_frozen": True,
-                    "message": f"Tenant '{tid}' has been placed under emergency security quarantine."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
+                try:
+                    res = api_call("POST", "/api/v1/admin/tenants/quarantine", {
+                        "tenant_id": tid,
+                        "reason": reason,
+                    }, extra_headers={"X-Admin-Secret": admin_secret})
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                            "isError": False,
+                        },
                     }
-                }
+                except Exception as exc:
+                    return _api_error(req_id, tool_name, exc)
 
             elif tool_name in ("ananke_admin_unquarantine_tenant", "ananke_unquarantine_tenant"):
-                tid = args.get("tenant_id", "tenant-default")
-                res = {
-                    "status": "unquarantined",
-                    "tenant_id": tid,
-                    "message": f"Quarantine lifted for tenant '{tid}'. Access restored."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
+                tid = args.get("tenant_id")
+                if not tid:
+                    return _api_error(req_id, tool_name, ValueError("tenant_id is required"))
+                admin_secret = os.environ.get("THANATON_ADMIN_SECRET") or os.environ.get("ADMIN_API_KEY") or ""
+                if not admin_secret:
+                    return _api_error(req_id, tool_name, RuntimeError("THANATON_ADMIN_SECRET or ADMIN_API_KEY is required"))
+                try:
+                    res = api_call("POST", "/api/v1/admin/tenants/unquarantine", {
+                        "tenant_id": tid,
+                    }, extra_headers={"X-Admin-Secret": admin_secret})
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                            "isError": False,
+                        },
                     }
-                }
+                except Exception as exc:
+                    return _api_error(req_id, tool_name, exc)
 
             elif tool_name in ("ananke_admin_list_quarantined", "ananke_list_quarantined"):
-                res = {
-                    "quarantined_tenants": [],
-                    "count": 0,
-                    "message": "Zero tenants currently quarantined."
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": False
+                admin_secret = os.environ.get("THANATON_ADMIN_SECRET") or os.environ.get("ADMIN_API_KEY") or ""
+                if not admin_secret:
+                    return _api_error(req_id, tool_name, RuntimeError("THANATON_ADMIN_SECRET or ADMIN_API_KEY is required"))
+                try:
+                    res = api_call("GET", "/api/v1/admin/tenants/quarantined", extra_headers={"X-Admin-Secret": admin_secret})
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                            "isError": False,
+                        },
                     }
-                }
+                except Exception as exc:
+                    return _api_error(req_id, tool_name, exc)
 
             elif tool_name in ("ananke_verify_research_papers", "ananke_research_verify"):
                 return {
@@ -1570,11 +1601,12 @@ def handle_request(req):
                 }
 
             elif tool_name in ("ananke_pty_connect", "ananke_pty"):
-                sandbox_id = args.get("sandbox_id", "sbx-01")
+                sandbox_id = urllib.parse.quote(str(args.get("sandbox_id", "sbx-01")), safe="")
                 try:
                     res = api_call("POST", f"/v1/sandboxes/{sandbox_id}/pty", {
+                        "type": "resize",
                         "cols": args.get("cols", 80),
-                        "rows": args.get("rows", 24)
+                        "rows": args.get("rows", 24),
                     })
                 except Exception as exc:
                     return _api_error(req_id, "ananke_pty_connect", exc)
@@ -1588,12 +1620,12 @@ def handle_request(req):
                 }
 
             elif tool_name in ("ananke_port_forward", "ananke_ports"):
-                sandbox_id = args.get("sandbox_id", "sbx-01")
-                c_port = args.get("container_port", 8080)
+                sandbox_id = urllib.parse.quote(str(args.get("sandbox_id", "sbx-01")), safe="")
+                g_port = args.get("guest_port") or args.get("container_port") or 8080
                 try:
                     res = api_call("POST", f"/v1/sandboxes/{sandbox_id}/ports", {
-                        "container_port": c_port,
-                        "host_port": args.get("host_port", 0)
+                        "guest_port": int(g_port),
+                        "host_port": args.get("host_port", 0),
                     })
                 except Exception as exc:
                     return _api_error(req_id, "ananke_port_forward", exc)

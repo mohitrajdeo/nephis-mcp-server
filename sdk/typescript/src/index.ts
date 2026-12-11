@@ -17,6 +17,16 @@ export {
   StoragePipeManager,
   RootfsManager,
   DNSManager,
+  AgentEnvManager,
+} from "./client.js";
+export type {
+  AgentEnvUpOptions,
+  AgentEnvUpResult,
+  AgentEnvCheckpointResult,
+  AgentEnvRollbackResult,
+  AgentEnvSpeculateCandidate,
+  AgentEnvSpeculateOptions,
+  AgentEnvSpeculateResult,
 } from "./client.js";
 
 export { Sandbox } from "./sandbox.js";
