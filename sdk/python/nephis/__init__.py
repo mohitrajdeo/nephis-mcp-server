@@ -1,6 +1,10 @@
 """
-NEPHIS Cloud Systems SDK: High-Performance Isolated Compute & Database Substrate.
-Provides native bindings for microVM sandboxing, deterministic storage, and speculative execution.
+Nephis SDK: ephemeral execution substrate for isolated compute & database work.
+Execution is code in -> execute -> done; copies/branches are created on demand
+from a base/parent and released after use (Nephis Execute for ephemeral runs;
+Nephis Preview for hosted copies). Same features on trial and paid keys;
+only credit balance and limits differ.
+Provides native bindings for sandboxing, deterministic storage, and speculative execution.
 """
 
 import os
@@ -99,11 +103,11 @@ class ResearchManager:
 
 
 class NephisClient(ThanatonClient):
-    """NEPHIS Cloud Platform Client with multi-dock support and alias bridges."""
-    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0):
+    """Nephis client for ephemeral execution, with multi-dock support and alias bridges."""
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0, admin_secret: Optional[str] = None):
         resolved_base_url = resolve_base_url(base_url)
         resolved_api_key = resolve_api_key(api_key, base_url=resolved_base_url)
-        super().__init__(base_url=resolved_base_url, api_key=resolved_api_key, timeout=timeout)
+        super().__init__(base_url=resolved_base_url, api_key=resolved_api_key, timeout=timeout, admin_secret=admin_secret)
         self.admin = AdminManager(self)
         self.specbox = SpecBoxManager(self)
         self.ozz = OZZManager(self)
@@ -112,6 +116,7 @@ class NephisClient(ThanatonClient):
         self.research = ResearchManager(self)
         self.agentEnv = AgentEnvManager(self)
         self.agent_env = self.agentEnv
+        self.execute = self.eschaton
 
     # ── Reliability, self-service keys, stream tickets, GitHub (parity with
     # nephis.client.Client, which NephisClient does not inherit) ──

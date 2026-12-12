@@ -88,12 +88,12 @@ class MnemonClient:
 
     Supports:
       - Zero-Copy XFS Reflink Branching
-      - One-Click Schema Diff & Branch Reset ()
+      - Schema Diff (501/not implemented per API_REFERENCE) & Branch Reset
       - Continuous Point-in-Time Recovery (PITR) via Lethe WAL Replay
       - ParadeDB BM25 & PostgreSQL tsvector Full-Text Search
       - Managed PostgREST RESTful Data API Engine (/rest/v1/...)
       - Branching S3-Compatible Copy-on-Write Object Storage (/storage/v1/...)
-      - Scale-to-Zero ( transparent hardware wakeup)
+      - Scale-to-Zero (wakeup latency: Not measured; no fixed figure published)
     """
 
     def __init__(
@@ -207,6 +207,18 @@ class MnemonClient:
         data = resp.json()
         return data
 
+    def delete_database(self, tenant_id: str) -> Dict[str, Any]:
+        """Delete a provisioned tenant database."""
+        encoded_id = quote(tenant_id, safe="")
+        resp = _session.delete(
+            f"{self.api_url}/v1/tenants/{encoded_id}",
+            headers=self._headers(),
+            timeout=self._t(30),
+        )
+        if not resp.ok:
+            raise MnemonException(f"Delete failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+        return resp.json()
+
     def branch_database(
         self,
         tenant_id: str,
@@ -216,17 +228,20 @@ class MnemonClient:
         target_lsn: Optional[str] = None,
         engine: str = "postgres",
     ) -> Dict[str, Any]:
-        """Create an block-level Copy-on-Write (CoW) database branch in , with optional PII masking."""
+        """Create a block-level Copy-on-Write (CoW) database branch. Branch-creation latency: Not measured (measured per request on your workload); no fixed figure published. Billable: credit-metered per request."""
         if engine.lower() != "postgres":
             raise NotImplementedError("The Mnemon branch API currently supports PostgreSQL only.")
         if mask_pii:
             raise NotImplementedError("The configured branch API does not support PII masking yet.")
-        # Supported route is the control-plane project branch endpoint
-        # (POST /v1/projects/{id}/branches {name,parent_branch,target_lsn});
-        # the legacy engine /v1/tenants/branch action is not the CP contract.
+        # Tenant route (mirrors the TypeScript SDK + MCP): create_database()
+        # provisions an engine tenant, not a control-plane project, so the
+        # tenant-branched route is the one that accepts its IDs. The CP
+        # project route 404s for engine tenants ("project not found").
         payload: Dict[str, Any] = {
-            "name": new_branch,
+            "tenant_id": tenant_id,
+            "new_branch": new_branch,
             "parent_branch": parent_branch,
+            "engine": engine.lower(),
         }
         if target_lsn:
             if isinstance(target_lsn, str) and "/" in target_lsn:
@@ -235,9 +250,9 @@ class MnemonClient:
             else:
                 payload["target_lsn"] = int(target_lsn, 0) if isinstance(target_lsn, str) else int(target_lsn)
         resp = _session.post(
-            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches",
+            f"{self.api_url}/v1/tenants/branch",
             json=payload,
-            headers=self._headers(),
+            headers=self._idem_headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
@@ -270,11 +285,11 @@ class MnemonClient:
         branch_id: str,
         parent_branch: str = "main",
     ) -> Dict[str, Any]:
-        """Fast-forward merge schema migrations from a branch back to parent trunk in ."""
+        """Fast-forward merge schema migrations from a branch back to parent trunk. Warning: not implemented in this client (raises NotImplementedError; use promote_branch). Billable if/when available: credit-metered per request."""
         raise NotImplementedError("The configured Mnemon API exposes branch promotion, but not branch merge.")
 
     def schema_diff(self, tenant_id: str, branch_id: str, parent_branch: str = "main") -> Dict[str, Any]:
-        """Calculate schema diff and generate migration DDL between a branch and its parent."""
+        """Calculate schema diff and generate migration DDL between a branch and its parent. Warning: endpoint returns 501/not implemented per API_REFERENCE."""
         if parent_branch != "main":
             raise NotImplementedError("The configured branch diff API compares against main only.")
         resp = _session.post(
@@ -288,7 +303,7 @@ class MnemonClient:
         return resp.json()
 
     def reset_branch(self, tenant_id: str, branch_id: str) -> Dict[str, Any]:
-        """One-click branch reset back to parent branch state ()."""
+        """Reset a branch back to its parent branch state. Warning: destructive — unmerged modifications are discarded. Reset latency: Not measured (measured per request on your workload); no fixed figure published. Billable: credit-metered per request."""
         resp = _session.post(
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/reset",
             json={},
@@ -302,7 +317,7 @@ class MnemonClient:
     def time_travel(
         self, tenant_id: str, new_branch: str, target_time: str, parent_branch: str = "main"
     ) -> Dict[str, Any]:
-        """Continuous Point-in-Time Recovery: spawn a new branch from a historical timestamp via Lethe WAL replay."""
+        """Spawn a new branch from a historical timestamp via Lethe WAL replay (point-in-time recovery). Warning: time-travel branch-creation endpoint returns 501/not implemented per API_REFERENCE. Billable if/when available: credit-metered per request."""
         if parent_branch != "main":
             raise NotImplementedError("The configured point-in-time API creates branches from main only.")
         payload = {"branch_name": new_branch, "target_time": target_time}
@@ -355,7 +370,10 @@ class MnemonClient:
         resp = _session.get(url, params=params, headers=self._headers(), timeout=self._t(30))
         if not resp.ok:
             raise MnemonException(f"PostgREST query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise MnemonException(f"PostgREST query returned non-JSON response: {resp.text[:200]}", status_code=resp.status_code, response_body=resp.text) from e
 
     def rest_insert(self, tenant_id: str, table: str, payload: Any) -> Any:
         """Insert rows via managed PostgREST RESTful Data API engine."""
@@ -364,7 +382,10 @@ class MnemonClient:
         resp = _session.post(url, json=payload, headers=headers, timeout=self._t(30))
         if not resp.ok:
             raise MnemonException(f"PostgREST insert failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise MnemonException(f"PostgREST insert returned non-JSON response: {resp.text[:200]}", status_code=resp.status_code, response_body=resp.text) from e
 
     def query(self, tenant_id: str, sql: str, as_of_lsn: Optional[str] = None) -> QueryResult:
         """Execute SQL against one project. Historical queries need an explicit PITR branch."""
@@ -393,7 +414,7 @@ class MnemonClient:
 
     def freeze(self, tenant_id: str) -> bool:
         """Manually freeze a tenant to idle state via Cgroups v2."""
-        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/freeze", headers=self._idem_headers(), timeout=self._t(10))
+        resp = _session.post(f"{self.api_url}/v1/tenants/freeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
         if not resp.ok:
             self._raise_http_error("Freeze failed", resp)
         return True
@@ -420,13 +441,13 @@ class MnemonClient:
 
     def resume(self, tenant_id: str) -> float:
         """Unfreeze a tenant in pure silicon wakeup. Returns wake duration in ms."""
-        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/unfreeze", headers=self._idem_headers(), timeout=self._t(10))
+        resp = _session.post(f"{self.api_url}/v1/tenants/unfreeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
         if not resp.ok:
             raise MnemonException(f"Resume failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
         return resp.json().get("duration_ms", 0.0)
 
     def promote_branch(self, tenant_id: str, branch_id: str) -> Dict[str, Any]:
-        """Promote a preview branch to the primary production root with zero downtime."""
+        """Promote a preview branch to the primary production root with zero downtime. Warning: destructive — supersedes the previous primary branch. Billable: credit-metered per request."""
         resp = _session.post(
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/promote",
             headers=self._headers(),
@@ -438,13 +459,15 @@ class MnemonClient:
 
     def get_pooler(self, tenant_id: str) -> Dict[str, Any]:
         """Inspect PgBouncer connection pooler state and mode."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler", headers=self._headers(), timeout=self._t(10))
+        resp = _session.get(f"{self.api_url}/v1/tenants/pooler", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(10))
+        if not resp.ok:
+            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
             raise MnemonException(f"Failed to get pooler: {resp.text}", status_code=resp.status_code, response_body=resp.text)
         return resp.json()
 
     def configure_pooler(self, tenant_id: str, pool_mode: str = "transaction", max_pool_size: int = 10) -> Dict[str, Any]:
-        """Dynamically tune PgBouncer connection pooler parameters."""
+        """Tune PgBouncer connection pooler parameters. Warning: POST pooler update returns 501 (operator reload); use get_pooler() to inspect status."""
         payload = {"pool_mode": pool_mode, "max_pool_size": max_pool_size}
         resp = _session.post(
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler",
@@ -466,7 +489,9 @@ class MnemonClient:
 
     def list_extensions(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List available and enabled PostgreSQL extensions (vector, pg_search, postgis)."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions", headers=self._headers(), timeout=self._t(10))
+        resp = _session.get(f"{self.api_url}/v1/tenants/extensions", params={"tenant": tenant_id}, headers=self._headers(), timeout=self._t(10))
+        if not resp.ok:
+            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
             raise MnemonException(f"Failed to list extensions: {resp.text}", status_code=resp.status_code, response_body=resp.text)
         data = resp.json()
@@ -487,7 +512,9 @@ class MnemonClient:
 
     def get_slow_queries(self, tenant_id: str) -> List[Dict[str, Any]]:
         """Fetch slow query execution diagnostics and cache hit rates."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/slow", headers=self._headers(), timeout=self._t(15))
+        resp = _session.get(f"{self.api_url}/v1/tenants/queries/slow", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(15))
+        if not resp.ok:
+            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/slow", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
             raise MnemonException(f"Failed to get slow queries: {resp.text}", status_code=resp.status_code, response_body=resp.text)
         data = resp.json()
@@ -928,6 +955,23 @@ class MnemonClient:
             raise MnemonException(f"Mongo query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
         return resp.json()
 
+    def _ensure_qdrant_collection(self, tenant_id: str, collection: str, vector_size: int) -> None:
+        """Create the Qdrant collection if missing (409/already-exists and transport errors are ignored; the points call reports real errors)."""
+        try:
+            _session.post(
+                f"{self.api_url}/v1/qdrant/tenants/proxy",
+                json={
+                    "tenant_id": tenant_id,
+                    "method": "PUT",
+                    "path": f"/collections/{quote(collection, safe='')}",
+                    "body": {"vectors": {"size": max(1, int(vector_size)), "distance": "Cosine"}},
+                },
+                headers=self._headers(),
+                timeout=self._t(15),
+            )
+        except requests.RequestException:
+            pass
+
     def vector_search(
         self,
         tenant_id: str,
@@ -947,6 +991,7 @@ class MnemonClient:
             )
         except requests.RequestException:
             pass  # already provisioned or unreachable; the proxy call reports real errors
+        self._ensure_qdrant_collection(tenant_id, collection, len(vector) if vector else 3)
         body: Dict[str, Any] = {
             "vector": vector,
             "limit": limit,
@@ -985,6 +1030,13 @@ class MnemonClient:
             )
         except requests.RequestException:
             pass
+        _vsize = 3
+        try:
+            _first_vec = (points[0].get("vector") if points and isinstance(points[0], dict) else None)
+            if _first_vec: _vsize = len(_first_vec)
+        except Exception:
+            pass
+        self._ensure_qdrant_collection(tenant_id, collection, _vsize)
         resp = _session.post(
             f"{self.api_url}/v1/qdrant/tenants/proxy",
             json={

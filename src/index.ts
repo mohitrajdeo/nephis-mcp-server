@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Thanaton Model Context Protocol (MCP) Server
- * MicroVM Sandboxes and Execution Fabric for AI Coding Agents. No latency is published by this server.
+ * Copy-deployment sandboxes and execution fabric for AI coding agents (design-partner preview). No latency is published by this server.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -84,8 +84,12 @@ async function getEschatonApiKey(): Promise<string> {
 }
 
 function requireEschatonKeyScope(apiKey: string): string {
-  if (!apiKey.startsWith("esk_") && !apiKey.startsWith("nephis_") && !apiKey.startsWith("mrd_live_")) {
-    throw new Error("The configured API key is not scoped for Eschaton. Set ESCHATON_API_KEY or a scoped NEPHIS_API_KEY.");
+  // The gateway is the authority on key validity/scope (it returns 401 for
+  // unknown keys). A local prefix allowlist here rejected gateway-valid keys
+  // (e.g. the seeded master tenant key) before any request was made, making
+  // every eschaton_* tool unusable for those callers. Only require non-empty.
+  if (!apiKey) {
+    throw new Error("Set ESCHATON_API_KEY or NEPHIS_API_KEY to use Eschaton tools.");
   }
   return apiKey;
 }
@@ -524,6 +528,7 @@ const ENABLED_TOOLS = new Set<string>([
   "mnemon_vector_search",
   "mnemon_vector_upsert",
   "mnemon_create_tenant",
+  "mnemon_delete_tenant",
   "mnemon_manage_extensions",
   "mnemon_reconcile_schema",
   "mnemon_create_snapshot",
@@ -599,13 +604,13 @@ const TOOLS: Tool[] = [
   {
     name: "thanaton_exec_command",
     description:
-      "Execute an arbitrary shell command (bash, sh) inside an isolated, hardware-virtualized MicroVM sandbox. Returns stdout, stderr, exit code, and execution latency.",
+      "Execute an arbitrary shell command (bash, sh) inside an isolated sandbox (copy deployment; design-partner preview). Returns stdout, stderr, exit code, and any execution latency reported by the provider. Billed per the live rate card.",
     inputSchema: {
       type: "object",
       properties: {
         command: {
           type: "string",
-          description: "The shell command to execute inside the MicroVM (e.g., 'python3 -c \"print(2+2)\"', 'npm test', 'git status')",
+          description: "The shell command to execute inside the sandbox (e.g., 'python3 -c \"print(2+2)\"', 'npm test', 'git status')",
         },
         sandbox_id: {
           type: "string",
@@ -622,7 +627,7 @@ const TOOLS: Tool[] = [
   {
     name: "thanaton_run_code",
     description:
-      "Directly run a standalone, single-file code snippet in an ephemeral, stateless microVM sandbox (automatically destroyed after execution). For stateful multi-step terminal interactions, filesystem persistence, or long-running processes, use 'thanaton_spawn_sandbox' followed by 'thanaton_exec_command' passing the 'sandbox_id'.",
+      "Directly run a standalone, single-file code snippet in an ephemeral, stateless sandbox (copy deployment; design-partner preview; automatically destroyed after execution; billed per the live rate card). For stateful multi-step terminal interactions, filesystem persistence, or long-running processes, use 'thanaton_spawn_sandbox' followed by 'thanaton_exec_command' passing the 'sandbox_id'.",
     inputSchema: {
       type: "object",
       properties: {
@@ -646,7 +651,7 @@ const TOOLS: Tool[] = [
   {
     name: "thanaton_spawn_sandbox",
     description:
-      "Provision a new hardware-isolated KVM MicroVM or Silicon isolate. Supports scale-to-zero, memory snapshots, and optional embedded PostgreSQL database.",
+      "Provision a new isolated sandbox (copy deployment; design-partner preview). Supports scale-to-zero stasis (0 CR per the live rate card), memory snapshots, and an optional embedded PostgreSQL database. Billed per the live rate card — confirm charges before provisioning.",
     inputSchema: {
       type: "object",
       properties: {
@@ -668,7 +673,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_list_sandboxes",
-    description: "List all active, sleeping, and managed MicroVM sandboxes across the current tenant.",
+    description: "List all active, sleeping, and managed sandboxes across the current tenant.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -677,7 +682,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_wake_sandbox",
-    description: "Request wake of a sleeping/hibernated MicroVM from its memory snapshot. Any latency reported comes from the provider.",
+    description: "Request wake of a sleeping/hibernated sandbox from its memory snapshot. Any latency reported comes from the provider; no fixed wake time is published.",
     inputSchema: {
       type: "object",
       properties: {
@@ -691,7 +696,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_sleep_sandbox",
-    description: "Scale a MicroVM to zero (hibernates RAM to NVMe snapshot, consumption, $0 cost).",
+    description: "Scale a sandbox to zero (hibernates RAM to snapshot; stasis is 0 CR per the live rate card).",
     inputSchema: {
       type: "object",
       properties: {
@@ -705,7 +710,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_destroy_sandbox",
-    description: "Terminate processes, tear down TAP network interface, cgroups, and reclaim all sandbox resources.",
+    description: "Terminate processes, tear down TAP network interface, cgroups, and reclaim all sandbox resources. Destructive: the sandbox is removed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -735,7 +740,7 @@ const TOOLS: Tool[] = [
         name: { type: "string", description: "Project name" },
         slug: { type: "string", description: "Optional custom project slug" },
         runtime: { type: "string", enum: ["nodejs", "python", "go", "rust", "docker"], description: "Application runtime (default: nodejs)" },
-        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution isolation mode: 'sandbox' (unprivileged cgroup sandbox, 10 credits) or 'vm' (hardware Firecracker KVM microVM, 100 credits)" },
+        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution isolation mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card)" },
         app_port: { type: "number", description: "Internal HTTP listening port (default: 3000)" },
       },
       required: ["name"],
@@ -789,7 +794,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_deploy_code",
-    description: "Deploy code directly to a Thanaton project or application slot. Automatically boots the workload and routes public domain traffic to it.",
+    description: "Deploy code directly to a Thanaton project or application slot. Starts the workload (copy deployment; design-partner preview) and routes public domain traffic to it. Billed per the live rate card (full project deploy: 25 CR); confirm before deploying.",
     inputSchema: {
       type: "object",
       properties: {
@@ -806,11 +811,11 @@ const TOOLS: Tool[] = [
           description: "Linked Mnemon DB or git branch for zero-copy staging isolation",
         },
         bundle_tar_b64: { type: "string", description: "Base64 encoded tarball of code" },
-        image: { type: "string", description: "Base OCI/MicroVM image to use" },
+        image: { type: "string", description: "Base OCI/sandbox image to use" },
         code: { type: "string", description: "Source code of the application entrypoint (e.g. FastAPI, Flask, Express, or Next.js code)" },
         filename: { type: "string", description: "Entrypoint filename (default: app.py for python, server.js for nodejs)" },
         runtime: { type: "string", enum: ["python", "nodejs"], description: "Runtime environment" },
-        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution mode: 'sandbox' (standard) or 'vm' (Firecracker KVM microVM)" },
+        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card)" },
       },
       required: ["project_slug"],
     },
@@ -843,7 +848,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_rollback",
-    description: "Request atomic rollback of production traffic to a previous deployment snapshot.",
+    description: "Request rollback of production traffic to a previous deployment snapshot. Destructive: production traffic moves to the previous deployment.",
     inputSchema: {
       type: "object",
       properties: {
@@ -856,7 +861,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_promote",
-    description: "Promote staging preview deployment snapshot to 100% production traffic via atomic cutover.",
+    description: "Promote staging preview deployment snapshot to production traffic. Destructive: production traffic moves to the staging preview deployment.",
     inputSchema: {
       type: "object",
       properties: {
@@ -938,7 +943,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_sandbox_telemetry",
-    description: "Fetch real-time hardware telemetry for a Thanaton microVM sandbox (CPU utilization %, RSS memory MB, boot timings, network rx/tx, disk I/O).",
+    description: "Fetch real-time telemetry for a Thanaton sandbox (CPU utilization %, RSS memory MB, provider-reported timings, network rx/tx, disk I/O).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1038,6 +1043,17 @@ const TOOLS: Tool[] = [
         memory_mb: { type: "number", description: "Memory limit in MB (default: 512)" },
         vcpus: { type: "number", description: "vCPU quota (default: 2)" },
         port: { type: "number", description: "Custom port (0 = auto)" },
+      },
+      required: ["tenant_id"],
+    },
+  },
+  {
+    name: "mnemon_delete_tenant",
+    description: "Delete a provisioned serverless database tenant and release its resources.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string", description: "Database tenant identifier to delete" },
       },
       required: ["tenant_id"],
     },
@@ -1253,7 +1269,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_manage_extensions",
-    description: "Manage 1-click PostgreSQL extensions (vector, pg_search, postgis, uuid-ossp).",
+    description: "Manage PostgreSQL extensions (vector, pg_search, postgis, uuid-ossp).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1402,7 +1418,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_import_database",
-    description: "Initiate  1-click database migration/import from Neon, Supabase, or AWS RDS.",
+    description: "Initiate a database migration/import from Neon, Supabase, or AWS RDS.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1486,11 +1502,11 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_get_volumes",
-    description: "List persistent ext4 sparse volumes attached to a microVM sandbox for SQLite, PocketBase, or local file storage with scale-to-zero persistence.",
+    description: "List persistent ext4 sparse volumes attached to a sandbox for SQLite, PocketBase, or local file storage, with scale-to-zero persistence (stasis is 0 CR per the live rate card).",
     inputSchema: {
       type: "object",
       properties: {
-        sandbox_id: { type: "string", description: "MicroVM sandbox ID (default: sbx-default)" },
+        sandbox_id: { type: "string", description: "Sandbox ID (default: sbx-default)" },
       },
     },
   },
@@ -1500,8 +1516,8 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        sandbox_id: { type: "string", description: "MicroVM sandbox ID" },
-        mount_path: { type: "string", description: "Target mount path inside microVM (default: /data)" },
+        sandbox_id: { type: "string", description: "Sandbox ID" },
+        mount_path: { type: "string", description: "Target mount path inside the sandbox (default: /data)" },
         size_gb: { type: "number", description: "Virtual volume size in gigabytes (default: 10)" },
       },
       required: ["sandbox_id"],
@@ -1522,11 +1538,11 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_inject_secrets",
-    description: " environment variable and secret injection via Firecracker MMDS in <50Âµs without rebuilding the SquashFS rootfs.",
+    description: "Environment variable and secret injection for a sandbox without rebuilding the rootfs. Injection timing is reported only if measured by the provider; no fixed timing is published.",
     inputSchema: {
       type: "object",
       properties: {
-        sandbox_id: { type: "string", description: "MicroVM sandbox ID" },
+        sandbox_id: { type: "string", description: "Sandbox ID" },
         secrets: {
           type: "object",
           description: "Key-value map of secrets and environment variables to inject",
@@ -1564,7 +1580,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_preflight_check",
-    description: "In-memory AST syntax and hazard detection (<50Âµs): Detects infinite loops, fork bombs, and banned syscalls before microVM dispatch.",
+    description: "In-memory AST syntax and hazard detection: detects infinite loops, fork bombs, and banned syscalls before sandbox dispatch. Detection latency: Not measured / not published.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1613,7 +1629,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_fast_batch",
-    description: "Parallel early-exit batch matrix execution: Runs test matrices across submissions concurrently with sub-millisecond short-circuiting on failure.",
+    description: "Parallel early-exit batch matrix execution: runs test matrices across submissions concurrently and stops remaining submissions on failure. Timing is reported only if measured by the provider.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1649,7 +1665,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_pty_info",
-    description: "Get real-time bidirectional WebSocket PTY terminal gateway connection details for an attached interactive microVM shell.",
+    description: "Get real-time bidirectional WebSocket PTY terminal gateway connection details for an attached interactive sandbox shell.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1665,7 +1681,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         sandbox_id: { type: "string", description: "Target sandbox ID" },
-        guest_port: { type: "number", description: "Internal port inside microVM (e.g. 5432, 8080)" },
+        guest_port: { type: "number", description: "Internal port inside the sandbox (e.g. 5432, 8080)" },
         protocol: { type: "string", enum: ["tcp"], default: "tcp", description: "Layer 4 transport protocol" },
         service_name: { type: "string", default: "custom", description: "Descriptive service name (e.g. postgres, grpc)" },
       },
@@ -1674,7 +1690,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_list_ports",
-    description: "List all active Layer 4 TCP port forwardings for a specific microVM sandbox.",
+    description: "List all active Layer 4 TCP port forwardings for a specific sandbox.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1697,7 +1713,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_speculate_race",
-    description: "Execute multi-candidate speculative branch racing: runs N candidate code patches in parallel ephemeral microVMs, commits the fastest passing candidate, and instantly reaps losers.",
+    description: "Execute multi-candidate speculative branch racing: runs N candidate code patches in parallel ephemeral sandboxes, commits the fastest passing candidate, and reaps losers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2055,7 +2071,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_execute_routed",
-    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton microVM; DBMS work with db_backend=mnemon runs against a real Mnemon database.",
+    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton sandbox; DBMS work with db_backend=mnemon runs against a real Mnemon database.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2171,7 +2187,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_reset_workspace",
-    description: "Reset a Thanaton project's workspace to a clean state.",
+    description: "Reset a Thanaton project's workspace to a clean state. Destructive: existing workspace contents are cleared.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3365,6 +3381,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "thanaton_get_logs": {
         const a = (args || {}) as any;
         const slug = String(a.project_slug || a.project_id || "");
+        if (!slug) {
+          return { content: [{ type: "text", text: "Error: 'project_slug' (or 'project_id') is required." }], isError: true };
+        }
         const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/logs`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
@@ -3372,6 +3391,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "thanaton_manage_env": {
         const a = (args || {}) as any;
         const project_id = String(a.project_id || "");
+        if (!project_id) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
         const action = String(a.action || "list");
         if (action === "list") {
           const res = await callThanatonApi(`/api/v1/projects/env?project_id=${encodeURIComponent(project_id)}`);
@@ -3655,6 +3677,31 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               body: JSON.stringify({ tenant_id, engine, memory_mb, vcpus, port }),
             });
           }
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        } catch (apiErr: any) {
+          if (isHttpApiError(apiErr)) {
+            return {
+              content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
+              isError: true,
+            };
+          }
+          throw apiErr;
+        }
+      }
+
+      case "mnemon_delete_tenant": {
+        const a = (args || {}) as any;
+        const tenant_id = String(a.tenant_id || "").trim();
+        if (!tenant_id) {
+          return {
+            content: [{ type: "text", text: "Error: 'tenant_id' argument is required." }],
+            isError: true,
+          };
+        }
+        try {
+          const res = await callMnemonApi(`/v1/tenants/${encodeURIComponent(tenant_id)}`, {
+            method: "DELETE",
+          });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           if (isHttpApiError(apiErr)) {
@@ -4049,6 +4096,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // MySQL must not fall through to the Postgres /v1/tenants/sql route:
           // when a control-plane project ID is available use the MySQL query route.
           const projectId = String(a.project_id || (tenant_id.startsWith("mn_prj_") ? tenant_id : "")).trim();
+          if (name === "mnemon_mysql_query" && !projectId) {
+            return {
+              content: [{ type: "text", text: "Error: mnemon_mysql_query requires a control-plane project_id (or an mn_prj_ tenant_id); there is no tenant-scoped MySQL query route, refusing to fall through to the Postgres route." }],
+              isError: true,
+            };
+          }
           const res = name === "mnemon_mysql_query" && projectId
             ? await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mysql/query`, {
                 method: "POST",
@@ -5230,7 +5283,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const a = (args || {}) as any;
         const database = String(a.database || "sqlite");
         let sourceCode = String(a.source_code || "");
-        if (database === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ")) {
+        if (database === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ") && !sourceCode.includes("print(")) {
           sourceCode = `import sqlite3\nconn = sqlite3.connect('app.db')\nquery = ${JSON.stringify(sourceCode)}\nfor row in conn.execute(query):\n    print('|'.join(str(c) for c in row))\n`;
         }
         const payload = {
@@ -5331,12 +5384,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "thanaton_slot_metrics": {
         const slug = String((args as any)?.slug || "");
+        if (!slug) {
+          return { content: [{ type: "text", text: "Error: 'slug' is required." }], isError: true };
+        }
         const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/metrics`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "thanaton_reset_workspace": {
         const slug = String((args as any)?.slug || "");
+        if (!slug) {
+          return { content: [{ type: "text", text: "Error: 'slug' is required." }], isError: true };
+        }
         const res = await callThanatonApi(`/api/v1/projects/${encodeURIComponent(slug)}/reset-workspace`, {
           method: "POST",
         });
@@ -5632,7 +5691,7 @@ async function main() {
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[Thanaton MCP] MicroVM server started on stdio transport.");
+  console.error("[Thanaton MCP] Server started on stdio transport.");
 
   // Resolve tenant identity in the background so stdio initialize/tools/list never block on upstream latency.
   // Store the underlying promise (no race wrapper): tools/call awaits it via

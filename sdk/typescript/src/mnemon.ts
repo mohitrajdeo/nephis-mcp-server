@@ -3,12 +3,12 @@
  *
  * Provides native bindings for:
  *  - Zero-Copy XFS Reflink Branching
- *  - One-Click Schema Diff & Branch Reset ()
+ *  - Schema Diff (501/not implemented per API_REFERENCE) & Branch Reset
  *  - Continuous Point-in-Time Recovery (PITR) via Lethe WAL Replay
  *  - ParadeDB BM25 & PostgreSQL tsvector Full-Text Search
  *  - Managed PostgREST RESTful Data API Engine (/rest/v1/...)
  *  - Branching S3-Compatible Copy-on-Write Object Storage (/storage/v1/...)
- *  - Scale-to-Zero ( transparent hardware wakeup)
+ *  - Scale-to-Zero (wakeup latency: Not measured; no fixed figure published)
  */
 
 declare const process: any;
@@ -88,6 +88,15 @@ export class MnemonError extends Error {
   }
 }
 
+/**
+ * Two ID spaces share this client (historical naming kept for compatibility):
+ * - Engine tenant IDs (from createDatabase) work with /v1/tenants/* methods
+ *   (query, branchDatabase, freeze, getPooler, listExtensions, ...).
+ * - Control-plane project IDs (mn_prj_..., from POST /v1/projects) are required
+ *   by methods routing to /v1/projects/* (listTables, getScaling, snapshots,
+ *   promoteBranch, ...). Their first parameter is named `tenantId` in those
+ *   methods but must be a project ID; passing an engine tenant ID there 404s.
+ */
 export class MnemonClient {
   private apiUrl: string;
   private apiKey?: string;
@@ -263,6 +272,10 @@ export class MnemonClient {
     return res;
   }
 
+  async deleteDatabase(tenantId: string): Promise<any> {
+    return this.request("DELETE", `/v1/tenants/${encodeURIComponent(tenantId)}`);
+  }
+
   async branchDatabase(
     tenantId: string,
     newBranch: string,
@@ -301,6 +314,10 @@ export class MnemonClient {
     });
   }
 
+  /**
+   * Calculate schema diff and generate migration DDL between a branch and its parent.
+   * Warning: endpoint returns 501/not implemented per API_REFERENCE.
+   */
   async schemaDiff(
     tenantId: string,
     branchId: string,
@@ -315,6 +332,10 @@ export class MnemonClient {
     });
   }
 
+  /**
+   * Reset a branch back to its parent branch state.
+   * Warning: destructive — unmerged modifications are discarded. Billable: credit-metered per request. Reset latency: Not measured; no fixed figure published.
+   */
   async resetBranch(
     tenantId: string,
     branchId: string
@@ -324,6 +345,10 @@ export class MnemonClient {
     });
   }
 
+  /**
+   * Spawn a new branch from a historical timestamp via Lethe WAL replay (point-in-time recovery).
+   * Warning: time-travel branch-creation endpoint returns 501/not implemented per API_REFERENCE.
+   */
   async timeTravel(
     tenantId: string,
     newBranch: string,
@@ -482,6 +507,10 @@ export class MnemonClient {
     }
   }
 
+  /**
+   * Tune PgBouncer connection pooler parameters.
+   * Warning: POST pooler update returns 501 (operator reload); use getPooler() to inspect status.
+   */
   async configurePooler(
     tenantId: string,
     options: { poolMode?: string; defaultPoolSize?: number; maxClientConns?: number } = {}
@@ -701,7 +730,7 @@ export class MnemonClient {
 
   /**
    * Execute an atomic Redis command (GET, SET, INCR, HSET, EXPIRE) via Unix socket or TCP bridge.
-   * Runs in (20 microseconds) for microsecond token bucket rate limiting.
+   * Latency: Not measured (measured per request on your workload); no fixed figure published.
    */
   async redisCommand(
     tenantId: string,
@@ -743,7 +772,7 @@ export class MnemonClient {
 
   /**
    * Execute SIMD-accelerated HNSW vector similarity search on Qdrant with optional scalar/binary quantization.
-   * Delivers sub-millisecond nearest neighbor search over high-dimensional embeddings.
+   * Vector search latency: Not measured (measured per request on your workload); no fixed figure published.
    */
   async vectorSearch(
     tenantId: string,

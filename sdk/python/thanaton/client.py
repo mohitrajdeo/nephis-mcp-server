@@ -100,7 +100,7 @@ class SandboxManager:
 
 
 class VolumeManager:
-    """Manages persistent ext4 NVMe block volumes for microVMs (SQLite & PocketBase)."""
+    """Manages persistent ext4 NVMe block volumes for sandboxes (SQLite & PocketBase)."""
 
     def __init__(self, client: "Client"):
         self._client = client
@@ -130,13 +130,13 @@ class VolumeManager:
 
 
 class SecretsManager:
-    """Manages environment variable injection via Firecracker MMDS."""
+    """Manages environment variable injection for a sandbox."""
 
     def __init__(self, client: "Client"):
         self._client = client
 
     def inject(self, sandbox_id: str, secrets: Dict[str, str]) -> Dict[str, Any]:
-        """Stream secrets directly to Firecracker MMDS in with rebuild latency."""
+        """Stream secrets to the sandbox; injection timing is reported by the provider if measured."""
         payload = {"sandbox_id": sandbox_id, "secrets": secrets}
         return self._client._request("POST", "/api/v1/sandboxes/secrets/inject", body=payload)
 
@@ -228,7 +228,7 @@ class ProjectManager:
         return self._client._request("GET", f"/api/v1/analytics/overview?project_id={project_id}")
 
     def get_telemetry(self, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
-        """Fetch real-time hardware telemetry for a Thanaton microVM sandbox (CPU, RSS, network rx/tx, disk I/O)."""
+        """Fetch real-time telemetry for a Thanaton sandbox (CPU, RSS, network rx/tx, disk I/O)."""
         query = f"?sandbox_id={sandbox_id}" if sandbox_id else ""
         return self._client._request("GET", f"/api/v1/user/sandboxes/telemetry{query}")
 
@@ -237,7 +237,7 @@ class ProjectManager:
         return self._client._request("GET", "/api/v1/admin/metrics/live")
 
     def rollback(self, project_id: str, deployment_id: Optional[str] = None, atomic: bool = True) -> Dict[str, Any]:
-        """Roll back production traffic. Defaults to atomic sub-millisecond rollback."""
+        """Roll back production traffic (atomic rollback on request; destructive: production traffic moves to the previous deployment)."""
         if atomic:
             return self.rollback_atomic(project_id, target_deployment_id=deployment_id)
         payload = {"project_id": project_id, "deployment_id": deployment_id or ""}
@@ -540,7 +540,9 @@ class Client:
         # secret is configured/supplied. Tenant-callable routes gated only in
         # the MCP allowlist remain callable and surface real server errors.
         _path_only = path.split("?")[0]
-        _always_blocked = any(_path_only == p or _path_only.startswith(p + "/") for p in ("/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe", "/v1/sandboxes/wal/rewind"))
+        # /v1/sandboxes/wal/rewind is a real tenant-callable Thanaton CP route
+        # (server.go handleSandboxWALRewind), so it is NOT blocked here.
+        _always_blocked = any(_path_only == p or _path_only.startswith(p + "/") for p in ("/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe"))
         _is_admin_path = _path_only.startswith(("/api/v1/admin/", "/api/v1/metrics/fleet/")) or _path_only in ("/v1/admin/queries/kill", "/v1/admin/branches/reap")
         _has_admin = bool(getattr(self, "admin_secret", None)) or bool((headers or {}).get("X-Admin-Secret")) or bool((headers or {}).get("X-Admin-Key"))
         if _always_blocked or (_is_admin_path and not _has_admin):
@@ -703,8 +705,8 @@ class Client:
         strategy: str = "FASTEST_PASSING",
         timeout_ms: int = 15000,
     ) -> Dict[str, Any]:
-        """Execute parallel multi-candidate speculative branch race across ephemeral microVMs.
-        The fastest passing candidate wins and commits; losing candidate branches are instantly reaped."""
+        """Execute parallel multi-candidate speculative branch race across ephemeral sandboxes.
+        The fastest passing candidate wins and commits; losing candidate branches are reaped."""
         payload = {
             "problem_id": problem_id,
             "strategy": strategy,
@@ -735,8 +737,9 @@ class Client:
         with_db: bool = False,
         **kwargs
     ) -> Sandbox:
-        """Seamlessly transitions execution from an in-memory Tier 0 session to a hardware-isolated Thanaton MicroVM,
-        re-hydrating preserved session state (variables, memory) inside the new sandbox."""
+        """Transitions execution from an in-memory Tier 0 session to an isolated Thanaton sandbox
+        (copy deployment; design-partner preview), re-hydrating preserved session state
+        (variables, memory) inside the new sandbox."""
         sbx = self.sandboxes.create(runtime=runtime, memory_mb=memory_mb, with_db=with_db, **kwargs)
 
         # Extract state from dict, EscalationRequiredException, or Session-like object
@@ -757,7 +760,7 @@ class Client:
     @staticmethod
     def _generate_state_hydration_code(state: Dict[str, Any]) -> str:
         """Serializes session state dictionary into executable guest Python definitions."""
-        lines = ["# Re-hydrated Tier 0 State from Aletheia/Eschaton Session"]
+        lines = ["# Re-hydrated Tier 0 State from Eschaton Session"]
         for k, v in state.items():
             if not k.isidentifier():
                 continue
@@ -779,8 +782,8 @@ class Client:
         strategy: str = "FASTEST_PASSING",
         auto_hot_swap: bool = False,
     ) -> Dict[str, Any]:
-        """Physical-State MCTS: Evaluates candidate code patches across parallel hardware microVMs
-        and CoW database branches in sub-seconds."""
+        """Physical-State MCTS: evaluates candidate code patches across parallel sandboxes
+        and CoW database branches; any timing is reported by the provider if measured."""
         normalized_candidates = []
         for i, c in enumerate(candidates):
             if isinstance(c, str):
@@ -817,7 +820,7 @@ class Client:
     ) -> Dict[str, Any]:
         """Avenue 1: CI/CD Integration Test Accelerator v2.0
         Computes AST syntax delta impact slicing, quarantines flaky races under Kronos clock dilation,
-        and restores pre-warmed COW microVM database testbeds."""
+        and restores pre-warmed COW sandbox database testbeds."""
         payload = {
             "changed_symbols": changed_symbols or ["service.DBConnect"],
             "test_suite_size": test_suite_size,
@@ -866,7 +869,7 @@ class Client:
         sandboxes_count: int = 120,
         subcore_quota_milli: int = 100
     ) -> Dict[str, Any]:
-        """Avenue 4: High-Performance Serverless MicroVM Runner v2.0
+        """Avenue 4: Serverless sandbox runner (design-partner preview)
         Restores guest memory from SABRE warm-pool superpages, enforces µSlice sub-core pacing
         across 120 co-located sandboxes, and streams analytical blocks via raw NVMe direct-I/O."""
         payload = {
@@ -896,25 +899,25 @@ class Client:
 
     def catalyzer_fork(self, template_id: str = "tpl-python-3.12", sandbox_count: int = 120) -> Dict[str, Any]:
         """P0 Thanaton: Catalyzer Physical Frame Sharing (SOSP '24).
-        Deduplicates immutable physical memory pages across microVM sandboxes for 119x memory boost."""
+        Deduplicates immutable physical memory pages across sandboxes (memory-sharing benefit: Not measured / not published)."""
         payload = {"template_id": template_id, "sandbox_count": sandbox_count}
         raise NotImplementedError("frontier/catalyzer/fork endpoint is not implemented by the control plane")
 
     def ktls_sockmap_handover(self, conn_id: str = "sockmap-live-tls-01", target_gen: str = "gen-v2") -> Dict[str, Any]:
         """P0 Acheron: In-Kernel kTLS + eBPF SockMap Splicing (NSDI '25 / USENIX ATC '25).
-        Migrates active TLS 1.3 TCP streams inside kernel with 0 dropped packets and 0 TLS renegotiation."""
+        Migrates active TLS 1.3 TCP streams inside kernel; dropped packets / TLS renegotiation: Not measured (no fixed figure published)."""
         payload = {"conn_id": conn_id, "target_gen": target_gen}
         raise NotImplementedError("frontier/ktls/handover endpoint is not implemented by the control plane")
 
     def deltabranch_fork(self, tenant_id: str = "tenant-core-prod", branch_count: int = 20, lsn: int = 5000) -> Dict[str, Any]:
         """P1 Mnemon-DB: B-Tree Delta Trails & Warm Buffer Pool Grafting (VLDB '25 / SIGMOD '24 Neon).
-        Zero-copy database branches graft parent shared buffer pools for forks and 0 disk I/O."""
+        Zero-copy database branches graft parent shared buffer pools for forks; disk I/O: Not measured (no fixed figure published)."""
         payload = {"tenant_id": tenant_id, "branch_count": branch_count, "lsn": lsn}
         raise NotImplementedError("frontier/deltabranch/fork endpoint is not implemented by the control plane")
 
     def rdt_partition_cache(self, sandbox_count: int = 120, arch: str = "auto") -> Dict[str, Any]:
         """P1 Hyperion: NUMA-Aware Intel RDT / ARM MPAM L3 Cache Partitioning (EuroSys '25 Cachier).
-        Guarantees max stall latency by carving dedicated L3 cache ways and memory bandwidth."""
+        Aims to limit stall latency by carving dedicated L3 cache ways and memory bandwidth; stall latency: Not measured (no fixed figure published)."""
         payload = {"sandbox_count": sandbox_count, "arch": arch}
         raise NotImplementedError("frontier/rdt/partition endpoint is not implemented by the control plane")
 
@@ -925,7 +928,7 @@ class Client:
         raise NotImplementedError("frontier/nvme/pushdown endpoint is not implemented by the control plane")
 
     def specfuzz_synthesize(self, vector_count: int = 100000) -> Dict[str, Any]:
-        """P2 Aletheia: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
+        """P2: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
         Synthesizes evolutionary test vectors in < ."""
         payload = {"vector_count": vector_count}
         raise NotImplementedError("frontier/specfuzz/synthesize endpoint is not implemented by the control plane")
@@ -938,22 +941,22 @@ class Client:
 
     def rdma_cluster_commit(self, node_count: int = 100, tx_count: int = 10) -> Dict[str, Any]:
         """P3 atomic Coordinator: RDMA One-Sided Cluster Coordination (OSDI '24 FaRM v3 / FastCommit).
-        Executes distributed two-phase commits across 100 cloud nodes in < 10 microseconds."""
+        Executes distributed two-phase commits across cloud nodes; timing is reported only if measured by the provider."""
         payload = {"node_count": node_count, "tx_count": tx_count}
         raise NotImplementedError("frontier/rdma/commit endpoint is not implemented by the control plane")
 
     def create_snapshot(self, project_id: str, name: Optional[str] = None) -> Dict[str, Any]:
-        """Create a zero-copy NVMe volume snapshot of a microVM project."""
+        """Create a zero-copy NVMe volume snapshot of a sandbox project."""
         payload = {"name": name} if name else {}
         return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots", body=payload)
 
     def list_snapshots(self, project_id: str) -> List[Dict[str, Any]]:
-        """List all volume snapshots for a microVM project."""
+        """List all volume snapshots for a sandbox project."""
         resp = self._request("GET", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots")
         return resp.get("snapshots", [])
 
     def restore_snapshot(self, project_id: str, snapshot_id: str) -> Dict[str, Any]:
-        """Restore a microVM project to a historical volume snapshot."""
+        """Restore a sandbox project to a historical volume snapshot."""
         return self._request("POST", f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/snapshots/{urllib.parse.quote(snapshot_id, safe='')}/restore")
 
     def get_fleet_overview(self) -> Dict[str, Any]:
@@ -1232,7 +1235,7 @@ class Client:
         tenant_id: Optional[str] = None,
         sql: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Route execution across Eschaton, Thanaton MicroVM, or Mnemon based on preflight verdict."""
+        """Route execution across Eschaton, Thanaton sandbox, or Mnemon based on preflight verdict."""
         if self.eschaton is None:
             raise RuntimeError("EschatonClient is unavailable")
         return self.eschaton.execute_routed(
@@ -1264,9 +1267,16 @@ class Client:
         """Fetch tenant resource quotas (GET /api/v1/user/quotas)."""
         return self._request("GET", "/api/v1/user/quotas")
 
-    def get_recent_logs(self) -> Any:
-        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)."""
-        return self._request("GET", "/api/v1/logs/recent")
+    def get_recent_logs(self, project: Optional[str] = None, limit: Optional[int] = None) -> Any:
+        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent).
+
+        The server requires a project query parameter; pass project= (slug or id) to use it.
+        """
+        params: Dict[str, str] = {}
+        if project: params["project"] = project
+        if limit is not None: params["limit"] = str(limit)
+        qs = "?" + urllib.parse.urlencode(params) if params else ""
+        return self._request("GET", f"/api/v1/logs/recent{qs}")
 
     def get_endpoints(self) -> Any:
         """Discover public gateway endpoint catalog (GET /v1/endpoints)."""

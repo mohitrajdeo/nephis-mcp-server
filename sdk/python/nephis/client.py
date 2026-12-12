@@ -108,6 +108,12 @@ class Client:
         
         # Core MicroVM Sandboxes
         self.sandboxes = SandboxManager(self)
+        try:
+            from eschaton.client import EschatonClient
+            self.eschaton = EschatonClient(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
+        except Exception:
+            self.eschaton = None
+        self.execute = self.eschaton
         self.agentEnv = AgentEnvManager(self)
         self.agent_env = self.agentEnv
         
@@ -168,9 +174,16 @@ class Client:
         """Fetch tenant resource quotas (GET /api/v1/user/quotas)."""
         return self._request("GET", "/api/v1/user/quotas")
 
-    def get_recent_logs(self) -> Any:
-        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)."""
-        return self._request("GET", "/api/v1/logs/recent")
+    def get_recent_logs(self, project: Optional[str] = None, limit: Optional[int] = None) -> Any:
+        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent).
+
+        The server requires a project query parameter; pass project= (slug or id) to use it.
+        """
+        params: Dict[str, str] = {}
+        if project: params["project"] = project
+        if limit is not None: params["limit"] = str(limit)
+        qs = "?" + urllib.parse.urlencode(params) if params else ""
+        return self._request("GET", f"/api/v1/logs/recent{qs}")
 
     def get_endpoints(self) -> Any:
         """Discover public gateway endpoint catalog (GET /v1/endpoints)."""
@@ -337,7 +350,7 @@ class Client:
         with_db: bool = False,
         **kwargs
     ) -> Sandbox:
-        """Seamlessly transitions execution from an in-memory Tier 0 session to a hardware-isolated Thanaton MicroVM,
+        """Seamlessly transitions execution from an in-memory Tier 0 session to an isolated Thanaton sandbox,
         re-hydrating preserved session state (variables, memory) inside the new sandbox."""
         sbx = self.sandboxes.create(runtime=runtime, memory_mb=memory_mb, with_db=with_db, **kwargs)
 
@@ -359,7 +372,7 @@ class Client:
     @staticmethod
     def _generate_state_hydration_code(state: Dict[str, Any]) -> str:
         """Serializes session state dictionary into executable guest Python definitions."""
-        lines = ["# Re-hydrated Tier 0 State from Aletheia/Eschaton Session"]
+        lines = ["# Re-hydrated Tier 0 State from Eschaton Session"]
         for k, v in state.items():
             if not k.isidentifier():
                 continue
@@ -382,8 +395,8 @@ class Client:
         strategy: str = "FASTEST_PASSING",
         auto_hot_swap: bool = False,
     ) -> Dict[str, Any]:
-        """Physical-State MCTS: Evaluates candidate code patches across parallel hardware microVMs
-        and CoW database branches in sub-seconds."""
+        """Physical-State MCTS: Evaluates candidate code patches across parallel sandboxes
+        and CoW database branches. Timing is reported per run; no fixed latency is published."""
         normalized_candidates = []
         for i, c in enumerate(candidates):
             if isinstance(c, str):
@@ -427,10 +440,7 @@ class Client:
             "enable_quarantine": enable_quarantine,
             "vm_snapshot_key": vm_snapshot_key or "snap-ci-default"
         }
-        try:
-            return self._request("POST", "/api/v1/ci/accelerate", body=payload)
-        except Exception as exc:
-            raise RuntimeError("ci_accelerate failed: %s. No result was measured." % exc)
+        raise NotImplementedError("ci/accelerate endpoint is not implemented by the control plane")
     def db_branch(
         self,
         tenant_id: str = "tenant-enterprise-prod",
@@ -445,10 +455,7 @@ class Client:
             "mask_pii": mask_pii,
             "reap_ttl_hours": reap_ttl_hours
         }
-        try:
-            return self._request("POST", "/api/v1/db/branch", body=payload)
-        except Exception as exc:
-            raise RuntimeError("db_branch failed: %s. No result was measured." % exc)
+        raise NotImplementedError("db/branch endpoint is not implemented by the control plane; use MnemonClient.branch_database()")
     def socket_handover(
         self,
         canary_weight_pct: int = 15,
@@ -461,26 +468,20 @@ class Client:
             "in_flight_requests": in_flight_requests,
             "listen_sockets": listen_sockets
         }
-        try:
-            return self._request("POST", "/api/v1/socket/handover", body=payload)
-        except Exception as exc:
-            raise RuntimeError("socket_handover failed: %s. No result was measured." % exc)
+        raise NotImplementedError("socket/handover endpoint is not implemented by the control plane")
     def microvm_runner(
         self,
         guest_ram_mb: int = 64,
         sandboxes_count: int = 120,
         subcore_quota_milli: int = 100
     ) -> Dict[str, Any]:
-        """Avenue 4: High-Performance Serverless MicroVM Runner v2.0"""
+        """Avenue 4: Serverless sandbox runner v2.0 (timing reported per run)"""
         payload = {
             "guest_ram_mb": guest_ram_mb,
             "sandboxes_count": sandboxes_count,
             "subcore_quota_milli": subcore_quota_milli
         }
-        try:
-            return self._request("POST", "/api/v1/runner/execute", body=payload)
-        except Exception as exc:
-            raise RuntimeError("microvm_runner failed: %s. No result was measured." % exc)
+        raise NotImplementedError("runner/execute endpoint is not implemented by the control plane")
     def finops_optimize(
         self,
         traffic_tb: float = 10.0,
@@ -491,78 +492,51 @@ class Client:
             "traffic_tb": traffic_tb,
             "volumes_count": volumes_count
         }
-        try:
-            return self._request("POST", "/api/v1/finops/optimize", body=payload)
-        except Exception as exc:
-            raise RuntimeError("finops_optimize failed: %s. No result was measured." % exc)
+        raise NotImplementedError("finops/optimize endpoint is not implemented by the control plane")
     # -------------------------------------------------------------
     # 8 Frontier Research Breakthroughs (P0, P1, P2, P3 Full Suite)
     # -------------------------------------------------------------
 
     def catalyzer_fork(self, template_id: str = "tpl-python-3.12", sandbox_count: int = 120) -> Dict[str, Any]:
         """P0 Thanaton: Catalyzer Physical Frame Sharing (SOSP '24).
-        Deduplicates immutable physical memory pages across microVM sandboxes for 119x memory boost."""
+        Deduplicates immutable physical memory pages across sandboxes. Memory benefit: Not measured."""
         payload = {"template_id": template_id, "sandbox_count": sandbox_count}
-        try:
-            return self._request("POST", "/api/v1/frontier/catalyzer/fork", body=payload)
-        except Exception as exc:
-            raise RuntimeError("catalyzer_fork failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/catalyzer/fork endpoint is not implemented by the control plane")
     def ktls_sockmap_handover(self, conn_id: str = "sockmap-live-tls-01", target_gen: str = "gen-v2") -> Dict[str, Any]:
         """P0 Acheron: In-Kernel kTLS + eBPF SockMap Splicing (NSDI '25 / USENIX ATC '25).
-        Migrates active TLS 1.3 TCP streams inside kernel with 0 dropped packets and 0 TLS renegotiation."""
+        Migrates active TLS 1.3 TCP streams inside kernel; dropped packets / TLS renegotiation: Not measured (no fixed figure published)."""
         payload = {"conn_id": conn_id, "target_gen": target_gen}
-        try:
-            return self._request("POST", "/api/v1/frontier/ktls/handover", body=payload)
-        except Exception as exc:
-            raise RuntimeError("ktls_sockmap_handover failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/ktls/handover endpoint is not implemented by the control plane")
     def deltabranch_fork(self, tenant_id: str = "tenant-core-prod", branch_count: int = 20, lsn: int = 5000) -> Dict[str, Any]:
         """P1 Mnemon-DB: B-Tree Delta Trails & Warm Buffer Pool Grafting (VLDB '25 / SIGMOD '24 Neon).
-        Zero-copy database branches graft parent shared buffer pools for forks and 0 disk I/O."""
+        Copy-on-branch database branches graft parent shared buffer pools for forks; disk I/O: Not measured (no fixed figure published)."""
         payload = {"tenant_id": tenant_id, "branch_count": branch_count, "lsn": lsn}
-        try:
-            return self._request("POST", "/api/v1/frontier/deltabranch/fork", body=payload)
-        except Exception as exc:
-            raise RuntimeError("deltabranch_fork failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/deltabranch/fork endpoint is not implemented by the control plane")
     def rdt_partition_cache(self, sandbox_count: int = 120, arch: str = "auto") -> Dict[str, Any]:
         """P1 Hyperion: NUMA-Aware Intel RDT / ARM MPAM L3 Cache Partitioning (EuroSys '25 Cachier).
-        Guarantees max stall latency by carving dedicated L3 cache ways and memory bandwidth."""
+        Aims to limit stall latency by carving dedicated L3 cache ways and memory bandwidth; stall latency: Not measured (no fixed figure published)."""
         payload = {"sandbox_count": sandbox_count, "arch": arch}
-        try:
-            return self._request("POST", "/api/v1/frontier/rdt/partition", body=payload)
-        except Exception as exc:
-            raise RuntimeError("rdt_partition_cache failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/rdt/partition endpoint is not implemented by the control plane")
     def nvme_predicate_pushdown(self, tenant_id: str = "tenant-analytics", rows: int = 500000, value: int = 42) -> Dict[str, Any]:
         """P2 Lethe: In-Storage eBPF Predicate Pushdown via io_uring_cmd (SIGMOD '25 PushdownStorage).
         Direct columnar block filtering pushes SQL WHERE evaluation into NVMe controllers (> throughput)."""
         payload = {"tenant_id": tenant_id, "rows": rows, "value": value}
-        try:
-            return self._request("POST", "/api/v1/frontier/nvme/pushdown", body=payload)
-        except Exception as exc:
-            raise RuntimeError("nvme_predicate_pushdown failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/nvme/pushdown endpoint is not implemented by the control plane")
     def specfuzz_synthesize(self, vector_count: int = 100000) -> Dict[str, Any]:
-        """P2 Aletheia: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
+        """P2: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
         Synthesizes evolutionary test vectors in < ."""
         payload = {"vector_count": vector_count}
-        try:
-            return self._request("POST", "/api/v1/frontier/specfuzz/synthesize", body=payload)
-        except Exception as exc:
-            raise RuntimeError("specfuzz_synthesize failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/specfuzz/synthesize endpoint is not implemented by the control plane")
     def vdso_deterministic_schedule(self, sandbox_id: str = "sbx-kronos-01", seed: int = 9876543210, thread_count: int = 8) -> Dict[str, Any]:
         """P3 Kronos: VDSO Unmapping & Concurrency Thread Permuter (OSDI '24 Hermit).
         Forces all time reads through hypervisor trap table and permutes mutex sequences for race reproduction."""
         payload = {"sandbox_id": sandbox_id, "seed": seed, "thread_count": thread_count}
-        try:
-            return self._request("POST", "/api/v1/frontier/vdso/schedule", body=payload)
-        except Exception as exc:
-            raise RuntimeError("vdso_deterministic_schedule failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/vdso/schedule endpoint is not implemented by the control plane")
     def rdma_cluster_commit(self, node_count: int = 100, tx_count: int = 10) -> Dict[str, Any]:
         """P3 atomic Coordinator: RDMA One-Sided Cluster Coordination (OSDI '24 FaRM v3 / FastCommit).
-        Executes distributed two-phase commits across 100 cloud nodes in < 10 microseconds."""
+        Executes distributed two-phase commits across cloud nodes; timing is reported only if measured by the provider."""
         payload = {"node_count": node_count, "tx_count": tx_count}
-        try:
-            return self._request("POST", "/api/v1/frontier/rdma/commit", body=payload)
-        except Exception as exc:
-            raise RuntimeError("rdma_cluster_commit failed: %s. No result was measured." % exc)
+        raise NotImplementedError("frontier/rdma/commit endpoint is not implemented by the control plane")
     def race(
         self,
         candidates: List[Dict[str, Any]],
@@ -570,7 +544,7 @@ class Client:
         strategy: str = "FASTEST_PASSING",
         timeout_ms: int = 15000,
     ) -> Dict[str, Any]:
-        """Execute parallel multi-candidate speculative branch race across ephemeral microVMs.
+        """Execute parallel multi-candidate speculative branch race across ephemeral sandboxes.
         The fastest passing candidate wins and commits; losing candidate branches are instantly reaped."""
         payload = {
             "problem_id": problem_id,
@@ -689,8 +663,15 @@ class Client:
         qs = f"?{urllib.parse.urlencode(params)}" if params else ""
         return self._request("GET", f"/v1/jobs/leaderboard{qs}")
 
+    @staticmethod
+    def _admin_secret_or_raise(path: str, admin_secret: Optional[str] = None) -> Dict[str, str]:
+        secret = admin_secret or os.environ.get("THANATON_ADMIN_SECRET") or os.environ.get("NEPHIS_ADMIN_SECRET")
+        if not secret:
+            raise NotImplementedError(f"Capability '{path}' requires admin credentials (admin_secret / THANATON_ADMIN_SECRET); no operation was performed.")
+        return {"X-Admin-Secret": secret}
+
     def get_runtime_profile(self, admin_secret: Optional[str] = None) -> Dict[str, Any]:
-        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        headers = self._admin_secret_or_raise("/v1/admin/profile", admin_secret)
         return self._request("GET", "/v1/admin/profile", extra_headers=headers)
 
     def set_runtime_profile(
@@ -702,11 +683,11 @@ class Client:
         body: Dict[str, Any] = {"profile": profile}
         if cohort_id:
             body["cohort_id"] = cohort_id
-        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        headers = self._admin_secret_or_raise("/v1/admin/profile", admin_secret)
         return self._request("POST", "/v1/admin/profile", body=body, extra_headers=headers)
 
     def list_mesh_nodes(self, kind: Optional[str] = None, admin_secret: Optional[str] = None) -> Dict[str, Any]:
-        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        headers = self._admin_secret_or_raise("/v1/internal/nodes", admin_secret)
         qs = f"?kind={urllib.parse.quote(kind, safe='')}" if kind else ""
         return self._request("GET", f"/v1/internal/nodes{qs}", extra_headers=headers)
 

@@ -2,7 +2,7 @@
  * Thanaton & Ananke TypeScript SDK - Main Client
  *
  * Core entry point for provisioning, managing, and connecting to
- * hardware-isolated Thanaton MicroVM sandboxes and Ananke infrastructure engines.
+ * Thanaton sandboxes (copy deployment; design-partner preview) and Ananke infrastructure engines.
  */
 
 import * as os from "node:os";
@@ -57,7 +57,7 @@ export class SandboxManager {
       with_db: options.withDb ?? false,
       memory_mb: options.memoryMb ?? 256,
       cpu_quota_pct: options.cpuQuotaPct ?? 100,
-      tenant_id: options.tenantId ?? "default",
+      tenant_id: options.tenantId ?? this.client.getTenantContext() ?? "default",
     };
     if (options.executionMode) {
       payload.execution_mode = options.executionMode;
@@ -258,6 +258,7 @@ export class ThanatonClient {
   public mnemon: MnemonClient;
   public db: MnemonClient;
   public eschaton: EschatonClient;
+  public execute: EschatonClient;
   public agentEnv: AgentEnvManager;
 
   constructor(options: ClientOptions & { tenantId?: string } = {}) {
@@ -308,6 +309,7 @@ export class ThanatonClient {
     this.mnemon = new MnemonClient({ apiUrl: mnemonUrl, apiKey: this.apiKey });
     this.db = this.mnemon;
     this.eschaton = new EschatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, timeoutMs: this.timeoutMs });
+    this.execute = this.eschaton;
     this.agentEnv = new AgentEnvManager(this);
   }
 
@@ -344,7 +346,9 @@ export class ThanatonClient {
     // MCP server remains the gate for the MCP surface. Admin paths pass when
     // an X-Admin-Secret credential is supplied for this call.
     const pathOnly = path.split("?")[0];
-    const alwaysBlocked = ["/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe", "/v1/sandboxes/wal/rewind"].some((p) => pathOnly === p || pathOnly.startsWith(p + "/"));
+    // /v1/sandboxes/wal/rewind is a real tenant-callable Thanaton CP route
+    // (server.go handleSandboxWALRewind), so it is NOT blocked here.
+    const alwaysBlocked = ["/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe"].some((p) => pathOnly === p || pathOnly.startsWith(p + "/"));
     const isAdminPath = pathOnly.startsWith("/api/v1/admin/") || pathOnly.startsWith("/api/v1/metrics/fleet/") || pathOnly === "/v1/admin/queries/kill" || pathOnly === "/v1/admin/branches/reap";
     const hasAdminSecret = !!(extraHeaders?.["X-Admin-Secret"] || extraHeaders?.["X-Admin-Key"]);
     if (alwaysBlocked || (isAdminPath && !hasAdminSecret)) {
@@ -365,7 +369,9 @@ export class ThanatonClient {
     if (method.toUpperCase() === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
       headers["Idempotency-Key"] = crypto.randomUUID();
     }
-    delete headers["X-Tenant-ID"];
+    if (this.tenantId && !headers["X-Tenant-ID"]) {
+      headers["X-Tenant-ID"] = this.tenantId;
+    }
     delete headers["X-User-Tier"];
 
     let lastErr: any;
@@ -539,7 +545,7 @@ export class ThanatonClient {
   }
 
   /**
-   * Seamlessly transitions execution from an in-memory Tier 0 session to a hardware-isolated Thanaton MicroVM,
+   * Transitions execution from an in-memory Tier 0 session to an isolated Thanaton sandbox (copy deployment; design-partner preview),
    * re-hydrating preserved session state (variables, memory) inside the new sandbox.
    */
   async upgradeToThanaton(
@@ -551,7 +557,7 @@ export class ThanatonClient {
       memoryMb: options.memoryMb ?? 512,
       withDb: options.withDb ?? false,
       cpuQuotaPct: options.cpuQuotaPct ?? 100,
-      tenantId: options.tenantId ?? "default",
+      tenantId: options.tenantId ?? this.getTenantContext() ?? "default",
     });
 
     let state: Record<string, any> = {};
@@ -566,7 +572,7 @@ export class ThanatonClient {
     }
 
     if (Object.keys(state).length > 0) {
-      const lines = ["# Re-hydrated Tier 0 State from Aletheia/Eschaton Session"];
+      const lines = ["# Re-hydrated Tier 0 State from Eschaton Session"];
       for (const [k, v] of Object.entries(state)) {
         if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k)) continue;
         let val = v;
@@ -582,8 +588,8 @@ export class ThanatonClient {
   }
 
   /**
-   * Physical-State MCTS: Evaluates candidate code patches across parallel hardware microVMs
-   * and CoW database branches in sub-seconds.
+   * Physical-State MCTS: evaluates candidate code patches across parallel sandboxes
+   * and CoW database branches; any timing is reported by the provider if measured.
    */
   async speculate(options: {
     candidates: Array<string | { id: string; patch?: string; code?: string; strategy?: string }>;
@@ -644,7 +650,7 @@ export class ThanatonClient {
 
   /**
    * Multi-Candidate Speculative Branch Racing (`/v1/speculate/race`).
-   * Races multiple code patches in parallel ephemeral microVM branches;
+   * Races multiple code patches in parallel ephemeral sandbox branches;
    * commits the fastest passing candidate and reaps losing branches immediately.
    */
   async race(
@@ -770,7 +776,7 @@ export class ThanatonClient {
 
   /**
    * Execute code against any of Eschaton's execution suites:
-   * Apex (hard-isolated multi-core, default), Void ( in-memory microkernel),
+   * Apex (multi-core, default), Void (in-memory microkernel),
    */
   
   /**
@@ -805,7 +811,7 @@ export class ThanatonClient {
   }
 
   /**
-   * Fetch real-time hardware telemetry for a Thanaton microVM sandbox (CPU, RSS, network rx/tx, disk I/O).
+   * Fetch real-time telemetry for a Thanaton sandbox (CPU, RSS, network rx/tx, disk I/O).
    */
   async getSandboxTelemetry(sandboxId?: string): Promise<import("./types.js").SandboxTelemetryResult> {
     const query = sandboxId ? `?sandbox_id=${encodeURIComponent(sandboxId)}` : "";
@@ -1501,7 +1507,7 @@ for row in conn.execute(query):
   }
 
   /**
-   * Route execution across Eschaton, Thanaton MicroVM, or Mnemon based on preflight verdict.
+   * Route execution across Eschaton, Thanaton sandbox, or Mnemon based on preflight verdict.
    */
   async executeRouted(
     params: import("./eschaton.js").RoutedExecutionOptions
@@ -1582,8 +1588,12 @@ for row in conn.execute(query):
   /**
    * Fetch recent tenant-scoped logs (GET /api/v1/logs/recent).
    */
-  async getRecentLogs(): Promise<any> {
-    return this.request("GET", "/api/v1/logs/recent");
+  async getRecentLogs(project?: string, limit?: number): Promise<any> {
+    const params = new URLSearchParams();
+    if (project) params.set("project", project);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const qs = params.toString();
+    return this.request("GET", `/api/v1/logs/recent${qs ? `?${qs}` : ""}`);
   }
 
   /**
