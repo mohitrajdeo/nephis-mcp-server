@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.mohitrajdeo/nephis-mcp-server",
   "title": "NEPHIS MCP Server",
-  "description": "Low-latency microVM sandboxes, zero-copy Postgres branching, and fast code execution in ap-south-1.",
-  "version": "1.0.7",
+  "description": "MCP server & SDKs for Nephis: code execution, copy-deployment sandboxes (design-partner preview), and six-engine branchable databases. 95 enabled MCP tools; unverified capabilities gated fail-closed.",
+  "version": "1.1.1",
   "repository": {
     "url": "https://github.com/mohitrajdeo/nephis-mcp-server",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "nephis-mcp-server",
-      "version": "1.0.7",
+      "version": "1.1.1",
       "transport": {
         "type": "stdio"
       }
