@@ -1988,8 +1988,16 @@ const TOOLS: Tool[] = [
   },
   {
     name: "nephis_recent_logs",
-    description: "Fetch recent tenant-scoped gateway logs from GET /api/v1/logs/recent.",
-    inputSchema: { type: "object", properties: {} },
+    description: "Fetch recent tenant-scoped gateway logs from GET /api/v1/logs/recent. Requires a project ('project_id', or alias 'project_slug'/'project') because recent logs are project-scoped.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "Project ID/slug passed as ?project= (required at runtime; pass a project from thanaton_list_projects)" },
+        project_slug: { type: "string", description: "Alias for project_id" },
+        project: { type: "string", description: "Alias for project_id" },
+        limit: { type: "number", description: "Optional maximum number of log entries to return" },
+      },
+    },
   },
   {
     name: "nephis_endpoints",
@@ -5073,7 +5081,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "nephis_recent_logs": {
-        const res = await callGatewayApi("/api/v1/logs/recent");
+        const a = (args || {}) as any;
+        const project = String(a.project_id || a.project_slug || a.project || "").trim();
+        if (!project) return { content: [{ type: "text", text: "Error: 'project_id' is required (recent logs are project-scoped; pass a project from thanaton_list_projects)." }], isError: true };
+        const qs = new URLSearchParams({ project });
+        if (a.limit !== undefined && a.limit !== null && a.limit !== "") qs.set("limit", String(a.limit));
+        const res = await callGatewayApi(`/api/v1/logs/recent?${qs.toString()}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 

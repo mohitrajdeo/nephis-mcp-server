@@ -2,10 +2,11 @@
  * Thanaton TypeScript SDK - Sandbox Representation
  *
  * Provides lifecycle management, secure command execution, code execution,
- * and embedded PostgreSQL querying for hardware-isolated MicroVMs.
+ * and embedded PostgreSQL querying for isolated sandboxes (copy deployment; design-partner preview).
  */
 
 import type { ThanatonClient } from "./client.js";
+import { ThanatonError } from "./errors.js";
 
 declare const Buffer: any;
 import type {
@@ -21,7 +22,7 @@ import type {
 } from "./types.js";
 
 /**
- * Represents a dedicated, hardware-isolated execution sandbox (Firecracker MicroVM or Silicon Isolate).
+ * Represents a dedicated execution sandbox (copy deployment; design-partner preview).
  *
  * @example
  * ```typescript
@@ -46,7 +47,7 @@ export class Sandbox {
   public dbPort?: number;
   /** Fully qualified PostgreSQL connection URL (e.g. postgresql://postgres:thanaton@...) */
   public dbUrl?: string;
-  /** Time taken to cold boot or hydrate the sandbox from snapshot, in milliseconds */
+  /** Provider-reported time to start/hydrate the sandbox from snapshot, in milliseconds (whatever the provider returns, if anything) */
   public bootDurationMs: number;
   /** ISO timestamp when the sandbox was provisioned */
   public createdAt: string;
@@ -70,7 +71,7 @@ export class Sandbox {
   }
 
   /**
-   * Execute an arbitrary shell command inside this isolated MicroVM.
+   * Execute an arbitrary shell command inside this sandbox. Returns stdout, stderr, exit code, and provider-reported duration.
    *
    * @param command - Shell command string (e.g., 'npm test', 'ls -la', 'python3 train.py')
    * @param options - Optional timeout, environment variables, and working directory
@@ -124,7 +125,12 @@ export class Sandbox {
    * ```
    */
   async runCode(options: RunCodeOptions): Promise<ExecResult> {
-    const { code, language, timeoutMs = 15000 } = options;
+    const code = (options as any)?.code;
+    if (typeof code !== "string" || !code) {
+      throw new ThanatonError("runCode requires a non-empty 'code' field (options.code).");
+    }
+    const language: string = typeof options?.language === "string" && options.language ? options.language : "python";
+    const timeoutMs = options?.timeoutMs ?? 15000;
     const b64 = Buffer.from(code, "utf-8").toString("base64");
 
     let cmd: string;
@@ -171,7 +177,7 @@ export class Sandbox {
         cmd = `printf '%s' '${b64}' | base64 -d | ruby`;
         break;
       default:
-        throw new Error(`Unsupported language "${language}". Supported: python, javascript, node, typescript, bash, sh, c, cpp, go, rust, java, kotlin, scala, php, ruby.`);
+        throw new ThanatonError(`Unsupported language "${language}". Supported: python, javascript, node, typescript, bash, sh, c, cpp, go, rust, java, kotlin, scala, php, ruby.`);
     }
 
     return this.exec(cmd, { timeoutMs });
@@ -204,7 +210,7 @@ export class Sandbox {
   }
 
   /**
-   * Resume/unfreeze the sandbox in sub-millisecond latency via cgroups v2 (`cgroup.freeze = 0`).
+   * Resume/unfreeze the sandbox via cgroups v2 (`cgroup.freeze = 0`). Latency: Not measured / not published.
    */
   async unfreeze(): Promise<void> {
     await this.client.request("POST", `/v1/sandboxes/${this.id}/wake`);
@@ -212,8 +218,7 @@ export class Sandbox {
   }
 
   /**
-   * Scale the MicroVM to zero. Hibernates guest RAM into an NVMe golden memory snapshot.
-   * Host RAM utilization drops to 0 MB ($0 idling cost).
+   * Scale the sandbox to zero (stasis is 0 CR per the live rate card). Hibernates guest RAM into an NVMe snapshot.
    */
   async sleep(): Promise<void> {
     await this.client.request("POST", `/v1/sandboxes/${this.id}/sleep`);
@@ -221,7 +226,7 @@ export class Sandbox {
   }
 
   /**
-   * Request wake of the MicroVM from its NVMe memory snapshot. Latency, if any, comes from the provider.
+   * Request wake of the sandbox from its snapshot. Latency, if any, is reported by the provider; no fixed wake time is published.
    * Restores exact register and RAM state prior to hibernation.
    */
   async wake(): Promise<void> {
@@ -249,7 +254,7 @@ export class Sandbox {
   /**
    * Expose a guest TCP port via Layer 4 TCP port forwarding (antinat).
    *
-   * @param guestPort - Guest port inside the microVM (e.g. 5432, 8080, 50051)
+   * @param guestPort - Guest port inside the sandbox (e.g. 5432, 8080, 50051)
    * @param protocol - Transport protocol (default: 'tcp')
    * @param serviceName - Optional descriptive service name (e.g. 'postgres', 'grpc')
    */
@@ -314,7 +319,7 @@ export class Sandbox {
   }
 
   /**
-   * Hot-inject environment secrets into Firecracker MMDS in without rebuilding rootfs.
+   * Inject environment secrets into the sandbox without rebuilding the rootfs. Timing is reported by the provider only if measured.
    */
   async injectSecrets(secrets: Record<string, string>): Promise<{ status: string; injection_time_us: number }> {
     return this.client.request<{ status: string; injection_time_us: number }>(
@@ -337,14 +342,14 @@ export class Sandbox {
   }
 
   /**
-   * Capture running guest RAM state directly to high-speed /dev/shm in .
+   * Capture running guest RAM state directly to /dev/shm. Latency: Not published.
    */
   async createRAMSnapshot(warmPackages: string[] = []): Promise<any> {
     return this.client.createRAMSnapshot(this.id, warmPackages);
   }
 
   /**
-   * Restore this sandbox from a pre-warmed RAM snapshot in .
+   * Restore this sandbox from a pre-warmed RAM snapshot.
    */
   async restoreRAMSnapshot(snapshotId: string): Promise<any> {
     return this.client.restoreRAMSnapshot(snapshotId, this.id);
@@ -366,7 +371,7 @@ export class Sandbox {
 
   /**
    * Gracefully terminate guest processes, clean up database tables, delete TAP network interfaces,
-   * unmount cgroups, and permanently reclaim sandbox resources.
+   * unmount cgroups, and permanently reclaim sandbox resources. Destructive: the sandbox is removed.
    */
   async destroy(): Promise<void> {
     await this.client.request("DELETE", `/v1/sandboxes/${this.id}`);

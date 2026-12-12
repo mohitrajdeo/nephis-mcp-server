@@ -496,10 +496,15 @@ export class ThanatonClient {
   }
 
   async deployCode(options: import("./types.js").DeployCodeOptions): Promise<import("./types.js").DeployResult> {
-    if (!options.code) {
-      throw new Error("deployCode requires non-empty source code.");
+    // Accepted slug aliases: slug ?? projectSlug ?? projectId (project_id also tolerated).
+    const slugInput = options?.slug || options?.projectSlug || options?.projectId || (options as any)?.project_id;
+    if (slugInput == null || String(slugInput).trim() === "") {
+      throw new ThanatonError("deployCode requires a project slug: provide one of 'slug', 'projectSlug', or 'projectId' (options.slug ?? options.projectSlug ?? options.projectId).");
     }
-    const slug = encodeURIComponent(options.projectSlug);
+    if (!options.code || typeof options.code !== "string") {
+      throw new ThanatonError("deployCode requires non-empty source code in field 'code' (options.code).");
+    }
+    const slug = encodeURIComponent(String(slugInput));
     return this.request<import("./types.js").DeployResult>("POST", `/api/v1/projects/${slug}/deploy`, {
       code: options.code,
       filename: options.filename || (options.runtime === "nodejs" ? "server.js" : "app.py"),
@@ -511,9 +516,16 @@ export class ThanatonClient {
   }
 
   async runCode(options: RunCodeOptions): Promise<ExecResult> {
+    if (!options || typeof (options as any).code !== "string" || !(options as any).code) {
+      throw new ThanatonError("runCode requires a non-empty 'code' field (options.code).");
+    }
+    const normalized: RunCodeOptions = {
+      ...options,
+      language: typeof options.language === "string" && options.language ? options.language : "python",
+    };
     const sbx = await this.sandboxes.create({ runtime: "microvm", memoryMb: 256 });
     try {
-      return await sbx.runCode(options);
+      return await sbx.runCode(normalized);
     } finally {
       await sbx.destroy().catch(() => {});
     }
@@ -611,14 +623,19 @@ export class ThanatonClient {
     branches: Array<{ id: string; status: string; exitCode: number; durationMs: number; stdout?: string }>;
     strategy: string;
   }> {
-    const normalized = options.candidates.map((c, i) => {
+    const candidates = (options as any)?.candidates ?? [];
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      throw new ThanatonError("speculate requires a non-empty 'candidates' array (options.candidates).");
+    }
+    const normalized = candidates.map((c: any, i: number) => {
       if (typeof c === "string") {
         return { id: `patch_${i + 1}`, patch: c, strategy: "default" };
       }
+      const cand = c ?? {};
       return {
-        id: c.id || `patch_${i + 1}`,
-        patch: c.patch || c.code || "",
-        strategy: c.strategy || "default",
+        id: cand.id || `patch_${i + 1}`,
+        patch: cand.patch || cand.code || "",
+        strategy: cand.strategy || "default",
       };
     });
 

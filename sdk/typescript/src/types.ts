@@ -16,9 +16,9 @@ export type SandboxRuntime = "microvm" | "silicon" | "node" | "python";
 export type SandboxState = "running" | "sleeping" | "frozen" | "stopped" | "unknown";
 
 export interface CreateSandboxOptions {
-  /** Sandbox runtime engine: 'microvm' (KVM/Firecracker), 'silicon' (Isolate), 'node', 'python' */
+  /** Sandbox runtime engine: 'microvm' (functional runtime value), 'silicon' (Isolate), 'node', 'python' */
   runtime?: SandboxRuntime;
-  /** Execution isolation mode: 'sandbox' (Standard unprivileged) or 'vm' (Firecracker KVM microVM) */
+  /** Execution isolation mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card) */
   executionMode?: "sandbox" | "vm";
   /** Whether to bundle an embedded PostgreSQL instance in the sandbox */
   withDb?: boolean;
@@ -28,7 +28,7 @@ export interface CreateSandboxOptions {
   cpuQuotaPct?: number;
   /** Optional Tenant / Organization identifier */
   tenantId?: string;
-  /** Cold boot timeout in milliseconds */
+  /** Startup timeout in milliseconds */
   timeoutMs?: number;
 }
 
@@ -54,7 +54,14 @@ export interface ProjectMetadata {
 }
 
 export interface DeployCodeOptions {
-  projectSlug: string;
+  /** Project slug. One of `slug`, `projectSlug`, or `projectId` is required (aliases, checked in that order). */
+  projectSlug?: string;
+  /** Alias for `projectSlug`: options.slug ?? options.projectSlug ?? options.projectId */
+  slug?: string;
+  /** Alias for `projectSlug`: options.slug ?? options.projectSlug ?? options.projectId */
+  projectId?: string;
+  /** Snake-case alias for `projectSlug` (tolerated at runtime). */
+  project_id?: string;
   code?: string;
   filename?: string;
   runtime?: "nodejs" | "python";
@@ -110,9 +117,9 @@ export interface ExecResult {
 }
 
 export interface RunCodeOptions {
-  /** Complete source code block */
+  /** Complete source code block (required) */
   code: string;
-  /** Language runtime */
+  /** Language runtime (runtime defaults to "python" when absent for untyped callers; kept required here for structural compatibility) */
   language: "python" | "javascript" | "typescript" | "go" | "rust" | "c" | "cpp" | "bash";
   /** Execution timeout in milliseconds */
   timeoutMs?: number;
@@ -273,7 +280,7 @@ export interface ExecuteSuiteOptions {
   languageId?: number;
   /**
    * Execution suite. Note: "Apex" is deprecated/degraded.
-   * Prefer "Apex" (hard-isolated multi-core) or "Void" ( in-memory microkernel).
+   * Prefer "Apex" (multi-core) or "Void" (in-memory microkernel).
    */
   suite?: "Apex" | "Void" | "Complexity" | "Sanitizer" | "MemoryProfile" | "FileIO" | "DBMS" | "SpecialJudge" | string;
   testCases?: TestCaseSpec[];
@@ -302,6 +309,10 @@ export interface ComplexityProfileOptions {
 export interface ComplexityProfileResult {
   Results: Array<{
     test_case_id: number;
+    /** Under Complexity, `time` carries the Valgrind guest instruction
+     *  count (not wall-clock seconds) for compatibility; prefer
+     *  `instructions_executed`. No `complexity_class` is computed
+     *  server-side from a single run. */
     time: number;
     memory: number;
     stdout: string;
