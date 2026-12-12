@@ -53,9 +53,29 @@ export interface RoutedExecutionResult {
 }
 
 export class EschatonError extends Error {
-  constructor(message: string, public statusCode?: number, public responseBody?: string) {
+  public requestId: string;
+  public retryAfter?: number;
+  public errorCode?: string;
+  public remediation: string;
+
+  constructor(
+    message: string,
+    public statusCode?: number,
+    public responseBody?: string,
+    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string } = {}
+  ) {
     super(message);
     this.name = "EschatonError";
+    this.requestId = meta.requestId || "";
+    this.retryAfter = meta.retryAfter;
+    this.errorCode = meta.errorCode;
+    this.remediation = meta.remediation || (statusCode === 401 || statusCode === 403
+      ? "Check ESCHATON_API_KEY or NEPHIS_API_KEY."
+      : statusCode === 402
+        ? "Credits exhausted. Inspect balance via /v1/account/usage."
+        : statusCode === 429
+          ? "Rate limit exceeded. Wait for Retry-After."
+          : "Verify request parameters and check gateway health.");
   }
 }
 
@@ -74,7 +94,7 @@ export class EschatonClient {
 
     this.baseUrl = (options.baseUrl || envUrl || "https://nephis.theeducode.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey || envKey || "";
-    this.timeoutMs = options.timeoutMs || 60000;
+    this.timeoutMs = options.timeoutMs || 120000;
   }
 
   private async request<T = any>(method: string, path: string, body?: any, extraHeaders: Record<string, string> = {}): Promise<T> {
@@ -92,7 +112,7 @@ export class EschatonClient {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
       headers["X-API-Key"] = this.apiKey;
     }
-    if (method.toUpperCase() === "POST" && path === "/v1/execute" && !extraHeaders["Idempotency-Key"]) {
+    if (method.toUpperCase() === "POST" && !extraHeaders["Idempotency-Key"] && !extraHeaders["idempotency-key"]) {
       extraHeaders = { ...extraHeaders, "Idempotency-Key": crypto.randomUUID() };
     }
     Object.assign(headers, extraHeaders);
@@ -117,12 +137,26 @@ export class EschatonClient {
             return this.request<T>(method, "/execute", body, extraHeaders);
           }
           const errText = await res.text();
+          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
+          const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : undefined;
+          let errorCode: string | undefined;
+          try {
+            const parsedErr = JSON.parse(errText);
+            errorCode = parsedErr?.error_code || parsedErr?.code;
+          } catch {}
           if ([502, 503, 504].includes(res.status) && attempt < 2) {
             clearTimeout(timeout);
             await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
             continue;
           }
-          throw new EschatonError(`Eschaton API error [HTTP ${res.status}]: ${errText}`, res.status, errText);
+          const tracePart = reqId ? `, request_id=${reqId}` : "";
+          throw new EschatonError(
+            `Eschaton API error [HTTP ${res.status}${tracePart}]: ${errText}`,
+            res.status,
+            errText,
+            { requestId: reqId, retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined, errorCode }
+          );
         }
 
         return await res.json();
@@ -348,8 +382,12 @@ for row in conn.execute(query):
   /**
    * Execute in-memory AST syntax safety verification.
    */
-  async preflightCheck(sourceCode: string, languageId: number = 71): Promise<any> {
-    return this.request("POST", "/v1/execute/preflight", { source_code: sourceCode, language_id: languageId });
+  async preflightCheck(sourceCode: string, languageId: number = 71, suite?: string): Promise<any> {
+    const payload: Record<string, any> = { source_code: sourceCode, language_id: languageId };
+    if (suite) {
+      payload.suite = suite;
+    }
+    return this.request("POST", "/v1/execute/preflight", payload);
   }
 
   /**

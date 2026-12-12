@@ -273,13 +273,17 @@ describe("Thanaton TypeScript SDK - Real Production Integration Tests", () => {
     assert.ok(invoices);
   });
 
-  it("should perform physical health probe via client.dualProbe", async () => {
-    const probe = await client.dualProbe("all");
-    assert.ok(probe);
+  it("should perform physical health and readiness probes via client.health and client.readyz", async () => {
+    const h = await client.health();
+    assert.ok(h);
     assert.ok(
-      ["HEALTHY", "HEALTHY_HTTP", "DEGRADED", "OK"].includes(String(probe.status).toUpperCase()),
-      `Unexpected status: ${probe.status}`
+      ["HEALTHY", "HEALTHY_HTTP", "DEGRADED", "OK"].includes(String(h.status).toUpperCase()),
+      `Unexpected status: ${h.status}`
     );
+    const r = await client.readyz();
+    assert.equal(typeof r.ready, "boolean");
+    assert.equal(typeof r.http_status, "number");
+    await assert.rejects(() => client.dualProbe("all"), /retired/);
   });
 
   it("should list extensions via MnemonClient", async () => {

@@ -1,5 +1,21 @@
 """Ananke SDK Exceptions."""
 
+def remediation_for_status(status_code: int) -> str:
+    if status_code in (401, 403):
+        return "Check NEPHIS_API_KEY (or ~/.nephis/credentials.json) and verify tenant permissions via `nephisctl whoami`."
+    if status_code == 402:
+        return "Credits exhausted or billing limit reached. Inspect balance via `nephisctl balance` or GET /v1/account/usage and top up."
+    if status_code == 429:
+        return "Rate limit exceeded. Wait for Retry-After before retrying."
+    if status_code == 503:
+        return "Service unavailable or upstream degraded. Inspect GET /readyz or `nephisctl reliability`."
+    if status_code == 404:
+        return "Resource or endpoint not found. Verify IDs and endpoint path."
+    if status_code >= 500:
+        return "Upstream server error. Capture request_id and check `nephisctl reliability`."
+    return "Verify request parameters and try again."
+
+
 class AnankeError(Exception):
     """Base exception for all Ananke SDK errors."""
     pass
@@ -8,9 +24,52 @@ class AnankeError(Exception):
 class APIError(AnankeError):
     """Raised when the Ananke API returns an HTTP error."""
 
-    def __init__(self, message: str, status_code: int = 500, response_body: str = ""):
-        super().__init__(f"[{status_code}] {message}")
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 500,
+        response_body: str = "",
+        request_id: str = "",
+        error_code: str = "",
+        retry_after: int | None = None,
+        remediation: str = "",
+    ):
+        trace_part = f" [request_id={request_id}]" if request_id and f"request_id={request_id}" not in message else ""
+        super().__init__(f"[{status_code}]{trace_part} {message}")
         self.status_code = status_code
+        self.response_body = response_body
+        self.request_id = request_id or ""
+        self.error_code = error_code or ""
+        self.retry_after = retry_after
+        self.remediation = remediation or remediation_for_status(status_code)
+
+
+class AuthenticationError(APIError):
+    """Raised on HTTP 401/403 authentication or authorization failures."""
+    pass
+
+
+class InsufficientCreditsError(APIError):
+    """Raised on HTTP 402 when tenant credits or quota are exhausted."""
+    pass
+
+
+class RateLimitError(APIError):
+    """Raised on HTTP 429 rate limiting, preserving Retry-After."""
+    pass
+
+
+class ServiceUnavailableError(APIError):
+    """Raised on HTTP 503 when an upstream or event journal is unavailable."""
+    pass
+
+
+class RequestTimeoutError(APIError):
+    """Raised when a client-side request times out (no server status exists)."""
+
+    def __init__(self, message: str, response_body: str = ""):
+        AnankeError.__init__(self, message)
+        self.status_code = None
         self.response_body = response_body
 
 
@@ -34,9 +93,9 @@ class AnankeConnectionError(AnankeError):
     def __init__(self, url: str, reason: str):
         msg = (
             f"Cannot connect to Ananke Daemon at {url} ({reason}).\n"
-            "  -> If running locally: Launch the daemon with 'ananked' or 'python scripts/ananked.py'\n"
-            "  -> If using managed cloud: Set base_url='https://api.ananke.run' and api_key='sk_live_...'\n"
-            "  -> Quickstart guide: https://github.com/mohitrajdeo12345/testing-judge0-vm#readme"
+            "  -> Check the base URL (managed cloud: base_url='https://nephis.theeducode.com')\n"
+            "  -> Set a valid API key, e.g. NEPHIS_API_KEY ('mrd_live_...' tenant key or 'esk_live_...' Eschaton key)\n"
+            "  -> Quickstart guide: https://nephis.theeducode.com/docs"
         )
         super().__init__(msg)
         self.url = url

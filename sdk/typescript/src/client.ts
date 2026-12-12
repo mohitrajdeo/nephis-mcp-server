@@ -13,6 +13,9 @@ import { MnemonClient } from "./mnemon.js";
 import { EschatonClient } from "./eschaton.js";
 import {
   ThanatonAPIError,
+  AuthenticationError,
+  InsufficientCreditsError,
+  ServiceUnavailableError,
   ThanatonTimeoutError,
   ThanatonRateLimitError,
   ThanatonCapacityError,
@@ -86,13 +89,8 @@ export class SandboxManager {
 export class CDCManager {
   constructor(private client: ThanatonClient) {}
 
-  async bench(options: { events?: number; batchSize?: number } = {}) {
-    return {
-      engine: "walquet",
-      batch_size: options.batchSize ?? 5000,
-      status: "NOT_IMPLEMENTED",
-      message: "No benchmark was run; no result was measured.",
-    };
+  async bench(_options: { events?: number; batchSize?: number } = {}) {
+    throw new Error("Capability 'cdc.bench' is not enabled on the current deployment; no benchmark was run and no result was measured.");
   }
 }
 
@@ -146,11 +144,7 @@ export class WebhookManager {
       throw new Error(`SSRF Blocked: target ${rawUrl} points to a protected internal address.`);
     }
 
-    return {
-      status: "NOT_IMPLEMENTED",
-      url: rawUrl,
-      message: "No webhook was dispatched; no result was measured.",
-    };
+    throw new Error("Capability 'webhooks.dispatch' is not enabled on the current deployment; no webhook was dispatched.");
   }
 }
 
@@ -158,12 +152,8 @@ export class WebhookManager {
 export class FinOpsManager {
   constructor(private client: ThanatonClient) {}
 
-  async scan(options: FinOpsScanOptions = {}) {
-    return {
-      regions_scanned: (options.regions || "us-east-1").split(","),
-      status: "NOT_IMPLEMENTED",
-      message: "No cloud scan was run; no result was measured.",
-    };
+  async scan(_options: FinOpsScanOptions = {}) {
+    throw new Error("Capability 'finops.scan' is not enabled on the current deployment; no cloud scan was run.");
   }
 }
 
@@ -171,13 +161,32 @@ export class FinOpsManager {
 export class DiagnosticsManager {
   constructor(private client: ThanatonClient) {}
 
-  async record(options: { cgroup?: string; thresholdMb?: number } = {}) {
-    return {
-      engine: "tombstone",
-      cgroup: options.cgroup || "/sys/fs/cgroup/ananke-workload",
-      status: "NOT_IMPLEMENTED",
-      message: "No flight recorder data was captured.",
-    };
+  async record(_options: { cgroup?: string; thresholdMb?: number } = {}) {
+    throw new Error("Capability 'diagnostics.record' is not enabled on the current deployment; no flight recorder data was captured.");
+  }
+
+  async health() {
+    return this.client.health();
+  }
+
+  async readyz(options?: { refresh?: boolean }) {
+    return this.client.readyz(options);
+  }
+
+  async livez() {
+    return this.client.livez();
+  }
+
+  async reliability(limit: number = 25) {
+    return this.client.reliability(limit);
+  }
+
+  async reportClientLog(payload: import("./types.js").ClientLogPayload) {
+    return this.client.reportClientLog(payload);
+  }
+
+  async doctor(options?: { refresh?: boolean; includeEndpoints?: boolean }) {
+    return this.client.doctor(options);
   }
 }
 
@@ -185,13 +194,8 @@ export class DiagnosticsManager {
 export class ChaosManager {
   constructor(private client: ThanatonClient) {}
 
-  async inject(options: { seed?: number; steps?: number; nodes?: number } = {}) {
-    return {
-      engine: "chronofault",
-      seed: options.seed ?? 1337,
-      status: "NOT_IMPLEMENTED",
-      message: "No chaos experiment was run; no result was measured.",
-    };
+  async inject(_options: { seed?: number; steps?: number; nodes?: number } = {}) {
+    throw new Error("Capability 'chaos.inject' is not enabled on the current deployment; no chaos experiment was run.");
   }
 }
 
@@ -199,13 +203,8 @@ export class ChaosManager {
 export class PoolManager {
   constructor(private client: ThanatonClient) {}
 
-  async probe(options: { backend?: string; clients?: number; durationSec?: number } = {}) {
-    return {
-      engine: "sockpool",
-      backend: options.backend || "127.0.0.1:5432",
-      status: "NOT_IMPLEMENTED",
-      message: "No connection-pool probe was run; no result was measured.",
-    };
+  async probe(_options: { backend?: string; clients?: number; durationSec?: number } = {}) {
+    throw new Error("Capability 'pool.probe' is not enabled on the current deployment; no connection-pool probe was run.");
   }
 }
 
@@ -213,13 +212,8 @@ export class PoolManager {
 export class StoragePipeManager {
   constructor(private client: ThanatonClient) {}
 
-  async bench(options: StoragePipeBenchOptions = {}) {
-    return {
-      engine: "s3pipe",
-      size_mb: options.sizeMb ?? 100,
-      status: "NOT_IMPLEMENTED",
-      message: "No storage benchmark was run; no result was measured.",
-    };
+  async bench(_options: StoragePipeBenchOptions = {}) {
+    throw new Error("Capability 'storagePipe.bench' is not enabled on the current deployment; no storage benchmark was run.");
   }
 }
 
@@ -227,13 +221,8 @@ export class StoragePipeManager {
 export class RootfsManager {
   constructor(private client: ThanatonClient) {}
 
-  async mount(options: { rootfsPath?: string; targetDir?: string } = {}) {
-    return {
-      engine: "nbdstream",
-      target_dir: options.targetDir || "/mnt/ananke_rootfs",
-      status: "NOT_IMPLEMENTED",
-      message: "No rootFS device was mounted; no result was measured.",
-    };
+  async mount(_options: { rootfsPath?: string; targetDir?: string } = {}) {
+    throw new Error("Capability 'rootfs.mount' is not enabled on the current deployment; no rootFS device was mounted.");
   }
 }
 
@@ -241,13 +230,8 @@ export class RootfsManager {
 export class DNSManager {
   constructor(private client: ThanatonClient) {}
 
-  async probe(options: { domain?: string; qps?: number; durationSec?: number } = {}) {
-    return {
-      engine: "xdpdns",
-      domain: options.domain || "*.ananke.internal",
-      status: "NOT_IMPLEMENTED",
-      message: "No DNS probe was run; no result was measured.",
-    };
+  async probe(_options: { domain?: string; qps?: number; durationSec?: number } = {}) {
+    throw new Error("Capability 'dns.probe' is not enabled on the current deployment; no DNS probe was run.");
   }
 }
 
@@ -305,7 +289,7 @@ export class ThanatonClient {
         }
       } catch {}
     }
-    this.timeoutMs = options.timeoutMs || 30000;
+    this.timeoutMs = options.timeoutMs || 120000;
 
     this.sandboxes = new SandboxManager(this);
     this.cdc = new CDCManager(this);
@@ -351,6 +335,21 @@ export class ThanatonClient {
   }
 
   async request<T>(method: string, path: string, body?: any, extraHeaders?: Record<string, string>): Promise<T> {
+    // Gated-methods guard (narrow, by design): paths that are admin-only at
+    // the gateway or have no route at all fail closed locally with a clear
+    // message instead of a raw 403/404. Tenant-callable routes that are
+    // merely gated in the MCP allowlist (e.g. /v1/events, /v1/metrics/*,
+    // project waf/domains/scaling) intentionally remain callable here -- they
+    // hit real routes and surface real errors, never fabricated success; the
+    // MCP server remains the gate for the MCP surface. Admin paths pass when
+    // an X-Admin-Secret credential is supplied for this call.
+    const pathOnly = path.split("?")[0];
+    const alwaysBlocked = ["/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe", "/v1/sandboxes/wal/rewind"].some((p) => pathOnly === p || pathOnly.startsWith(p + "/"));
+    const isAdminPath = pathOnly.startsWith("/api/v1/admin/") || pathOnly.startsWith("/api/v1/metrics/fleet/") || pathOnly === "/v1/admin/queries/kill" || pathOnly === "/v1/admin/branches/reap";
+    const hasAdminSecret = !!(extraHeaders?.["X-Admin-Secret"] || extraHeaders?.["X-Admin-Key"]);
+    if (alwaysBlocked || (isAdminPath && !hasAdminSecret)) {
+      throw new ThanatonError(`Capability '${pathOnly}' is not enabled on the current deployment for tenant credentials; no operation was performed. Admin paths require an admin secret.`);
+    }
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -363,7 +362,7 @@ export class ThanatonClient {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
       headers["X-API-Key"] = this.apiKey;
     }
-    if (method.toUpperCase() === "POST" && path === "/v1/execute" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+    if (method.toUpperCase() === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
       headers["Idempotency-Key"] = crypto.randomUUID();
     }
     delete headers["X-Tenant-ID"];
@@ -385,23 +384,51 @@ export class ThanatonClient {
 
         if (!res.ok) {
           const errText = await res.text();
-          if (res.status === 429) {
-            const retryAfter = Number(res.headers.get("Retry-After")) || 5;
-            throw new ThanatonRateLimitError(retryAfter, errText);
+          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
+          const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : undefined;
+          let errorCode: string | undefined;
+          try {
+            const parsedErr = JSON.parse(errText);
+            errorCode = parsedErr?.error_code || parsedErr?.code;
+          } catch {}
+          const meta = {
+            requestId: reqId,
+            errorCode,
+            retryAfter: retryAfterNum && Number.isFinite(retryAfterNum) ? retryAfterNum : undefined,
+          };
+          if (res.status === 401 || res.status === 403) {
+            throw new AuthenticationError(res.status, errText, meta);
+          } else if (res.status === 402) {
+            throw new InsufficientCreditsError(errText, meta);
+          } else if (res.status === 429) {
+            const retryAfter = meta.retryAfter || 5;
+            throw new ThanatonRateLimitError(retryAfter, errText, meta);
           } else if (res.status === 503) {
-            throw new ThanatonCapacityError(errText);
+            throw new ServiceUnavailableError(errText, meta);
           } else if (res.status === 400 && (errText.toLowerCase().includes("fuel") || errText.toLowerCase().includes("budget"))) {
             throw new EschatonFuelExhaustedError(errText);
           }
-          throw new ThanatonAPIError(res.status, errText);
+          throw new ThanatonAPIError(res.status, errText, meta);
         }
 
+        const journalPending = res.headers.get("x-journal-pending") || res.headers.get("X-Journal-Pending") || "";
+        const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
         const text = await res.text();
         if (!text || !text.trim()) {
           return {} as T;
         }
         try {
-          return JSON.parse(text) as T;
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            if (journalPending === "1") {
+              parsed._warnings = [...(parsed._warnings || []), "Event journal write pending; command provenance is spooled and not yet persisted."];
+            }
+            if (reqId && !parsed.request_id && !parsed._request_id) {
+              Object.defineProperty(parsed, "_request_id", { value: reqId, enumerable: false, configurable: true });
+            }
+          }
+          return parsed as T;
         } catch {
           return text as unknown as T;
         }
@@ -411,7 +438,8 @@ export class ThanatonClient {
         if (err instanceof ThanatonError && !(err instanceof ThanatonConnectionError)) {
           throw err;
         }
-        if (attempt === 0) {
+        const canRetry = ["GET", "HEAD", "DELETE", "POST"].includes(method.toUpperCase());
+        if (attempt === 0 && canRetry) {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
@@ -485,9 +513,9 @@ export class ThanatonClient {
     }
   }
 
-  /** List available pre-baked Golden AMI runtimes */
+  /** List available starter templates (the control-plane equivalent of Golden AMIs). */
   async listGoldenAMIs(): Promise<any> {
-    return this.request("GET", "/v1/golden-amis");
+    return this.request("GET", "/api/v1/starters");
   }
 
   /** Capture running guest RAM state (not implemented by control plane) */
@@ -787,8 +815,8 @@ export class ThanatonClient {
   /**
    * Fetch physical cluster host telemetry (CPU, RAM used/total, active sandboxes, PPS).
    */
-  async getClusterMetrics(): Promise<import("./types.js").ClusterMetricsResult> {
-    return this.request<import("./types.js").ClusterMetricsResult>("GET", "/api/v1/admin/metrics/live");
+  async getClusterMetrics(adminSecret?: string): Promise<import("./types.js").ClusterMetricsResult> {
+    return this.request<import("./types.js").ClusterMetricsResult>("GET", "/api/v1/admin/metrics/live", undefined, adminSecret ? { "X-Admin-Secret": adminSecret } : undefined);
   }
 
   /**
@@ -822,23 +850,23 @@ export class ThanatonClient {
   }
 
   /** Thanaton fleet aggregate metrics with provenance. */
-  async getThanatonFleetMetrics(): Promise<any> {
-    return this.request<any>("GET", "/api/v1/metrics/fleet/overview");
+  async getThanatonFleetMetrics(adminSecret?: string): Promise<any> {
+    return this.request<any>("GET", "/api/v1/metrics/fleet/overview", undefined, adminSecret ? { "X-Admin-Secret": adminSecret } : undefined);
   }
 
   /** Per-project records from the Thanaton fleet control plane. */
-  async getThanatonFleetProjects(): Promise<any> {
-    return this.request<any>("GET", "/api/v1/metrics/fleet/projects");
+  async getThanatonFleetProjects(adminSecret?: string): Promise<any> {
+    return this.request<any>("GET", "/api/v1/metrics/fleet/projects", undefined, adminSecret ? { "X-Admin-Secret": adminSecret } : undefined);
   }
 
   /** Deployment build duration and snapshot size metrics. */
-  async getThanatonFleetDeployments(): Promise<any> {
-    return this.request<any>("GET", "/api/v1/metrics/fleet/deployments");
+  async getThanatonFleetDeployments(adminSecret?: string): Promise<any> {
+    return this.request<any>("GET", "/api/v1/metrics/fleet/deployments", undefined, adminSecret ? { "X-Admin-Secret": adminSecret } : undefined);
   }
 
   /** Volume snapshot inventory and measured sizes. */
-  async getThanatonFleetSnapshots(): Promise<any> {
-    return this.request<any>("GET", "/api/v1/metrics/fleet/snapshots");
+  async getThanatonFleetSnapshots(adminSecret?: string): Promise<any> {
+    return this.request<any>("GET", "/api/v1/metrics/fleet/snapshots", undefined, adminSecret ? { "X-Admin-Secret": adminSecret } : undefined);
   }
 
   /**
@@ -1190,14 +1218,128 @@ for row in conn.execute(query):
   }
 
   /**
-   * Dual-Probe: Execute physical hardware health and network reachability probe.
+   * @deprecated Use `client.health()` or `client.readyz()` instead.
+   * /api/v1/health/dual-probe is retired and not enabled on the current deployment.
    */
-  async dualProbe(target: string = "all"): Promise<any> {
-    try {
-      return await this.request("POST", "/api/v1/health/dual-probe", { target });
-    } catch {
-      return await this.request("GET", "/health");
+  async dualProbe(_target: string = "all"): Promise<never> {
+    throw new ThanatonError(
+      "Capability '/api/v1/health/dual-probe' (dualProbe) is retired and not enabled on the current deployment. Use client.health() or client.readyz() instead."
+    );
+  }
+
+  private async probeRaw(
+    path: string,
+    options: { method?: string; body?: any; withAuth?: boolean } = {}
+  ): Promise<{
+    ok: boolean;
+    httpStatus: number;
+    latencyMs: number;
+    requestId: string;
+    rawBody: string;
+    data: any;
+    networkError?: string;
+  }> {
+    const url = `${this.baseUrl}${path}`;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (options.withAuth !== false && this.apiKey) {
+      headers["Authorization"] = `Bearer ${this.apiKey}`;
+      headers["X-API-Key"] = this.apiKey;
     }
+    const started = Date.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 15000));
+    try {
+      const res = await fetch(url, {
+        method: options.method || "GET",
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - started;
+      const requestId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+      const rawBody = await res.text().catch(() => "");
+      let data: any = null;
+      try {
+        data = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        data = null;
+      }
+      return { ok: res.ok, httpStatus: res.status, latencyMs, requestId, rawBody, data };
+    } catch (err: any) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        latencyMs: Date.now() - started,
+        requestId: "",
+        rawBody: "",
+        data: null,
+        networkError: err?.message || String(err),
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Probe public gateway health (GET /healthz).
+   */
+  async health(): Promise<import("./types.js").HealthStatus> {
+    const probe = await this.probeRaw("/healthz", { withAuth: false });
+    if (!probe.ok || !probe.data || typeof probe.data !== "object") {
+      throw new ThanatonAPIError(probe.httpStatus || 0, probe.networkError || probe.rawBody || "Invalid /healthz response", {
+        requestId: probe.requestId,
+      });
+    }
+    return {
+      ...probe.data,
+      http_status: probe.httpStatus,
+      ...(probe.requestId ? { request_id: probe.requestId } : {}),
+    };
+  }
+
+  /**
+   * Probe gateway readiness (GET /readyz). Never discards 503 JSON payloads.
+   */
+  async readyz(options: { refresh?: boolean } = {}): Promise<import("./types.js").ReadyzStatus> {
+    const path = options.refresh ? "/readyz?refresh=1" : "/readyz";
+    const probe = await this.probeRaw(path, { withAuth: false });
+    if (probe.httpStatus === 0) {
+      throw new ThanatonConnectionError(this.baseUrl, probe.networkError || "connection failed");
+    }
+    if (probe.data && typeof probe.data === "object") {
+      return {
+        ...probe.data,
+        ready: Boolean(probe.data.ready) && probe.httpStatus === 200,
+        http_status: probe.httpStatus,
+        ...(probe.requestId ? { request_id: probe.requestId } : {}),
+      };
+    }
+    return {
+      ready: false,
+      http_status: probe.httpStatus,
+      ...(probe.requestId ? { request_id: probe.requestId } : {}),
+      raw_body: probe.rawBody,
+    };
+  }
+
+  /**
+   * Probe gateway liveness (GET /livez).
+   */
+  async livez(): Promise<import("./types.js").LivezStatus> {
+    const probe = await this.probeRaw("/livez", { withAuth: false });
+    if (!probe.ok || !probe.data || typeof probe.data !== "object") {
+      throw new ThanatonAPIError(probe.httpStatus || 0, probe.networkError || probe.rawBody || "Invalid /livez response", {
+        requestId: probe.requestId,
+      });
+    }
+    return {
+      ...probe.data,
+      http_status: probe.httpStatus,
+      ...(probe.requestId ? { request_id: probe.requestId } : {}),
+    };
   }
 
   // ==========================================================================
@@ -1354,8 +1496,8 @@ for row in conn.execute(query):
   /**
    * Run AST preflight check via Eschaton.
    */
-  async preflightCheck(sourceCode: string, languageId: number = 204): Promise<any> {
-    return this.eschaton.preflightCheck(sourceCode, languageId);
+  async preflightCheck(sourceCode: string, languageId: number = 204, suite?: string): Promise<any> {
+    return this.eschaton.preflightCheck(sourceCode, languageId, suite);
   }
 
   /**
@@ -1371,6 +1513,29 @@ for row in conn.execute(query):
     });
   }
 
+  /** Fetch project logs by slug. */
+  async getLogs(projectSlug: string): Promise<any> {
+    return this.request("GET", `/api/v1/projects/${encodeURIComponent(projectSlug)}/logs`);
+  }
+
+  /** List/set/delete project environment variables. */
+  async manageEnv(projectId: string, action: "list" | "set" | "delete" = "list", options: { key?: string; value?: string; environment?: string } = {}): Promise<any> {
+    if (action === "list") {
+      return this.request("GET", `/api/v1/projects/env?project_id=${encodeURIComponent(projectId)}`);
+    }
+    if (action === "set") {
+      return this.request("POST", "/api/v1/projects/env", { project_id: projectId, key: options.key, value: options.value, environment: options.environment || "all" });
+    }
+    return this.request("DELETE", `/api/v1/projects/env?project_id=${encodeURIComponent(projectId)}&key=${encodeURIComponent(options.key || "")}`);
+  }
+
+  /** Build a fully authenticated SSE stream URL (single-use 30s ticket appended). */
+  async streamUrl(scope: "logs:stream" | "telemetry:stream" = "logs:stream"): Promise<string> {
+    const { ticket } = await this.createStreamTicket(scope);
+    const path = scope === "telemetry:stream" ? "/api/v1/telemetry/stream" : "/api/v1/logs/stream";
+    return `${this.baseUrl}${path}?ticket=${encodeURIComponent(ticket)}`;
+  }
+
   /**
    * Inspect active account identity and quotas.
    */
@@ -1382,14 +1547,306 @@ for row in conn.execute(query):
    * Fetch user-level usage and quota metrics.
    */
   async userMetrics(): Promise<any> {
-    return this.request("GET", "/api/v1/user/metrics");
+    return this.request("GET", "/v1/user/metrics");
   }
 
   /**
    * Fetch control-plane reliability and SLA metrics.
    */
-  async reliability(): Promise<any> {
-    return this.request("GET", "/api/v1/reliability");
+  async reliability(limit: number = 25): Promise<import("./types.js").ReliabilityReport> {
+    const clamped = Math.max(1, Math.min(100, Math.floor(Number.isFinite(limit) ? limit : 25)));
+    return this.request<import("./types.js").ReliabilityReport>("GET", `/v1/user/reliability?limit=${clamped}`);
+  }
+
+  /**
+   * Fetch authenticated tenant account status (GET /v1/account).
+   */
+  async getAccount(): Promise<import("./types.js").AccountInfo> {
+    return this.request<import("./types.js").AccountInfo>("GET", "/v1/account");
+  }
+
+  /**
+   * Fetch authenticated tenant credit balance and daily quota usage (GET /v1/account/usage).
+   */
+  async getAccountUsage(): Promise<import("./types.js").AccountUsage> {
+    return this.request<import("./types.js").AccountUsage>("GET", "/v1/account/usage");
+  }
+
+  /**
+   * Fetch tenant resource quotas (GET /api/v1/user/quotas).
+   */
+  async getUserQuotas(): Promise<any> {
+    return this.request("GET", "/api/v1/user/quotas");
+  }
+
+  /**
+   * Fetch recent tenant-scoped logs (GET /api/v1/logs/recent).
+   */
+  async getRecentLogs(): Promise<any> {
+    return this.request("GET", "/api/v1/logs/recent");
+  }
+
+  /**
+   * Discover public gateway endpoint catalog (GET /v1/endpoints).
+   */
+  async getEndpoints(): Promise<any> {
+    return this.request("GET", "/v1/endpoints");
+  }
+
+  /**
+   * Fetch billing rate card (GET /v1/billing/rate-card).
+   */
+  async getRateCard(): Promise<any> {
+    return this.request("GET", "/v1/billing/rate-card");
+  }
+
+  /**
+   * Submit a client-side diagnostic or error log event (POST /v1/telemetry/client-logs).
+   */
+  async reportClientLog(payload: import("./types.js").ClientLogPayload): Promise<any> {
+    return this.request("POST", "/v1/telemetry/client-logs", payload);
+  }
+
+  /**
+   * Run the 7-step non-admin, zero-credit diagnostic matrix.
+   */
+  async doctor(options: { refresh?: boolean; includeEndpoints?: boolean } = {}): Promise<import("./types.js").DoctorReport> {
+    const checks: import("./types.js").DoctorCheck[] = [];
+    const hasKey = Boolean(this.apiKey && this.apiKey.trim());
+    const nowIso = () => new Date().toISOString();
+
+    let urlValid = false;
+    try {
+      const u = new URL(this.baseUrl);
+      urlValid = u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      urlValid = false;
+    }
+    if (!urlValid) {
+      checks.push({
+        name: "config",
+        status: "FAIL",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { base_url: this.baseUrl, has_api_key: hasKey },
+        raw_error: `Invalid gateway base URL: ${this.baseUrl}`,
+        remediation: "Set NEPHIS_BASE_URL to a valid http(s) URL.",
+      });
+    } else if (!hasKey) {
+      checks.push({
+        name: "config",
+        status: "WARN",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { base_url: this.baseUrl, has_api_key: false },
+        raw_error: "No API key resolved from options, environment, or ~/.nephis/credentials.json",
+        remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+      });
+    } else {
+      checks.push({
+        name: "config",
+        status: "PASS",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { base_url: this.baseUrl, has_api_key: true },
+        raw_error: null,
+        remediation: null,
+      });
+    }
+
+    const healthProbe = await this.probeRaw("/healthz", { withAuth: false });
+    const hStatus = String(healthProbe.data?.status || "").toLowerCase();
+    const hOk = healthProbe.ok && healthProbe.data && (hStatus === "ok" || hStatus === "healthy");
+    const hDegraded = healthProbe.ok && healthProbe.data && hStatus === "degraded";
+    checks.push({
+      name: "gateway_healthz",
+      status: hOk ? "PASS" : hDegraded ? "WARN" : "FAIL",
+      http_status: healthProbe.httpStatus || null,
+      latency_ms: healthProbe.latencyMs,
+      request_id: healthProbe.requestId || null,
+      observed_at: nowIso(),
+      detail: healthProbe.data || null,
+      raw_error: hOk ? null : (healthProbe.networkError || healthProbe.rawBody || `Unexpected health status: ${hStatus || "invalid JSON"}`),
+      remediation: hOk ? null : "Inspect degraded upstream(s) and request_id.",
+    });
+
+    const readyzProbe = await this.probeRaw(options.refresh ? "/readyz?refresh=1" : "/readyz", { withAuth: false });
+    const rOk = readyzProbe.httpStatus === 200 && readyzProbe.data?.ready === true;
+    checks.push({
+      name: "gateway_readyz",
+      status: rOk ? "PASS" : "FAIL",
+      http_status: readyzProbe.httpStatus || null,
+      latency_ms: readyzProbe.latencyMs,
+      request_id: readyzProbe.requestId || null,
+      observed_at: nowIso(),
+      detail: readyzProbe.data || null,
+      raw_error: rOk ? null : (readyzProbe.networkError || readyzProbe.rawBody || `Readiness failed with HTTP ${readyzProbe.httpStatus}`),
+      remediation: rOk ? null : "Mutations may return 503 until failing upstream/event-journal recovers.",
+    });
+
+    if (!hasKey) {
+      checks.push({
+        name: "auth_and_account",
+        status: "SKIP",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { reason: "SKIP_NO_KEY" },
+        raw_error: null,
+        remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+      });
+      checks.push({
+        name: "credits_and_usage",
+        status: "SKIP",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { reason: "SKIP_NO_KEY" },
+        raw_error: null,
+        remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+      });
+      checks.push({
+        name: "reliability",
+        status: "SKIP",
+        http_status: null,
+        latency_ms: 0,
+        request_id: null,
+        observed_at: nowIso(),
+        detail: { reason: "SKIP_NO_KEY" },
+        raw_error: null,
+        remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+      });
+    } else {
+      const acctProbe = await this.probeRaw("/v1/account", { withAuth: true });
+      const acctOk = acctProbe.httpStatus === 200 && acctProbe.data?.active === true && acctProbe.data?.is_credits_expired !== true;
+      checks.push({
+        name: "auth_and_account",
+        status: acctOk ? "PASS" : "FAIL",
+        http_status: acctProbe.httpStatus || null,
+        latency_ms: acctProbe.latencyMs,
+        request_id: acctProbe.requestId || null,
+        observed_at: nowIso(),
+        detail: acctProbe.data || null,
+        raw_error: acctOk ? null : (acctProbe.networkError || acctProbe.rawBody || `Account check failed (HTTP ${acctProbe.httpStatus})`),
+        remediation: acctOk ? null : "Verify/rotate API key or renew expired credits.",
+      });
+
+      const usageProbe = await this.probeRaw("/v1/account/usage", { withAuth: true });
+      if (usageProbe.httpStatus !== 200 || !usageProbe.data) {
+        checks.push({
+          name: "credits_and_usage",
+          status: "FAIL",
+          http_status: usageProbe.httpStatus || null,
+          latency_ms: usageProbe.latencyMs,
+          request_id: usageProbe.requestId || null,
+          observed_at: nowIso(),
+          detail: usageProbe.data || null,
+          raw_error: usageProbe.networkError || usageProbe.rawBody || `HTTP ${usageProbe.httpStatus}`,
+          remediation: "Verify API key and inspect /v1/account/usage.",
+        });
+      } else {
+        const bal = Number(usageProbe.data.balance_credits ?? 0);
+        const dailyLimit = Number(usageProbe.data.daily_limit_cr ?? 0);
+        const dailyUsage = Number(usageProbe.data.daily_usage_cr ?? 0);
+        const exhausted = bal <= 0 || (dailyLimit > 0 && dailyUsage >= dailyLimit);
+        const lowOrNear = !exhausted && (bal < 50 || (dailyLimit > 0 && dailyUsage / dailyLimit > 0.9));
+        checks.push({
+          name: "credits_and_usage",
+          status: exhausted ? "FAIL" : lowOrNear ? "WARN" : "PASS",
+          http_status: usageProbe.httpStatus,
+          latency_ms: usageProbe.latencyMs,
+          request_id: usageProbe.requestId || null,
+          observed_at: nowIso(),
+          detail: usageProbe.data,
+          raw_error: exhausted ? `Credits exhausted or daily quota reached (balance_credits=${bal})` : null,
+          remediation: exhausted || lowOrNear ? "Top up credits or wait for 00:00 UTC daily quota reset." : null,
+        });
+      }
+
+      const relProbe = await this.probeRaw("/v1/user/reliability?limit=10", { withAuth: true });
+      if (relProbe.httpStatus !== 200 || !relProbe.data) {
+        checks.push({
+          name: "reliability",
+          status: "FAIL",
+          http_status: relProbe.httpStatus || null,
+          latency_ms: relProbe.latencyMs,
+          request_id: relProbe.requestId || null,
+          observed_at: nowIso(),
+          detail: relProbe.data || null,
+          raw_error: relProbe.networkError || relProbe.rawBody || `HTTP ${relProbe.httpStatus}`,
+          remediation: "Check /v1/user/reliability and trace request_id.",
+        });
+      } else {
+        const verdict = String(relProbe.data.overall_system_verdict || "").toUpperCase();
+        const alerts = Array.isArray(relProbe.data.active_system_alerts) ? relProbe.data.active_system_alerts : [];
+        const relStatus = verdict === "UP" && alerts.length === 0
+          ? "PASS"
+          : (verdict === "DOWN" || verdict === "UNCONFIGURED")
+            ? "FAIL"
+            : "WARN";
+        checks.push({
+          name: "reliability",
+          status: relStatus,
+          http_status: relProbe.httpStatus,
+          latency_ms: relProbe.latencyMs,
+          request_id: relProbe.requestId || null,
+          observed_at: nowIso(),
+          detail: {
+            overall_system_verdict: verdict,
+            active_system_alerts: alerts,
+            tenant_request_summary: relProbe.data.tenant_request_summary || null,
+          },
+          raw_error: relStatus === "PASS" ? null : `System verdict=${verdict}, active_alerts=${alerts.length}`,
+          remediation: relStatus === "PASS" ? null : "Check active_system_alerts and trace failing request_ids.",
+        });
+      }
+    }
+
+    const preflightProbe = await this.probeRaw("/v1/execute/preflight", {
+      method: "POST",
+      body: { source_code: "print(1)", language_id: 204 },
+      withAuth: hasKey,
+    });
+    const preflightOk =
+      preflightProbe.httpStatus === 200 &&
+      preflightProbe.data?.allowed === true &&
+      preflightProbe.data?.verdict === "allowed" &&
+      preflightProbe.data?.recommended_backend === "eschaton";
+    checks.push({
+      name: "preflight_engine",
+      status: preflightOk ? "PASS" : "FAIL",
+      http_status: preflightProbe.httpStatus || null,
+      latency_ms: preflightProbe.latencyMs,
+      request_id: preflightProbe.requestId || null,
+      observed_at: nowIso(),
+      detail: preflightProbe.data || null,
+      raw_error: preflightOk ? null : (preflightProbe.networkError || preflightProbe.rawBody || `Unexpected preflight response (HTTP ${preflightProbe.httpStatus})`),
+      remediation: preflightOk ? null : "Verify Eschaton preflight / gateway routing.",
+    });
+
+    const hasFail = checks.some((c) => c.status === "FAIL");
+    const hasWarnOrSkip = checks.some((c) => c.status === "WARN" || c.status === "SKIP");
+    const overall_verdict: "HEALTHY" | "DEGRADED" | "FAIL" = hasFail ? "FAIL" : hasWarnOrSkip ? "DEGRADED" : "HEALTHY";
+
+    const report: import("./types.js").DoctorReport = {
+      overall_verdict,
+      base_url: this.baseUrl,
+      observed_at: nowIso(),
+      checks,
+    };
+    if (options.includeEndpoints) {
+      const epProbe = await this.probeRaw("/v1/endpoints", { withAuth: false });
+      report.endpoints = epProbe.ok ? epProbe.data : { error: epProbe.rawBody || epProbe.networkError, http_status: epProbe.httpStatus };
+    }
+    return report;
   }
 
   /**
@@ -1406,9 +1863,7 @@ for row in conn.execute(query):
     name: string,
     options: { environment?: string; rate_limit_rps?: number } = {}
   ): Promise<any> {
-    return this.request("POST", "/v1/auth/keys", {
-      body: { name, ...options },
-    });
+    return this.request("POST", "/v1/auth/keys", { name, ...options });
   }
 
   /**
@@ -1429,9 +1884,7 @@ for row in conn.execute(query):
    * Issue a short-lived single-use SSE stream ticket.
    */
   async createStreamTicket(scope: "*" | "logs:stream" | "telemetry:stream" = "*"): Promise<{ ticket: string; expires_in?: number }> {
-    return this.request("POST", "/v1/auth/stream-ticket", {
-      body: { scope },
-    });
+    return this.request("POST", "/v1/auth/stream-ticket", { scope });
   }
 
   /**
@@ -1546,16 +1999,14 @@ export class AgentEnvManager {
   constructor(private readonly client: ThanatonClient) {}
 
   async up(options: AgentEnvUpOptions = {}): Promise<AgentEnvUpResult> {
-    return this.client.request<AgentEnvUpResult>("POST", "/v1/agent-env/up", {
-      body: options,
-    });
+    return this.client.request<AgentEnvUpResult>("POST", "/v1/agent-env/up", options);
   }
 
   async checkpoint(envId: string): Promise<AgentEnvCheckpointResult> {
     return this.client.request<AgentEnvCheckpointResult>(
       "POST",
       `/v1/agent-env/${encodeURIComponent(envId)}/checkpoint`,
-      { body: {} }
+      {}
     );
   }
 
@@ -1563,13 +2014,11 @@ export class AgentEnvManager {
     return this.client.request<AgentEnvRollbackResult>(
       "POST",
       `/v1/agent-env/${encodeURIComponent(envId)}/rollback`,
-      { body: { checkpoint_id: checkpointId } }
+      { checkpoint_id: checkpointId }
     );
   }
 
   async speculate(options: AgentEnvSpeculateOptions): Promise<AgentEnvSpeculateResult> {
-    return this.client.request<AgentEnvSpeculateResult>("POST", "/v1/agent-env/speculate", {
-      body: options,
-    });
+    return this.client.request<AgentEnvSpeculateResult>("POST", "/v1/agent-env/speculate", options);
   }
 }

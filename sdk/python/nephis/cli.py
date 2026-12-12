@@ -30,6 +30,10 @@ if str(sdk_python_dir) not in sys.path:
     sys.path.insert(0, str(sdk_python_dir))
 
 try:
+    from nephis import __version__ as _NEPHIS_VERSION
+except Exception:
+    _NEPHIS_VERSION = "1.1.1"
+try:
     from nephis.client import Client as NephisCoreClient
     from nephis.exceptions import AnankeError
     from nephis.license import LicenseAuthority, LicenseToken, LicenseError
@@ -171,45 +175,135 @@ def cmd_login(args):
     print("[+] API key saved to ~/.nephis/credentials.json (key value hidden).")
 
 def cmd_status(args):
-    endpoints = [
-        ("Nephis Unified Gateway", "https://nephis.theeducode.com/health"),
-        ("Thanaton MicroVM Engine", "https://thanaton.theeducode.com/health"),
-        ("Mnemon-DB Postgres Engine", "https://mnemon.theeducode.com/health"),
-        ("Eschaton Online Judge", "https://eschaton.theeducode.com/health"),
+    from .diagnostics import _probe_gateway_raw
+
+    base_url = resolve_base_url().rstrip("/")
+    targets = [
+        ("Nephis Gateway Health", f"{base_url}/healthz", "healthz"),
+        ("Nephis Gateway Ready", f"{base_url}/readyz", "readyz"),
     ]
+    if getattr(args, "all_hosts", False):
+        targets.extend([
+            ("Thanaton Direct", "https://thanaton.theeducode.com/health", "healthz"),
+            ("Mnemon Direct", "https://mnemon.theeducode.com/health", "healthz"),
+            ("Eschaton Direct", "https://eschaton.theeducode.com/health", "healthz"),
+        ])
+
+    results = []
     rows = []
     any_failed = False
-    for name, url in endpoints:
-        req = urllib.request.Request(url, headers={"User-Agent": "Nephis-CLI/2.4.0 (Windows NT 10.0; Win64; x64)"})
-        t0 = time.time()
-        try:
-            with urllib.request.urlopen(req, timeout=5) as r:
-                lat = (time.time() - t0) * 1000.0
-                body = r.read().decode("utf-8", errors="replace")
-                reported_status = ""
-                try:
-                    parsed = json.loads(body)
-                    if isinstance(parsed, dict):
-                        reported_status = str(parsed.get("status") or "").lower()
-                except Exception:
-                    pass
-                if reported_status in ("degraded", "critical", "unhealthy", "down", "fail"):
-                    any_failed = True
-                    status_str = f"{reported_status.upper()} (HTTP {r.status}) in {lat:.1f}ms"
-                else:
-                    label = reported_status.upper() if reported_status else "ONLINE"
-                    status_str = f"{label} ({r.status}) in {lat:.1f}ms"
-        except urllib.error.HTTPError as e:
-            lat = (time.time() - t0) * 1000.0
+    for name, full_url, kind in targets:
+        parsed_u = urllib.parse.urlparse(full_url)
+        host_base = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        path = parsed_u.path + (f"?{parsed_u.query}" if parsed_u.query else "")
+        probe = _probe_gateway_raw(host_base, path, timeout=5.0)
+        data = probe["data"] if isinstance(probe["data"], dict) else None
+
+        if kind == "readyz":
+            ok = probe["http_status"] == 200 and data is not None and data.get("ready") is True
+            label = "READY" if ok else "NOT_READY"
+        else:
+            reported = str((data or {}).get("status", "")).lower()
+            ok = probe["ok"] and data is not None and reported in ("ok", "healthy", "up")
+            label = reported.upper() if reported else ("INVALID_JSON" if probe["ok"] else "FAIL")
+
+        if not ok:
             any_failed = True
-            status_str = f"FAIL (HTTP {e.code}) in {lat:.1f}ms"
-        except Exception as ex:
-            any_failed = True
-            status_str = f"UNREACHABLE ({ex.__class__.__name__}: {ex})"
-        rows.append([name, url, status_str])
-    print_table(["ENGINE", "ENDPOINT", "HEALTH STATUS"], rows)
+
+        lat = probe["latency_ms"]
+        req_id = probe["request_id"] or "-"
+        if probe["network_error"]:
+            status_str = f"UNREACHABLE ({probe['network_error']})"
+        elif ok:
+            status_str = f"{label} (HTTP {probe['http_status']}) in {lat}ms"
+        else:
+            status_str = f"FAIL:{label} (HTTP {probe['http_status']}) in {lat}ms"
+
+        results.append({
+            "engine": name,
+            "endpoint": full_url,
+            "ok": ok,
+            "status": label,
+            "http_status": probe["http_status"],
+            "latency_ms": lat,
+            "request_id": probe["request_id"] or None,
+            "detail": data,
+            "error": probe["network_error"] or (None if ok else probe["raw_body"][:200]),
+        })
+        rows.append([name, full_url, status_str, req_id])
+
+    if getattr(args, "json", False):
+        print(json.dumps({"base_url": base_url, "healthy": not any_failed, "checks": results}, indent=2))
+    else:
+        print_table(["ENGINE", "ENDPOINT", "STATUS", "REQUEST_ID"], rows)
+
     if any_failed:
         sys.exit(1)
+
+
+def cmd_usage(args):
+    client = get_client()
+    try:
+        data = client.get_account_usage()
+    except Exception as e:
+        print(f"[!] Usage check failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return
+    print(f"Balance Credits : {data.get('balance_credits', '—')}")
+    print(f"Daily Usage (CR): {data.get('daily_usage_cr', '—')} / {data.get('daily_limit_cr', '—')}")
+    if data.get("tier"):
+        print(f"Tier            : {data.get('tier')}")
+
+
+def cmd_metrics(args):
+    client = get_client()
+    try:
+        data = client.user_metrics()
+    except Exception as e:
+        print(f"[!] User metrics check failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return
+    print(json.dumps(data, indent=2))
+
+
+def cmd_endpoints(args):
+    client = get_client()
+    try:
+        data = client.get_endpoints()
+    except Exception as e:
+        print(f"[!] Endpoints lookup failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return
+    print(json.dumps(data, indent=2))
+
+
+def cmd_doctor(args):
+    from .diagnostics import render_doctor_text, run_doctor
+
+    base_url = resolve_base_url()
+    api_key = resolve_api_key(base_url=base_url) or ""
+    report = run_doctor(
+        base_url,
+        api_key,
+        refresh=bool(getattr(args, "refresh", False)),
+        include_endpoints=bool(getattr(args, "include_endpoints", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_doctor_text(report))
+
+    verdict = report.get("overall_verdict", "FAIL")
+    if verdict == "FAIL":
+        sys.exit(1)
+    if verdict == "DEGRADED":
+        sys.exit(1 if getattr(args, "strict", False) else 2)
 
 
 def cmd_reliability(args):
@@ -225,19 +319,29 @@ def cmd_reliability(args):
         return
 
     verdict = data.get("overall_system_verdict", "UNKNOWN")
-    print(f"System Verdict: {verdict} (tenant={data.get('tenant_id', '-')}, observed_at={data.get('observed_at', '-')})")
+    req_id = data.get("request_id") or "-"
+    cached = data.get("cached")
+    print(f"System Verdict: {verdict} (tenant={data.get('tenant_id', '-')}, request_id={req_id}, cached={cached}, observed_at={data.get('observed_at', '-')})")
     sys_rows = []
     for svc in data.get("system_status") or []:
         t1 = f"{svc.get('tier1_passed', 0)}/{svc.get('tier1_total', 0)}"
+        t2_total = svc.get("tier2_total")
+        t2 = f"{svc.get('tier2_passed', 0)}/{t2_total}" if t2_total is not None else "-"
+        reason = svc.get("status_reason") or svc.get("raw_error") or "-"
         sys_rows.append([
             svc.get("service", "-"),
             svc.get("status", "-"),
             t1,
+            t2,
             f"{svc.get('latency_ms', 0)}ms",
-            svc.get("raw_error") or "-",
+            reason,
         ])
     if sys_rows:
-        print_table(["ENGINE", "STATUS", "TIER1", "LATENCY", "ERROR"], sys_rows)
+        print_table(["ENGINE", "STATUS", "TIER1", "TIER2", "LATENCY", "REASON / ERROR"], sys_rows)
+
+    ua = data.get("upstream_analytics")
+    if ua and isinstance(ua, dict):
+        print(f"Upstream Analytics: {json.dumps(ua)}")
 
     summary = data.get("tenant_request_summary") or {}
     rate = summary.get("success_rate_pct")
@@ -882,7 +986,7 @@ PRODUCT_SUITES = {
 def get_nephis_categorized_help():
     lines = [
         "=" * 88,
-        " NEPHIS UNIFIED CONTROL PLANE & CLI (v2.4.0)",
+        f" NEPHIS UNIFIED CONTROL PLANE & CLI (v{_NEPHIS_VERSION})",
         " Autonomous Compute, Polyglot Execution & Zero-Copy Database Substrate",
         "=" * 88,
         "",
@@ -898,8 +1002,14 @@ def get_nephis_categorized_help():
         "CORE COMMANDS & IDENTITY:",
         " whoami Inspect account identity, organization, tier, and remaining credits",
         " balance Quick compute credits check and expiration days",
+        " usage Inspect credit balance and daily quota usage (/v1/account/usage)",
+        " metrics Inspect tenant-scoped usage metrics (/v1/user/metrics)",
+        " endpoints Discover public gateway endpoint catalog (/v1/endpoints)",
+        " reliability Inspect tenant reliability, Tier 1/2 readiness, and request traces",
+        " events Inspect server-measured command provenance (/v1/events)",
+        " doctor Run 7-step non-admin, zero-credit API & engine diagnostics (alias: api-check)",
         " login Save and verify an API key",
-        " status Check live connectivity and latency across all cloud engines",
+        " status Check live gateway health (/healthz) and readiness (/readyz)",
         "",
     ]
     for key, suite in PRODUCT_SUITES.items():
@@ -1104,6 +1214,7 @@ def main():
         sys.argv.pop(1)
 
     parser = argparse.ArgumentParser(prog="nephisctl", description="Unified Ananke Control Plane & Infrastructure CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_NEPHIS_VERSION}")
     parser.format_help = get_nephis_categorized_help
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -1123,8 +1234,30 @@ def main():
     p_login.set_defaults(func=cmd_login)
 
     # 0d. Health & Platform Status
-    p_status = subparsers.add_parser("status", help="Check live operational status of all Nephis cloud engines")
+    p_status = subparsers.add_parser("status", help="Check live gateway health (/healthz) and readiness (/readyz)")
+    p_status.add_argument("--all-hosts", action="store_true", help="Also probe direct engine hostnames")
+    p_status.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_status.set_defaults(func=cmd_status)
+
+    # 0d-1. Usage, Metrics, Endpoints, Doctor
+    p_usage = subparsers.add_parser("usage", help="Inspect tenant credit balance and daily quota usage")
+    p_usage.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_usage.set_defaults(func=cmd_usage)
+
+    p_metrics = subparsers.add_parser("metrics", help="Inspect tenant-scoped usage metrics")
+    p_metrics.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_metrics.set_defaults(func=cmd_metrics)
+
+    p_endpoints = subparsers.add_parser("endpoints", help="Discover public gateway endpoint catalog")
+    p_endpoints.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_endpoints.set_defaults(func=cmd_endpoints)
+
+    p_doctor = subparsers.add_parser("doctor", aliases=["api-check"], help="Run 7-step non-admin, zero-credit API diagnostics")
+    p_doctor.add_argument("--refresh", action="store_true", help="Bypass readiness cache (?refresh=1)")
+    p_doctor.add_argument("--include-endpoints", action="store_true", help="Include /v1/endpoints catalog")
+    p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
+    p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     # 0d-2. Tenant-scoped reliability & request traceability
     p_rel = subparsers.add_parser("reliability", help="Inspect tenant reliability, Tier 1 engine readiness, and recent request_id traces")

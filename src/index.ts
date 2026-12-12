@@ -19,21 +19,25 @@ import { execSync } from "node:child_process";
 import { checkTenantScope } from "./tenant-scope.js";
 
 const CANONICAL_BASE_URL = "https://nephis.theeducode.com";
-const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/1.0.0";
+const MCP_SERVER_VERSION = "1.1.1";
+const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/${MCP_SERVER_VERSION}`;
 
-function resolveBaseUrl(): string {
-  const envUrl = process.env.NEPHIS_BASE_URL || process.env.NEPHIS_API_URL || process.env.CIEL_BASE_URL || process.env.THANATON_API_URL;
+function resolveGatewayUrl(): string {
+  const envUrl = process.env.NEPHIS_BASE_URL || process.env.NEPHIS_API_URL || process.env.CIEL_BASE_URL;
   if (envUrl && envUrl.trim() && !envUrl.includes("127.0.0.1:8080")) {
     return envUrl.trim().replace(/\/$/, "");
   }
   return CANONICAL_BASE_URL;
 }
 
-const NEPHIS_BASE_URL = resolveBaseUrl();
-const THANATON_API_URL = NEPHIS_BASE_URL;
+const NEPHIS_GATEWAY_URL = resolveGatewayUrl();
+const NEPHIS_BASE_URL = NEPHIS_GATEWAY_URL;
+const THANATON_API_URL = (process.env.THANATON_API_URL && !process.env.THANATON_API_URL.includes("127.0.0.1:8080"))
+  ? process.env.THANATON_API_URL.trim().replace(/\/$/, "")
+  : NEPHIS_GATEWAY_URL;
 const ESCHATON_API_URL = (process.env.ESCHATON_API_URL && !process.env.ESCHATON_API_URL.includes("127.0.0.1:8080"))
   ? process.env.ESCHATON_API_URL.trim().replace(/\/$/, "")
-  : NEPHIS_BASE_URL;
+  : NEPHIS_GATEWAY_URL;
 
 // Guard: Route console.log to stderr to ensure MCP JSON-RPC messages on stdout are never corrupted
 console.log = (...args: any[]) => {
@@ -138,26 +142,174 @@ function isHttpApiError(err: any): boolean {
   return Boolean(err);
 }
 
+function remediationForStatus(status: number): string {
+  if (status === 401 || status === 403) {
+    return "Check NEPHIS_API_KEY (or ~/.nephis/credentials.json) and verify tenant permissions via nephis_account or nephisctl whoami.";
+  }
+  if (status === 402) {
+    return "Credits exhausted or billing limit reached. Inspect balance via nephis_account / nephis_account_usage and top up.";
+  }
+  if (status === 429) {
+    return "Rate limit exceeded. Respect Retry-After before retrying.";
+  }
+  if (status === 503) {
+    return "Service unavailable or upstream degraded. Inspect nephis_readyz or nephis_reliability.";
+  }
+  if (status === 404) {
+    return "Resource or endpoint not found. Verify IDs and endpoint path.";
+  }
+  if (status >= 500) {
+    return "Upstream server error. Capture request_id and check nephis_reliability / nephis_health.";
+  }
+  return "Verify request parameters and try again.";
+}
+
+class McpApiError extends Error {
+  statusCode: number;
+  requestId: string;
+  service: string;
+  retryAfter?: string;
+  rawBody: string;
+  remediation: string;
+  errorCode?: string;
+
+  constructor(opts: {
+    message: string;
+    statusCode: number;
+    requestId?: string;
+    service: string;
+    retryAfter?: string;
+    rawBody: string;
+    remediation?: string;
+    errorCode?: string;
+  }) {
+    super(opts.message);
+    this.name = "McpApiError";
+    this.statusCode = opts.statusCode;
+    this.requestId = opts.requestId || "";
+    this.service = opts.service;
+    this.retryAfter = opts.retryAfter || undefined;
+    this.rawBody = opts.rawBody;
+    this.remediation = opts.remediation || remediationForStatus(opts.statusCode);
+    this.errorCode = opts.errorCode;
+  }
+}
+
 async function parseApiResponse(res: Response, serviceName: string): Promise<any> {
   const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
   const nephisEnv = res.headers.get("x-nephis-env") || res.headers.get("X-Nephis-Env") || "";
+  const latencyUs = res.headers.get("x-gateway-latency-us") || res.headers.get("X-Gateway-Latency-Us") || "";
+  const retryAfter = res.headers.get("retry-after") || res.headers.get("Retry-After") || "";
+  const journalPending = res.headers.get("x-journal-pending") || res.headers.get("X-Journal-Pending") || "";
+
+  const rawText = await res.text().catch(() => res.statusText || "");
+
   if (!res.ok) {
-    const errorText = await res.text().catch(() => res.statusText);
+    let errorCode: string | undefined;
+    try {
+      const parsedErr = JSON.parse(rawText);
+      if (parsedErr && typeof parsedErr === "object") {
+        errorCode = parsedErr.error_code || parsedErr.code;
+      }
+    } catch {}
     const tracePart = reqId ? `, request_id=${reqId}` : "";
-    throw new Error(`${serviceName} API error (${res.status}${tracePart}): ${errorText}`);
+    throw new McpApiError({
+      message: `${serviceName} API error (${res.status}${tracePart}): ${rawText || res.statusText}`,
+      statusCode: res.status,
+      requestId: reqId,
+      service: serviceName,
+      retryAfter: retryAfter || undefined,
+      rawBody: rawText || res.statusText || "",
+      errorCode,
+    });
   }
-  const data = await res.json();
+
+  const traceObj: Record<string, any> = {
+    http_status: res.status,
+    ...(reqId ? { request_id: reqId } : {}),
+    ...(nephisEnv ? { env: nephisEnv } : {}),
+    ...(latencyUs ? { gateway_latency_us: Number(latencyUs) || latencyUs } : {}),
+    ...(journalPending === "1"
+      ? { _warnings: ["Event journal write pending; command provenance is spooled and not yet persisted."] }
+      : {}),
+  };
+
+  if (!rawText.trim()) {
+    return { ok: true, _trace: traceObj };
+  }
+
+  let data: any;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    return { raw_text: rawText, _trace: traceObj };
+  }
+
   if (data && typeof data === "object" && !Array.isArray(data)) {
     return {
       ...data,
-      _trace: {
-        http_status: res.status,
-        ...(reqId ? { request_id: reqId } : {}),
-        ...(nephisEnv ? { env: nephisEnv } : {}),
-      },
+      _trace: traceObj,
     };
   }
+  if (Array.isArray(data)) {
+    Object.defineProperty(data, "_trace", {
+      value: traceObj,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   return data;
+}
+
+async function callGatewayApi(endpoint: string, options: RequestInit = {}): Promise<any> {
+  const url = `${NEPHIS_GATEWAY_URL}${endpoint}`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "User-Agent": USER_AGENT,
+    ...(options.headers as Record<string, string>),
+  };
+
+  const apiKey = await getOrResolveApiKey();
+  if (apiKey) {
+    headers["Authorization"] = `Bearer ${apiKey}`;
+    headers["X-API-Key"] = apiKey;
+  }
+  delete headers["X-Tenant-ID"];
+  delete headers["X-User-Tier"];
+
+  const methodUpper = (options.method || "GET").toUpperCase();
+  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+    headers["Idempotency-Key"] = crypto.randomUUID();
+  }
+  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(65000),
+        ...options,
+        headers,
+      });
+      return await parseApiResponse(res, "Nephis Gateway");
+    } catch (err: any) {
+      if (err instanceof McpApiError) {
+        throw err;
+      }
+      if (canRetry && attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      if (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed")) {
+        throw new Error(
+          `Cannot reach Nephis gateway at ${NEPHIS_GATEWAY_URL}. Ensure network connectivity or check service status.`
+        );
+      }
+      if (err.name === "TimeoutError") {
+        throw new Error(`Nephis Gateway API timeout after 65000ms calling ${endpoint} (method ${methodUpper}).`);
+      }
+      throw err;
+    }
+  }
 }
 
 async function callThanatonApi(endpoint: string, options: RequestInit = {}): Promise<any> {
@@ -175,6 +327,14 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
   }
   delete headers["X-Tenant-ID"];
   delete headers["X-User-Tier"];
+  // One Idempotency-Key per logical POST (generated once, before the retry
+  // loop) makes a retried create safe: the gateway replays instead of
+  // provisioning a duplicate sandbox/project/branch.
+  const methodUpper = (options.method || "GET").toUpperCase();
+  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+    headers["Idempotency-Key"] = crypto.randomUUID();
+  }
+  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -186,7 +346,7 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
 
       return await parseApiResponse(res, "Thanaton");
     } catch (err: any) {
-      if (attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
+      if (canRetry && attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
@@ -194,6 +354,9 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
         throw new Error(
           `Cannot reach Nephis gateway at ${THANATON_API_URL}. Ensure network connectivity or check service status.`
         );
+      }
+      if (err.name === "TimeoutError") {
+        throw new Error(`Thanaton API timeout after 65000ms calling ${endpoint} (method ${methodUpper}). The request may still be processing server-side; retry with the same arguments to check result before creating duplicates.`);
       }
       throw err;
     }
@@ -231,18 +394,26 @@ async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promi
   }
   delete headers["X-Tenant-ID"];
   delete headers["X-User-Tier"];
+  const methodUpper = (options.method || "GET").toUpperCase();
+  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+    headers["Idempotency-Key"] = crypto.randomUUID();
+  }
+  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(65000), ...options, headers });
       return await parseApiResponse(res, "Mnemon");
     } catch (err: any) {
-      if (attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
+      if (canRetry && attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
       if (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed")) {
         throw new Error(`Cannot reach Nephis database gateway at ${base}. Ensure network connectivity or check service status.`);
+      }
+      if (err.name === "TimeoutError") {
+        throw new Error(`Mnemon API timeout after 65000ms calling ${endpoint} (method ${methodUpper}). The request may still be processing server-side; check state before retrying creates.`);
       }
       throw err;
     }
@@ -285,12 +456,23 @@ async function callEschatonApi(endpoint: string, options: RequestInit = {}): Pro
 // dispatch, with an honest error instead of a dead-end or invented result.
 // See docs/platform/LAUNCH_TOOL_LIST.md for evidence and the re-enable checklist.
 const ENABLED_TOOLS = new Set<string>([
-  // Identity and billing
+  // Identity, billing & observability
+  "command_events",
   "nephis_whoami",
   "nephis_get_wallet",
   "nephis_list_invoices",
   "nephis_user_metrics",
   "nephis_reliability",
+  "nephis_health",
+  "nephis_readyz",
+  "nephis_account",
+  "nephis_account_usage",
+  "nephis_user_quotas",
+  "nephis_recent_logs",
+  "nephis_endpoints",
+  "nephis_rate_card",
+  "nephis_report_client_log",
+  "nephis_doctor",
   // Eschaton execution suites
   "eschaton_execute_suite",
   "eschaton_preflight_check",
@@ -794,22 +976,22 @@ const TOOLS: Tool[] = [
   },
   {
     name: "thanaton_fleet_metrics",
-    description: "Thanaton fleet aggregate metrics: organizations, projects, deployments and explicitly missing guest VM / idle cost values.",
+    description: "Thanaton fleet aggregate metrics: organizations, projects, deployments and explicitly missing guest VM / idle cost values. Admin credentials required: set THANATON_ADMIN_SECRET (gateway admin key), otherwise the gateway returns 403.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "thanaton_fleet_projects",
-    description: "Per-project fleet records with state, runtime, resource allocation, deployment counts and timestamps.",
+    description: "Per-project fleet records with state, runtime, resource allocation, deployment counts and timestamps. Admin credentials required: set THANATON_ADMIN_SECRET (gateway admin key), otherwise the gateway returns 403.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "thanaton_fleet_deployments",
-    description: "Deployment metrics: build duration, snapshot size, status, node ID and creation timestamps.",
+    description: "Deployment metrics: build duration, snapshot size, status, node ID and creation timestamps. Admin credentials required: set THANATON_ADMIN_SECRET (gateway admin key), otherwise the gateway returns 403.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "thanaton_fleet_snapshots",
-    description: "Volume snapshot inventory with measured size_mb, state, rootfs hash and creation timestamps.",
+    description: "Volume snapshot inventory with measured size_mb, state, rootfs hash and creation timestamps. Admin credentials required: set THANATON_ADMIN_SECRET (gateway admin key), otherwise the gateway returns 403.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -1025,6 +1207,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         tenant_id: { type: "string", description: "MySQL tenant identifier" },
+        project_id: { type: "string", description: "Optional Mnemon project ID (mn_prj_...); when given, the MySQL project query route is used" },
         query: { type: "string", description: "SQL query statement to execute" },
       },
       required: ["tenant_id", "query"],
@@ -1124,6 +1307,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         tenant_id: { type: "string", description: "Database tenant identifier" },
+        project_id: { type: "string", description: "Optional Mnemon project ID (mn_prj_...); used for the control-plane reconcile route" },
         branch: { type: "string", description: "Source branch identifier to reconcile" },
         target_branch: { type: "string", description: "Target branch to reconcile against (default: main)" },
       },
@@ -1148,6 +1332,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         tenant_id: { type: "string", description: "Database tenant identifier" },
+        project_id: { type: "string", description: "Optional Mnemon project ID (mn_prj_...); used for the control-plane snapshots fallback" },
         name: { type: "string", description: "Optional snapshot identifier label" },
         branch_id: { type: "string", description: "Branch to snapshot (default: main)" },
       },
@@ -1161,6 +1346,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         tenant_id: { type: "string", description: "Database tenant identifier" },
+        project_id: { type: "string", description: "Optional Mnemon project ID (mn_prj_...); used for the control-plane snapshots fallback" },
       },
       required: ["tenant_id"],
     },
@@ -1750,6 +1936,87 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "nephis_health",
+    description: "Probe public Nephis gateway health (/healthz) and optionally readiness (/readyz) without consuming credits.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_readyz: { type: "boolean", description: "Also probe GET /readyz (default: true)" },
+      },
+    },
+  },
+  {
+    name: "nephis_readyz",
+    description: "Probe Nephis gateway readiness (/readyz), surfacing Tier 1 upstream and event-journal status even on HTTP 503.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: { type: "boolean", description: "Bypass readiness cache via ?refresh=1" },
+      },
+    },
+  },
+  {
+    name: "nephis_account",
+    description: "Fetch authenticated tenant account status, active flag, credit expiration, and tier from GET /v1/account.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_account_usage",
+    description: "Fetch authenticated tenant credit balance and daily quota usage from GET /v1/account/usage.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_user_quotas",
+    description: "Fetch tenant resource quotas and current usage from GET /api/v1/user/quotas.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_recent_logs",
+    description: "Fetch recent tenant-scoped gateway logs from GET /api/v1/logs/recent.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_endpoints",
+    description: "Discover public gateway endpoint catalog and routes from GET /v1/endpoints.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_rate_card",
+    description: "Fetch billing rate card and per-operation credit pricing from GET /v1/billing/rate-card.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nephis_report_client_log",
+    description: "Submit a client-side diagnostic or error log event to POST /v1/telemetry/client-logs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        level: { type: "string", description: "Log level (e.g., INFO, WARN, ERROR)" },
+        message: { type: "string", description: "Human-readable diagnostic message" },
+        portal: { type: "string", description: "Optional source surface/portal name" },
+        request_id: { type: "string", description: "Optional correlated X-Request-ID" },
+        method: { type: "string", description: "Optional HTTP method" },
+        url: { type: "string", description: "Optional request URL" },
+        status: { type: "number", description: "Optional HTTP status code" },
+        latency_ms: { type: "number", description: "Optional observed latency in ms" },
+        error: { type: "string", description: "Optional raw error string" },
+        meta: { type: "object", additionalProperties: { type: "string" }, description: "Optional string metadata map" },
+      },
+      required: ["level", "message"],
+    },
+  },
+  {
+    name: "nephis_doctor",
+    description: "Run the 7-step non-admin, zero-credit diagnostic matrix (config, /healthz, /readyz, /v1/account, /v1/account/usage, /v1/user/reliability, and preflight) and return an honest DoctorReport.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: { type: "boolean", description: "Pass ?refresh=1 to /readyz" },
+        include_endpoints: { type: "boolean", description: "Also fetch /v1/endpoints catalog" },
+      },
+    },
+  },
+  {
     name: "eschaton_execute_suite",
     description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Note: Apex suite is deprecated/degraded.",
     inputSchema: {
@@ -2226,12 +2493,24 @@ const TOOLS: Tool[] = [
 // Tenant bound to the authenticated API key, resolved once at startup.
 // Every caller-supplied tenant_id is checked against this identity.
 let authenticatedTenantId: string | undefined;
+// Underlying whoami fetch (not a race): attached once in main() so a slow
+// upstream (>5s) still resolves identity whenever it finishes, instead of
+// orphaning the fetch and fail-closing tenant-scoped tools all session.
+let tenantIdentityPromise: Promise<void> | null = null;
+
+async function ensureTenantIdentity(): Promise<void> {
+  if (authenticatedTenantId || !tenantIdentityPromise) return;
+  await Promise.race([
+    tenantIdentityPromise,
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+}
 
 // Initialize MCP Server
 const server = new Server(
   {
     name: "nephis-mcp-server",
-    version: "1.0.0",
+    version: MCP_SERVER_VERSION,
   },
   {
     capabilities: {
@@ -2240,9 +2519,350 @@ const server = new Server(
   }
 );
 
+const ADMIN_FLEET_TOOLS = new Set<string>([
+  "thanaton_fleet_metrics",
+  "thanaton_fleet_projects",
+  "thanaton_fleet_deployments",
+  "thanaton_fleet_snapshots",
+]);
+
+function getAdminSecret(): string {
+  return (
+    process.env.NEPHIS_ADMIN_SECRET ||
+    process.env.THANATON_ADMIN_SECRET ||
+    process.env.X_ADMIN_SECRET ||
+    ""
+  ).trim();
+}
+
+async function probeGatewayRaw(
+  endpoint: string,
+  options: { method?: string; body?: string; withAuth?: boolean } = {}
+): Promise<{
+  ok: boolean;
+  http_status: number;
+  latency_ms: number;
+  request_id: string;
+  raw_body: string;
+  data: any;
+  network_error?: string;
+}> {
+  const url = `${NEPHIS_GATEWAY_URL}${endpoint}`;
+  const method = (options.method || "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "User-Agent": USER_AGENT,
+  };
+  if (options.withAuth !== false) {
+    const apiKey = await getOrResolveApiKey();
+    if (apiKey) {
+      headers["Authorization"] = `Bearer ${apiKey}`;
+      headers["X-API-Key"] = apiKey;
+    }
+  }
+  const started = Date.now();
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: options.body,
+      signal: AbortSignal.timeout(15000),
+    });
+    const latency_ms = Date.now() - started;
+    const request_id = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+    const raw_body = await res.text().catch(() => "");
+    let data: any = null;
+    try {
+      data = raw_body ? JSON.parse(raw_body) : null;
+    } catch {
+      data = null;
+    }
+    return {
+      ok: res.ok,
+      http_status: res.status,
+      latency_ms,
+      request_id,
+      raw_body,
+      data,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      http_status: 0,
+      latency_ms: Date.now() - started,
+      request_id: "",
+      raw_body: "",
+      data: null,
+      network_error: err?.message || String(err),
+    };
+  }
+}
+
+async function runNephisDoctor(opts: { refresh?: boolean; includeEndpoints?: boolean } = {}): Promise<any> {
+  const checks: any[] = [];
+  const apiKey = await getOrResolveApiKey();
+  const hasKey = Boolean(apiKey);
+  const nowIso = () => new Date().toISOString();
+
+  // 1. config
+  let urlValid = false;
+  try {
+    const parsed = new URL(NEPHIS_GATEWAY_URL);
+    urlValid = parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    urlValid = false;
+  }
+  if (!urlValid) {
+    checks.push({
+      name: "config",
+      status: "FAIL",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { base_url: NEPHIS_GATEWAY_URL, has_api_key: hasKey },
+      raw_error: `Invalid gateway base URL: ${NEPHIS_GATEWAY_URL}`,
+      remediation: "Set NEPHIS_BASE_URL to a valid http(s) URL.",
+    });
+  } else if (!hasKey) {
+    checks.push({
+      name: "config",
+      status: "WARN",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { base_url: NEPHIS_GATEWAY_URL, has_api_key: false },
+      raw_error: "No API key resolved from environment or ~/.nephis/credentials.json",
+      remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+    });
+  } else {
+    checks.push({
+      name: "config",
+      status: "PASS",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { base_url: NEPHIS_GATEWAY_URL, has_api_key: true },
+      raw_error: null,
+      remediation: null,
+    });
+  }
+
+  // 2. gateway_healthz
+  const healthProbe = await probeGatewayRaw("/healthz", { withAuth: false });
+  const healthStatus = String(healthProbe.data?.status || "").toLowerCase();
+  const healthOk = healthProbe.ok && healthProbe.data && (healthStatus === "ok" || healthStatus === "healthy");
+  const healthDegraded = healthProbe.ok && healthProbe.data && healthStatus === "degraded";
+  checks.push({
+    name: "gateway_healthz",
+    status: healthOk ? "PASS" : healthDegraded ? "WARN" : "FAIL",
+    http_status: healthProbe.http_status || null,
+    latency_ms: healthProbe.latency_ms,
+    request_id: healthProbe.request_id || null,
+    observed_at: nowIso(),
+    detail: healthProbe.data || null,
+    raw_error: healthOk ? null : (healthProbe.network_error || healthProbe.raw_body || `Unexpected health status: ${healthStatus || "invalid JSON"}`),
+    remediation: healthOk ? null : "Inspect degraded upstream(s) and request_id.",
+  });
+
+  // 3. gateway_readyz
+  const readyzPath = opts.refresh ? "/readyz?refresh=1" : "/readyz";
+  const readyzProbe = await probeGatewayRaw(readyzPath, { withAuth: false });
+  const readyOk = readyzProbe.http_status === 200 && readyzProbe.data?.ready === true;
+  checks.push({
+    name: "gateway_readyz",
+    status: readyOk ? "PASS" : "FAIL",
+    http_status: readyzProbe.http_status || null,
+    latency_ms: readyzProbe.latency_ms,
+    request_id: readyzProbe.request_id || null,
+    observed_at: nowIso(),
+    detail: readyzProbe.data || null,
+    raw_error: readyOk ? null : (readyzProbe.network_error || readyzProbe.raw_body || `Readiness failed with HTTP ${readyzProbe.http_status}`),
+    remediation: readyOk ? null : "Mutations may return 503 until failing upstream/event-journal recovers.",
+  });
+
+  // 4. auth_and_account
+  if (!hasKey) {
+    checks.push({
+      name: "auth_and_account",
+      status: "SKIP",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { reason: "SKIP_NO_KEY" },
+      raw_error: null,
+      remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+    });
+  } else {
+    const acctProbe = await probeGatewayRaw("/v1/account", { withAuth: true });
+    const acctOk = acctProbe.http_status === 200 && acctProbe.data?.active === true && acctProbe.data?.is_credits_expired !== true;
+    checks.push({
+      name: "auth_and_account",
+      status: acctOk ? "PASS" : "FAIL",
+      http_status: acctProbe.http_status || null,
+      latency_ms: acctProbe.latency_ms,
+      request_id: acctProbe.request_id || null,
+      observed_at: nowIso(),
+      detail: acctProbe.data || null,
+      raw_error: acctOk ? null : (acctProbe.network_error || acctProbe.raw_body || `Account check failed (active=${acctProbe.data?.active}, expired=${acctProbe.data?.is_credits_expired})`),
+      remediation: acctOk ? null : "Verify/rotate API key or renew expired credits.",
+    });
+  }
+
+  // 5. credits_and_usage
+  if (!hasKey) {
+    checks.push({
+      name: "credits_and_usage",
+      status: "SKIP",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { reason: "SKIP_NO_KEY" },
+      raw_error: null,
+      remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+    });
+  } else {
+    const usageProbe = await probeGatewayRaw("/v1/account/usage", { withAuth: true });
+    if (usageProbe.http_status !== 200 || !usageProbe.data) {
+      checks.push({
+        name: "credits_and_usage",
+        status: "FAIL",
+        http_status: usageProbe.http_status || null,
+        latency_ms: usageProbe.latency_ms,
+        request_id: usageProbe.request_id || null,
+        observed_at: nowIso(),
+        detail: usageProbe.data || null,
+        raw_error: usageProbe.network_error || usageProbe.raw_body || `HTTP ${usageProbe.http_status}`,
+        remediation: "Verify API key and inspect /v1/account/usage.",
+      });
+    } else {
+      const bal = Number(usageProbe.data.balance_credits ?? 0);
+      const dailyLimit = Number(usageProbe.data.daily_limit_cr ?? 0);
+      const dailyUsage = Number(usageProbe.data.daily_usage_cr ?? 0);
+      const exhausted = bal <= 0 || (dailyLimit > 0 && dailyUsage >= dailyLimit);
+      const lowOrNear = !exhausted && (bal < 50 || (dailyLimit > 0 && dailyUsage / dailyLimit > 0.9));
+      checks.push({
+        name: "credits_and_usage",
+        status: exhausted ? "FAIL" : lowOrNear ? "WARN" : "PASS",
+        http_status: usageProbe.http_status,
+        latency_ms: usageProbe.latency_ms,
+        request_id: usageProbe.request_id || null,
+        observed_at: nowIso(),
+        detail: usageProbe.data,
+        raw_error: exhausted ? `Credits exhausted or daily quota reached (balance_credits=${bal})` : null,
+        remediation: exhausted || lowOrNear ? "Top up credits or wait for 00:00 UTC daily quota reset." : null,
+      });
+    }
+  }
+
+  // 6. reliability
+  if (!hasKey) {
+    checks.push({
+      name: "reliability",
+      status: "SKIP",
+      http_status: null,
+      latency_ms: 0,
+      request_id: null,
+      observed_at: nowIso(),
+      detail: { reason: "SKIP_NO_KEY" },
+      raw_error: null,
+      remediation: "Set NEPHIS_API_KEY or run nephisctl login <key>",
+    });
+  } else {
+    const relProbe = await probeGatewayRaw("/v1/user/reliability?limit=10", { withAuth: true });
+    if (relProbe.http_status !== 200 || !relProbe.data) {
+      checks.push({
+        name: "reliability",
+        status: "FAIL",
+        http_status: relProbe.http_status || null,
+        latency_ms: relProbe.latency_ms,
+        request_id: relProbe.request_id || null,
+        observed_at: nowIso(),
+        detail: relProbe.data || null,
+        raw_error: relProbe.network_error || relProbe.raw_body || `HTTP ${relProbe.http_status}`,
+        remediation: "Check /v1/user/reliability and trace request_id.",
+      });
+    } else {
+      const verdict = String(relProbe.data.overall_system_verdict || "").toUpperCase();
+      const alerts = Array.isArray(relProbe.data.active_system_alerts) ? relProbe.data.active_system_alerts : [];
+      const relStatus = verdict === "UP" && alerts.length === 0
+        ? "PASS"
+        : (verdict === "DOWN" || verdict === "UNCONFIGURED")
+          ? "FAIL"
+          : "WARN";
+      checks.push({
+        name: "reliability",
+        status: relStatus,
+        http_status: relProbe.http_status,
+        latency_ms: relProbe.latency_ms,
+        request_id: relProbe.request_id || null,
+        observed_at: nowIso(),
+        detail: {
+          overall_system_verdict: verdict,
+          active_system_alerts: alerts,
+          tenant_request_summary: relProbe.data.tenant_request_summary || null,
+        },
+        raw_error: relStatus === "PASS" ? null : `System verdict=${verdict}, active_alerts=${alerts.length}`,
+        remediation: relStatus === "PASS" ? null : "Check active_system_alerts and trace failing request_ids.",
+      });
+    }
+  }
+
+  // 7. preflight_engine
+  const preflightProbe = await probeGatewayRaw("/v1/execute/preflight", {
+    method: "POST",
+    body: JSON.stringify({ source_code: "print(1)", language_id: 204 }),
+    withAuth: hasKey,
+  });
+  const preflightOk =
+    preflightProbe.http_status === 200 &&
+    preflightProbe.data?.allowed === true &&
+    preflightProbe.data?.verdict === "allowed" &&
+    preflightProbe.data?.recommended_backend === "eschaton";
+  checks.push({
+    name: "preflight_engine",
+    status: preflightOk ? "PASS" : "FAIL",
+    http_status: preflightProbe.http_status || null,
+    latency_ms: preflightProbe.latency_ms,
+    request_id: preflightProbe.request_id || null,
+    observed_at: nowIso(),
+    detail: preflightProbe.data || null,
+    raw_error: preflightOk ? null : (preflightProbe.network_error || preflightProbe.raw_body || `Unexpected preflight response (HTTP ${preflightProbe.http_status})`),
+    remediation: preflightOk ? null : "Verify Eschaton preflight / gateway routing.",
+  });
+
+  const hasFail = checks.some((c) => c.status === "FAIL");
+  const hasWarnOrSkip = checks.some((c) => c.status === "WARN" || c.status === "SKIP");
+  const overall_verdict = hasFail ? "FAIL" : hasWarnOrSkip ? "DEGRADED" : "HEALTHY";
+
+  const report: Record<string, any> = {
+    overall_verdict,
+    base_url: NEPHIS_GATEWAY_URL,
+    observed_at: nowIso(),
+    checks,
+  };
+
+  if (opts.includeEndpoints) {
+    const epProbe = await probeGatewayRaw("/v1/endpoints", { withAuth: false });
+    report.endpoints = epProbe.ok ? epProbe.data : { error: epProbe.raw_body || epProbe.network_error, http_status: epProbe.http_status };
+  }
+  return report;
+}
+
 // Register list tools handler
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return { tools: TOOLS.filter((tool) => ENABLED_TOOLS.has(tool.name)) };
+  const hasAdmin = Boolean(getAdminSecret());
+  return {
+    tools: TOOLS.filter((tool) => {
+      if (!ENABLED_TOOLS.has(tool.name)) return false;
+      if (ADMIN_FLEET_TOOLS.has(tool.name) && !hasAdmin) return false;
+      return true;
+    }),
+  };
 });
 
 // Register call tool handler
@@ -2266,11 +2886,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     ...rawArgs,
     tenant_id: rawArgs.tenant_id ?? (name.startsWith("mnemon_") ? rawArgs.project_id : undefined),
   };
-  const scope = checkTenantScope(
-    scopedArgs,
-    authenticatedTenantId,
-    process.env.NEPHIS_ALLOW_CROSS_TENANT === "1"
-  );
+  // mnemon_create_tenant provisions a brand-new tenant_id, so there is no
+  // pre-existing scope to match; the gateway namespaces it under the caller.
+  if (name !== "mnemon_create_tenant") {
+    await ensureTenantIdentity();
+  }
+  const scope = name === "mnemon_create_tenant"
+    ? { allowed: true }
+    : checkTenantScope(
+        scopedArgs,
+        authenticatedTenantId,
+        process.env.NEPHIS_ALLOW_CROSS_TENANT === "1"
+      );
   if (!scope.allowed) {
     return {
       content: [{ type: "text", text: scope.reason ?? "Tenant scope check failed." }],
@@ -2284,20 +2911,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const params = new URLSearchParams();
         if (args?.target) params.set("target", String(args.target));
         if (args?.limit) params.set("limit", String(args.limit));
-        try {
-          const result = await callThanatonApi(`/v1/events?${params.toString()}`);
-          return {
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          };
-        } catch (apiErr: any) {
-          if (isHttpApiError(apiErr)) {
-            return {
-              content: [{ type: "text", text: `Command events request failed: ${apiErr.message}` }],
-              isError: true,
-            };
-          }
-          throw apiErr;
-        }
+        const qs = params.toString();
+        const result = await callGatewayApi(qs ? `/v1/events?${qs}` : "/v1/events");
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
       }
 
       case "thanaton_spawn_sandbox": {
@@ -2892,22 +3510,46 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "thanaton_fleet_metrics": {
-        const res = await callThanatonApi("/api/v1/metrics/fleet/overview");
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = {};
+        if (adminSecret) {
+          headers["X-Admin-Secret"] = adminSecret;
+          headers["X-Admin-Key"] = adminSecret;
+        }
+        const res = await callThanatonApi("/api/v1/metrics/fleet/overview", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "thanaton_fleet_projects": {
-        const res = await callThanatonApi("/api/v1/metrics/fleet/projects");
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = {};
+        if (adminSecret) {
+          headers["X-Admin-Secret"] = adminSecret;
+          headers["X-Admin-Key"] = adminSecret;
+        }
+        const res = await callThanatonApi("/api/v1/metrics/fleet/projects", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "thanaton_fleet_deployments": {
-        const res = await callThanatonApi("/api/v1/metrics/fleet/deployments");
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = {};
+        if (adminSecret) {
+          headers["X-Admin-Secret"] = adminSecret;
+          headers["X-Admin-Key"] = adminSecret;
+        }
+        const res = await callThanatonApi("/api/v1/metrics/fleet/deployments", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "thanaton_fleet_snapshots": {
-        const res = await callThanatonApi("/api/v1/metrics/fleet/snapshots");
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = {};
+        if (adminSecret) {
+          headers["X-Admin-Secret"] = adminSecret;
+          headers["X-Admin-Key"] = adminSecret;
+        }
+        const res = await callThanatonApi("/api/v1/metrics/fleet/snapshots", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
@@ -3404,10 +4046,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          const res = await callMnemonApi("/v1/tenants/sql", {
-            method: "POST",
-            body: JSON.stringify({ tenant_id, query }),
-          });
+          // MySQL must not fall through to the Postgres /v1/tenants/sql route:
+          // when a control-plane project ID is available use the MySQL query route.
+          const projectId = String(a.project_id || (tenant_id.startsWith("mn_prj_") ? tenant_id : "")).trim();
+          const res = name === "mnemon_mysql_query" && projectId
+            ? await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mysql/query`, {
+                method: "POST",
+                body: JSON.stringify({ query, branch: a.branch }),
+              })
+            : await callMnemonApi("/v1/tenants/sql", {
+                method: "POST",
+                body: JSON.stringify({ tenant_id, query }),
+              });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           if (isHttpApiError(apiErr)) {
@@ -3526,12 +4176,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         const branch = String(a.branch || a.branch_id || "main").trim();
         const target_branch = String(a.target_branch || "main").trim();
+        const projectId = String(a.project_id || tenant_id).trim();
         const res = a.sql && !a.target_branch
           ? await callMnemonApi("/v1/tenants/branch/analyze-migration", {
               method: "POST",
               body: JSON.stringify({ tenant_id, branch, sql: String(a.sql) }),
             })
-          : await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/branches/${encodeURIComponent(branch)}/reconcile`, {
+          : await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/branches/${encodeURIComponent(branch)}/reconcile`, {
               method: "POST",
               body: JSON.stringify({ target_branch }),
             });
@@ -3560,7 +4211,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           try {
-            const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/snapshots`, {
+            const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || tenant_id))}/snapshots`, {
               method: "POST",
               body: JSON.stringify({ name, branch_id: a.branch_id || "main" }),
             });
@@ -3585,7 +4236,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
           try {
-            const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(tenant_id)}/snapshots`);
+            const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || tenant_id))}/snapshots`);
             return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
           } catch {
             return {
@@ -4273,14 +4924,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "nephis_get_wallet": {
-        const res = await callThanatonApi("/api/v1/billing/wallet");
+        const res = await callGatewayApi("/api/v1/billing/wallet");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_list_invoices": {
         const a = (args || {}) as any;
         const query = a.org_slug ? `?org_slug=${encodeURIComponent(a.org_slug)}` : "";
-        const res = await callThanatonApi(`/api/v1/billing/invoices${query}`);
+        const res = await callGatewayApi(`/api/v1/billing/invoices${query}`);
         // The API marshals a nil invoice slice to JSON null. MCP clients
         // expect a collection; normalize null into an empty array here so the
         // tool contract stays stable without changing the control plane.
@@ -4293,20 +4944,124 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "nephis_whoami": {
-        const res = await callThanatonApi("/api/v1/auth/whoami");
+        const res = await callGatewayApi("/api/v1/auth/whoami");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_user_metrics": {
-        const res = await callThanatonApi("/v1/user/metrics");
+        const res = await callGatewayApi("/v1/user/metrics");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_reliability": {
         const a = (args || {}) as any;
-        const limit = a.limit ? `?limit=${encodeURIComponent(String(a.limit))}` : "";
-        const res = await callThanatonApi(`/v1/user/reliability${limit}`);
+        let query = "";
+        if (a.limit !== undefined && a.limit !== null && a.limit !== "") {
+          const num = Number(a.limit);
+          if (!Number.isFinite(num)) {
+            throw new Error("Invalid 'limit' parameter: must be a finite integer between 1 and 100.");
+          }
+          const clamped = Math.max(1, Math.min(100, Math.floor(num)));
+          query = `?limit=${clamped}`;
+        }
+        const res = await callGatewayApi(`/v1/user/reliability${query}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_health": {
+        const a = (args || {}) as any;
+        const includeReadyz = a.include_readyz !== false;
+        const healthProbe = await probeGatewayRaw("/healthz", { withAuth: false });
+        const payload: Record<string, any> = {
+          healthz: healthProbe.data ?? { raw_body: healthProbe.raw_body, network_error: healthProbe.network_error },
+          http_status: healthProbe.http_status,
+          latency_ms: healthProbe.latency_ms,
+          ...(healthProbe.request_id ? { request_id: healthProbe.request_id } : {}),
+        };
+        if (includeReadyz) {
+          const readyzProbe = await probeGatewayRaw("/readyz", { withAuth: false });
+          payload.readyz = {
+            ...(readyzProbe.data ?? { raw_body: readyzProbe.raw_body, network_error: readyzProbe.network_error }),
+            http_status: readyzProbe.http_status,
+            latency_ms: readyzProbe.latency_ms,
+            ...(readyzProbe.request_id ? { request_id: readyzProbe.request_id } : {}),
+          };
+        }
+        return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
+      }
+
+      case "nephis_readyz": {
+        const a = (args || {}) as any;
+        const qs = a.refresh ? "?refresh=1" : "";
+        const probe = await probeGatewayRaw(`/readyz${qs}`, { withAuth: false });
+        const payload = {
+          ...(probe.data && typeof probe.data === "object" ? probe.data : { raw_body: probe.raw_body }),
+          http_status: probe.http_status,
+          latency_ms: probe.latency_ms,
+          ...(probe.request_id ? { request_id: probe.request_id } : {}),
+          ...(probe.network_error ? { network_error: probe.network_error } : {}),
+        };
+        return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
+      }
+
+      case "nephis_account": {
+        const res = await callGatewayApi("/v1/account");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_account_usage": {
+        const res = await callGatewayApi("/v1/account/usage");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_user_quotas": {
+        const res = await callGatewayApi("/api/v1/user/quotas");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_recent_logs": {
+        const res = await callGatewayApi("/api/v1/logs/recent");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_endpoints": {
+        const res = await callGatewayApi("/v1/endpoints");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_rate_card": {
+        const res = await callGatewayApi("/v1/billing/rate-card");
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_report_client_log": {
+        const a = (args || {}) as any;
+        const payload: Record<string, any> = {
+          level: String(a.level || "INFO"),
+          message: String(a.message || ""),
+        };
+        if (a.portal !== undefined) payload.portal = String(a.portal);
+        if (a.request_id !== undefined) payload.request_id = String(a.request_id);
+        if (a.method !== undefined) payload.method = String(a.method);
+        if (a.url !== undefined) payload.url = String(a.url);
+        if (a.status !== undefined) payload.status = Number(a.status);
+        if (a.latency_ms !== undefined) payload.latency_ms = Number(a.latency_ms);
+        if (a.error !== undefined) payload.error = String(a.error);
+        if (a.meta && typeof a.meta === "object") payload.meta = a.meta;
+        const res = await callGatewayApi("/v1/telemetry/client-logs", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_doctor": {
+        const a = (args || {}) as any;
+        const report = await runNephisDoctor({
+          refresh: Boolean(a.refresh),
+          includeEndpoints: Boolean(a.include_endpoints),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(report, null, 2) }] };
       }
 
       case "eschaton_execute_suite": {
@@ -4836,6 +5591,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
     }
   } catch (err: any) {
+    if (err instanceof McpApiError) {
+      const errPayload: Record<string, any> = {
+        error: err.message,
+        status_code: err.statusCode,
+        request_id: err.requestId || null,
+        service: err.service,
+        ...(err.retryAfter ? { retry_after: err.retryAfter } : {}),
+        ...(err.errorCode ? { error_code: err.errorCode } : {}),
+        raw_body: err.rawBody,
+        remediation: err.remediation,
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
+        isError: true,
+      };
+    }
     return {
       content: [{ type: "text", text: `Error executing ${name}: ${err.message}` }],
       isError: true,
@@ -4845,15 +5616,34 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Run the MCP Server over standard I/O transport
 async function main() {
-  try {
-    const identity = await callThanatonApi("/api/v1/auth/whoami");
-    authenticatedTenantId = identity?.tenant_id;
-  } catch (err: any) {
-    console.error(`[Thanaton MCP] Tenant identity resolution failed: ${err.message}`);
+  if (process.argv.includes("--version") || process.argv.includes("-v")) {
+    process.stdout.write(`nephis-mcp-server ${MCP_SERVER_VERSION}\n`);
+    return;
+  }
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    process.stdout.write(
+      `nephis-mcp-server ${MCP_SERVER_VERSION} (stdio MCP server)\n` +
+      `Usage: nephis-mcp-server [options]\n` +
+      `  -v, --version   Print version and exit\n` +
+      `  -h, --help      Print this help and exit\n` +
+      `Run without flags to serve MCP over stdio. Configure NEPHIS_API_KEY.\n`
+    );
+    return;
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[Thanaton MCP] MicroVM server started on stdio transport.");
+
+  // Resolve tenant identity in the background so stdio initialize/tools/list never block on upstream latency.
+  // Store the underlying promise (no race wrapper): tools/call awaits it via
+  // ensureTenantIdentity(), and a slow whoami still lands whenever it finishes.
+  tenantIdentityPromise = callGatewayApi("/api/v1/auth/whoami")
+    .then((identity: any) => {
+      authenticatedTenantId = identity?.tenant_id;
+    })
+    .catch((err: any) => {
+      console.error(`[Thanaton MCP] Tenant identity resolution failed: ${err.message}`);
+    });
 
   const shutdown = async () => {
     try {

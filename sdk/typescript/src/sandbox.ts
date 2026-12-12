@@ -330,15 +330,9 @@ export class Sandbox {
   /**
    * Run adaptive dual-liveness probe (HTTP with raw TCP 3-way handshake fallback).
    */
-  async probe(port: number = 3000, healthPath: string = "/health"): Promise<DualProbeResult> {
-    return this.client.request<DualProbeResult>(
-      "POST",
-      "/api/v1/health/dual-probe",
-      {
-        target_host: "127.0.0.1",
-        port,
-        health_path: healthPath,
-      }
+  async probe(_port: number = 3000, _healthPath: string = "/health"): Promise<never> {
+    throw new Error(
+      "Sandbox.probe() (/api/v1/health/dual-probe) is retired and not enabled on the current deployment. Use client.health() or client.readyz() instead."
     );
   }
 

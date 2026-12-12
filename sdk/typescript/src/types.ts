@@ -596,14 +596,118 @@ export interface ProjectMetricsResult {
   project_id: string;
   tenant: string;
   requests_per_minute: number;
-  p50_latency_ms: number;
-  p95_latency_ms: number;
-  p99_latency_ms: number;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  p99_latency_ms: number | null;
   http_2xx_count: number;
   http_4xx_count: number;
   http_5xx_count: number;
   bandwidth_bytes: number;
   active_connections: number;
+  source?: string;
+  timeline_24h?: Array<Record<string, any>>;
+  cost_saved_usd?: number | null;
+}
+
+export interface HealthStatus {
+  status: string;
+  score?: number;
+  upstream_brain?: string;
+  thanaton_hypervisor?: string;
+  mnemon_db?: string;
+  event_journal?: string;
+  supported_languages_count?: number;
+  http_status?: number;
+  request_id?: string;
+  [key: string]: any;
+}
+
+export interface ReadyzStatus {
+  ready: boolean;
+  upstreams?: Record<string, any>;
+  http_status: number;
+  request_id?: string;
+  [key: string]: any;
+}
+
+export interface LivezStatus {
+  alive: boolean;
+  timestamp?: string;
+  http_status?: number;
+  request_id?: string;
+  [key: string]: any;
+}
+
+export interface ReliabilityReport {
+  scope: string;
+  tenant_id: string;
+  request_id?: string;
+  overall_system_verdict: "UP" | "DEGRADED" | "DOWN" | "UNCONFIGURED" | string;
+  cached?: boolean;
+  system_status: Array<{
+    service: string;
+    status: string;
+    status_reason?: string;
+    latency_ms: number;
+    tier1_passed: number;
+    tier1_total: number;
+    tier2_passed?: number;
+    tier2_total?: number;
+    observed_at: string;
+  }>;
+  tenant_request_summary: Record<string, any>;
+  recent_requests: Array<Record<string, any>>;
+  upstream_analytics?: any;
+  active_system_alerts?: Array<Record<string, any>>;
+  observed_at: string;
+}
+
+export interface AccountInfo {
+  tenant_id?: string;
+  active: boolean;
+  is_credits_expired?: boolean;
+  tier?: string;
+  [key: string]: any;
+}
+
+export interface AccountUsage {
+  balance_credits: number;
+  daily_limit_cr: number;
+  daily_usage_cr: number;
+  [key: string]: any;
+}
+
+export interface ClientLogPayload {
+  level: "INFO" | "WARN" | "ERROR" | "DEBUG" | string;
+  message: string;
+  portal?: string;
+  request_id?: string;
+  method?: string;
+  url?: string;
+  status?: number;
+  latency_ms?: number;
+  error?: string;
+  meta?: Record<string, string>;
+}
+
+export interface DoctorCheck {
+  name: string;
+  status: "PASS" | "WARN" | "FAIL" | "SKIP";
+  http_status: number | null;
+  latency_ms: number;
+  request_id: string | null;
+  observed_at: string;
+  detail: any;
+  raw_error: string | null;
+  remediation: string | null;
+}
+
+export interface DoctorReport {
+  overall_verdict: "HEALTHY" | "DEGRADED" | "FAIL";
+  base_url: string;
+  observed_at: string;
+  checks: DoctorCheck[];
+  endpoints?: any;
 }
 
 export interface SandboxTelemetryResult {

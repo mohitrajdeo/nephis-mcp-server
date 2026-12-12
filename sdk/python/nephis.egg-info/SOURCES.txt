@@ -34,6 +34,7 @@ nephis.egg-info/dependency_links.txt
 nephis.egg-info/entry_points.txt
 nephis.egg-info/requires.txt
 nephis.egg-info/top_level.txt
+tests/test_agent_env.py
 tests/test_cli_live_cloud.py
 tests/test_eschaton_routing.py
 tests/test_eschaton_sdk.py

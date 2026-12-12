@@ -8,8 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional
 
+from .auth import _DEFAULT_SSL_CTX, resolve_api_key, resolve_base_url
 from .license import LicenseAuthority
 
 
@@ -85,10 +89,402 @@ def monitor(cgroup_path: str, threshold_pct: int, output_path: str, interval: fl
         time.sleep(interval)
 
 
+def _probe_gateway_raw(
+    base_url: str,
+    endpoint: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    api_key: str = "",
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    url = f"{base_url.rstrip('/')}{endpoint}"
+    headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "nephis-python-sdk/1.1.1",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+    data_bytes = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body).encode("utf-8")
+
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_DEFAULT_SSL_CTX) as resp:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            req_id = resp.headers.get("X-Request-ID") or resp.headers.get("x-request-id") or ""
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            parsed = None
+            try:
+                parsed = json.loads(raw_body) if raw_body.strip() else None
+            except Exception:
+                parsed = None
+            return {
+                "ok": 200 <= resp.status < 300,
+                "http_status": resp.status,
+                "latency_ms": latency_ms,
+                "request_id": req_id,
+                "raw_body": raw_body,
+                "data": parsed,
+                "network_error": None,
+            }
+    except urllib.error.HTTPError as e:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
+        raw_body = e.read().decode("utf-8", errors="replace")
+        parsed = None
+        try:
+            parsed = json.loads(raw_body) if raw_body.strip() else None
+        except Exception:
+            parsed = None
+        return {
+            "ok": False,
+            "http_status": e.code,
+            "latency_ms": latency_ms,
+            "request_id": req_id,
+            "raw_body": raw_body,
+            "data": parsed,
+            "network_error": None,
+        }
+    except Exception as e:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "ok": False,
+            "http_status": 0,
+            "latency_ms": latency_ms,
+            "request_id": "",
+            "raw_body": "",
+            "data": None,
+            "network_error": str(e),
+        }
+
+
+def run_doctor(
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    *,
+    refresh: bool = False,
+    include_endpoints: bool = False,
+) -> Dict[str, Any]:
+    """Run the 7-step non-admin, zero-credit diagnostic matrix."""
+    resolved_url = (base_url or resolve_base_url()).rstrip("/")
+    resolved_key = (api_key if api_key is not None else (resolve_api_key() or "")).strip()
+    has_key = bool(resolved_key)
+    checks: List[Dict[str, Any]] = []
+
+    def now_iso() -> str:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    # 1. config
+    parsed_url = urllib.parse.urlparse(resolved_url)
+    url_valid = parsed_url.scheme in ("http", "https") and bool(parsed_url.netloc)
+    if not url_valid:
+        checks.append({
+            "name": "config",
+            "status": "FAIL",
+            "http_status": None,
+            "latency_ms": 0,
+            "request_id": None,
+            "observed_at": now_iso(),
+            "detail": {"base_url": resolved_url, "has_api_key": has_key},
+            "raw_error": f"Invalid gateway base URL: {resolved_url}",
+            "remediation": "Set NEPHIS_BASE_URL to a valid http(s) URL.",
+        })
+    elif not has_key:
+        checks.append({
+            "name": "config",
+            "status": "WARN",
+            "http_status": None,
+            "latency_ms": 0,
+            "request_id": None,
+            "observed_at": now_iso(),
+            "detail": {"base_url": resolved_url, "has_api_key": False},
+            "raw_error": "No API key resolved from environment or ~/.nephis/credentials.json",
+            "remediation": "Set NEPHIS_API_KEY or run `nephisctl login <key>`",
+        })
+    else:
+        checks.append({
+            "name": "config",
+            "status": "PASS",
+            "http_status": None,
+            "latency_ms": 0,
+            "request_id": None,
+            "observed_at": now_iso(),
+            "detail": {"base_url": resolved_url, "has_api_key": True},
+            "raw_error": None,
+            "remediation": None,
+        })
+
+    # 2. gateway_healthz
+    h_probe = _probe_gateway_raw(resolved_url, "/healthz")
+    h_data = h_probe["data"] if isinstance(h_probe["data"], dict) else None
+    h_status = str((h_data or {}).get("status", "")).lower()
+    h_ok = h_probe["ok"] and h_data is not None and h_status in ("ok", "healthy")
+    h_degraded = h_probe["ok"] and h_data is not None and h_status == "degraded"
+    checks.append({
+        "name": "gateway_healthz",
+        "status": "PASS" if h_ok else ("WARN" if h_degraded else "FAIL"),
+        "http_status": h_probe["http_status"] or None,
+        "latency_ms": h_probe["latency_ms"],
+        "request_id": h_probe["request_id"] or None,
+        "observed_at": now_iso(),
+        "detail": h_data,
+        "raw_error": None if h_ok else (h_probe["network_error"] or h_probe["raw_body"] or f"Unexpected health status: {h_status or 'invalid JSON'}"),
+        "remediation": None if h_ok else "Inspect degraded upstream(s) and request_id.",
+    })
+
+    # 3. gateway_readyz
+    r_path = "/readyz?refresh=1" if refresh else "/readyz"
+    r_probe = _probe_gateway_raw(resolved_url, r_path)
+    r_data = r_probe["data"] if isinstance(r_probe["data"], dict) else None
+    r_ok = r_probe["http_status"] == 200 and (r_data or {}).get("ready") is True
+    checks.append({
+        "name": "gateway_readyz",
+        "status": "PASS" if r_ok else "FAIL",
+        "http_status": r_probe["http_status"] or None,
+        "latency_ms": r_probe["latency_ms"],
+        "request_id": r_probe["request_id"] or None,
+        "observed_at": now_iso(),
+        "detail": r_data,
+        "raw_error": None if r_ok else (r_probe["network_error"] or r_probe["raw_body"] or f"Readiness failed with HTTP {r_probe['http_status']}"),
+        "remediation": None if r_ok else "Mutations may return 503 until failing upstream/event-journal recovers.",
+    })
+
+    # 4-6. Authenticated checks
+    if not has_key:
+        for cname in ("auth_and_account", "credits_and_usage", "reliability"):
+            checks.append({
+                "name": cname,
+                "status": "SKIP",
+                "http_status": None,
+                "latency_ms": 0,
+                "request_id": None,
+                "observed_at": now_iso(),
+                "detail": {"reason": "SKIP_NO_KEY"},
+                "raw_error": None,
+                "remediation": "Set NEPHIS_API_KEY or run `nephisctl login <key>`",
+            })
+    else:
+        acct = _probe_gateway_raw(resolved_url, "/v1/account", api_key=resolved_key)
+        acct_data = acct["data"] if isinstance(acct["data"], dict) else None
+        acct_ok = acct["http_status"] == 200 and (acct_data or {}).get("active") is True and (acct_data or {}).get("is_credits_expired") is not True
+        checks.append({
+            "name": "auth_and_account",
+            "status": "PASS" if acct_ok else "FAIL",
+            "http_status": acct["http_status"] or None,
+            "latency_ms": acct["latency_ms"],
+            "request_id": acct["request_id"] or None,
+            "observed_at": now_iso(),
+            "detail": acct_data,
+            "raw_error": None if acct_ok else (acct["network_error"] or acct["raw_body"] or f"Account check failed (HTTP {acct['http_status']})"),
+            "remediation": None if acct_ok else "Verify/rotate API key or renew expired credits.",
+        })
+
+        usage = _probe_gateway_raw(resolved_url, "/v1/account/usage", api_key=resolved_key)
+        u_data = usage["data"] if isinstance(usage["data"], dict) else None
+        if usage["http_status"] != 200 or u_data is None:
+            checks.append({
+                "name": "credits_and_usage",
+                "status": "FAIL",
+                "http_status": usage["http_status"] or None,
+                "latency_ms": usage["latency_ms"],
+                "request_id": usage["request_id"] or None,
+                "observed_at": now_iso(),
+                "detail": u_data,
+                "raw_error": usage["network_error"] or usage["raw_body"] or f"HTTP {usage['http_status']}",
+                "remediation": "Verify API key and inspect /v1/account/usage.",
+            })
+        else:
+            bal = float(u_data.get("balance_credits") or 0)
+            daily_limit = float(u_data.get("daily_limit_cr") or 0)
+            daily_usage = float(u_data.get("daily_usage_cr") or 0)
+            exhausted = bal <= 0 or (daily_limit > 0 and daily_usage >= daily_limit)
+            low_or_near = (not exhausted) and (bal < 50 or (daily_limit > 0 and (daily_usage / daily_limit) > 0.9))
+            checks.append({
+                "name": "credits_and_usage",
+                "status": "FAIL" if exhausted else ("WARN" if low_or_near else "PASS"),
+                "http_status": usage["http_status"],
+                "latency_ms": usage["latency_ms"],
+                "request_id": usage["request_id"] or None,
+                "observed_at": now_iso(),
+                "detail": u_data,
+                "raw_error": f"Credits exhausted or daily quota reached (balance_credits={bal})" if exhausted else None,
+                "remediation": "Top up credits or wait for 00:00 UTC daily quota reset." if (exhausted or low_or_near) else None,
+            })
+
+        rel = _probe_gateway_raw(resolved_url, "/v1/user/reliability?limit=10", api_key=resolved_key)
+        rel_data = rel["data"] if isinstance(rel["data"], dict) else None
+        if rel["http_status"] != 200 or rel_data is None:
+            checks.append({
+                "name": "reliability",
+                "status": "FAIL",
+                "http_status": rel["http_status"] or None,
+                "latency_ms": rel["latency_ms"],
+                "request_id": rel["request_id"] or None,
+                "observed_at": now_iso(),
+                "detail": rel_data,
+                "raw_error": rel["network_error"] or rel["raw_body"] or f"HTTP {rel['http_status']}",
+                "remediation": "Check /v1/user/reliability and trace request_id.",
+            })
+        else:
+            verdict = str(rel_data.get("overall_system_verdict", "")).upper()
+            alerts = rel_data.get("active_system_alerts") or []
+            rel_status = "PASS" if (verdict == "UP" and len(alerts) == 0) else ("FAIL" if verdict in ("DOWN", "UNCONFIGURED") else "WARN")
+            checks.append({
+                "name": "reliability",
+                "status": rel_status,
+                "http_status": rel["http_status"],
+                "latency_ms": rel["latency_ms"],
+                "request_id": rel["request_id"] or None,
+                "observed_at": now_iso(),
+                "detail": {
+                    "overall_system_verdict": verdict,
+                    "active_system_alerts": alerts,
+                    "tenant_request_summary": rel_data.get("tenant_request_summary"),
+                },
+                "raw_error": None if rel_status == "PASS" else f"System verdict={verdict}, active_alerts={len(alerts)}",
+                "remediation": None if rel_status == "PASS" else "Check active_system_alerts and trace failing request_ids.",
+            })
+
+    # 7. preflight_engine
+    pf = _probe_gateway_raw(
+        resolved_url,
+        "/v1/execute/preflight",
+        method="POST",
+        body={"source_code": "print(1)", "language_id": 204},
+        api_key=resolved_key,
+    )
+    pf_data = pf["data"] if isinstance(pf["data"], dict) else None
+    pf_ok = (
+        pf["http_status"] == 200
+        and (pf_data or {}).get("allowed") is True
+        and (pf_data or {}).get("verdict") == "allowed"
+        and (pf_data or {}).get("recommended_backend") == "eschaton"
+    )
+    checks.append({
+        "name": "preflight_engine",
+        "status": "PASS" if pf_ok else "FAIL",
+        "http_status": pf["http_status"] or None,
+        "latency_ms": pf["latency_ms"],
+        "request_id": pf["request_id"] or None,
+        "observed_at": now_iso(),
+        "detail": pf_data,
+        "raw_error": None if pf_ok else (pf["network_error"] or pf["raw_body"] or f"Unexpected preflight response (HTTP {pf['http_status']})"),
+        "remediation": None if pf_ok else "Verify Eschaton preflight / gateway routing.",
+    })
+
+    has_fail = any(c["status"] == "FAIL" for c in checks)
+    has_warn_or_skip = any(c["status"] in ("WARN", "SKIP") for c in checks)
+    overall_verdict = "FAIL" if has_fail else ("DEGRADED" if has_warn_or_skip else "HEALTHY")
+
+    report: Dict[str, Any] = {
+        "overall_verdict": overall_verdict,
+        "base_url": resolved_url,
+        "observed_at": now_iso(),
+        "checks": checks,
+    }
+    if include_endpoints:
+        ep = _probe_gateway_raw(resolved_url, "/v1/endpoints")
+        report["endpoints"] = ep["data"] if ep["ok"] else {"error": ep["raw_body"] or ep["network_error"], "http_status": ep["http_status"]}
+    return report
+
+
+def render_doctor_text(report: Dict[str, Any]) -> str:
+    lines = [
+        f"NEPHIS DOCTOR: {report.get('overall_verdict', 'UNKNOWN')} ({report.get('base_url', '')})",
+        f"{'CHECK':<20} {'STATUS':<8} {'HTTP':<6} {'LAT':<8} {'REQUEST_ID':<20} DETAIL",
+        "-" * 90,
+    ]
+    for c in report.get("checks", []):
+        http_s = str(c["http_status"]) if c.get("http_status") is not None else "—"
+        lat_s = f"{c.get('latency_ms', 0)}ms"
+        req_s = c.get("request_id") or "—"
+        msg = c.get("raw_error") or ("ok" if c.get("status") == "PASS" else (c.get("remediation") or "—"))
+        lines.append(f"{c['name']:<20} {c['status']:<8} {http_s:<6} {lat_s:<8} {req_s:<20} {msg[:60]}")
+        if c.get("remediation") and c["status"] in ("FAIL", "WARN"):
+            lines.append(f"  -> Remediation: {c['remediation']}")
+    return "\n".join(lines)
+
+
 class DiagnosticsManager:
     def __init__(self, client: Any, authority: Optional[LicenseAuthority] = None):
         self._client = client
         self._authority = authority or getattr(client, 'authority', LicenseAuthority())
+
+    def health(self) -> Dict[str, Any]:
+        """Probe public gateway health (GET /healthz)."""
+        base_url = getattr(self._client, "base_url", None) or resolve_base_url()
+        res = _probe_gateway_raw(base_url, "/healthz")
+        if not res["ok"] or not isinstance(res["data"], dict):
+            raise RuntimeError(f"Health probe failed (HTTP {res['http_status']}): {res['network_error'] or res['raw_body']}")
+        out = dict(res["data"])
+        out["http_status"] = res["http_status"]
+        if res["request_id"]:
+            out["request_id"] = res["request_id"]
+        return out
+
+    def readyz(self, refresh: bool = False) -> Dict[str, Any]:
+        """Probe gateway readiness (GET /readyz). Never discards 503 JSON payloads."""
+        base_url = getattr(self._client, "base_url", None) or resolve_base_url()
+        path = "/readyz?refresh=1" if refresh else "/readyz"
+        res = _probe_gateway_raw(base_url, path)
+        if res["http_status"] == 0:
+            raise RuntimeError(f"Readiness probe connection failed: {res['network_error']}")
+        out = dict(res["data"]) if isinstance(res["data"], dict) else {"raw_body": res["raw_body"]}
+        out["ready"] = bool(out.get("ready")) and res["http_status"] == 200
+        out["http_status"] = res["http_status"]
+        if res["request_id"]:
+            out["request_id"] = res["request_id"]
+        return out
+
+    def reliability(self, limit: int = 25) -> Dict[str, Any]:
+        """Fetch tenant-scoped reliability report (GET /v1/user/reliability)."""
+        clamped = max(1, min(100, int(limit)))
+        return self._client._request("GET", f"/v1/user/reliability?limit={clamped}")
+
+    def report_client_log(
+        self,
+        level: str,
+        message: str,
+        *,
+        portal: str = "",
+        error: str = "",
+        request_id: str = "",
+        status: int = 0,
+        method: str = "",
+        url: str = "",
+        latency_ms: int = 0,
+        meta: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Submit a client-side diagnostic log (POST /v1/telemetry/client-logs)."""
+        payload: Dict[str, Any] = {"level": level, "message": message}
+        if portal:
+            payload["portal"] = portal
+        if error:
+            payload["error"] = error
+        if request_id:
+            payload["request_id"] = request_id
+        if status:
+            payload["status"] = int(status)
+        if method:
+            payload["method"] = method
+        if url:
+            payload["url"] = url
+        if latency_ms:
+            payload["latency_ms"] = int(latency_ms)
+        if meta:
+            payload["meta"] = meta
+        return self._client._request("POST", "/v1/telemetry/client-logs", body=payload)
+
+    def doctor(self, refresh: bool = False, include_endpoints: bool = False) -> Dict[str, Any]:
+        """Run the 7-step non-admin, zero-credit diagnostic matrix."""
+        base_url = getattr(self._client, "base_url", None) or resolve_base_url()
+        api_key = getattr(self._client, "api_key", None) or ""
+        return run_doctor(base_url, api_key, refresh=refresh, include_endpoints=include_endpoints)
 
     def inspect(self, tombstone_file: str) -> Dict[str, Any]:
         self._authority.assert_feature('flight_recorder')
@@ -105,7 +501,7 @@ class DiagnosticsManager:
         self._authority.assert_feature('flight_recorder')
         if sys.platform != 'linux':
             raise OSError('flight recorder requires Linux')
-        return subprocess.Popen([sys.executable, '-m', 'ananke.diagnostics', '--cgroup', cgroup_path,
+        return subprocess.Popen([sys.executable, '-m', 'nephis.diagnostics', '--cgroup', cgroup_path,
                                  '--threshold', str(threshold_pct), '--output', output_path])
 
 

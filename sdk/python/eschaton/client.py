@@ -27,10 +27,28 @@ _DEFAULT_SSL_CTX = _build_ssl_context()
 
 class EschatonError(Exception):
     """Base exception for all Eschaton API errors."""
-    def __init__(self, message: str, status_code: Optional[int] = None, response_body: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        response_body: Optional[str] = None,
+        request_id: str = "",
+        error_code: str = "",
+        retry_after: Optional[int] = None,
+        remediation: str = "",
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.response_body = response_body
+        self.request_id = request_id or ""
+        self.error_code = error_code or ""
+        self.retry_after = retry_after
+        self.remediation = remediation or (
+            "Check ESCHATON_API_KEY or NEPHIS_API_KEY." if status_code in (401, 403)
+            else "Credits exhausted. Inspect balance via `nephisctl balance`." if status_code == 402
+            else "Rate limit exceeded. Wait for Retry-After." if status_code == 429
+            else "Verify request parameters and check gateway health."
+        )
 
 
 _LANGUAGE_ALIASES: Dict[str, int] = {
@@ -105,7 +123,7 @@ class EschatonClient:
         self,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
-        timeout: float = 30.0,
+        timeout: float = 120.0,
     ):
         env_url = os.environ.get("ESCHATON_GATEWAY_URL") or os.environ.get("NEPHIS_BASE_URL") or "https://nephis.theeducode.com"
         self.base_url = (base_url or env_url).rstrip("/")
@@ -134,7 +152,7 @@ class EschatonClient:
             "Authorization": f"Bearer {self.api_key}",
             "X-API-Key": self.api_key,
         }
-        if method.upper() == "POST" and path in ("/v1/execute", "/v1/submissions/fast-batch"):
+        if method.upper() == "POST":
             headers["Idempotency-Key"] = idempotency_key or str(uuid.uuid4())
 
         last_error = None
@@ -145,15 +163,33 @@ class EschatonClient:
                     resp_bytes = resp.read()
                     return json.loads(resp_bytes.decode("utf-8")) if resp_bytes else {}
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8")
-                last_error = EschatonError(f"Eschaton API error [{e.code}]: {err_body}", status_code=e.code, response_body=err_body)
-                if e.code in (502, 503, 504) and attempt < 2:
+                err_body = e.read().decode("utf-8", errors="replace")
+                req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
+                retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
+                retry_after = int(retry_raw) if retry_raw.isdigit() else None
+                err_code = ""
+                try:
+                    parsed_err = json.loads(err_body)
+                    if isinstance(parsed_err, dict):
+                        err_code = str(parsed_err.get("error_code") or parsed_err.get("code") or "")
+                except Exception:
+                    pass
+                trace_part = f" [request_id={req_id}]" if req_id else ""
+                last_error = EschatonError(
+                    f"Eschaton API error [{e.code}]{trace_part}: {err_body}",
+                    status_code=e.code,
+                    response_body=err_body,
+                    request_id=req_id,
+                    error_code=err_code,
+                    retry_after=retry_after,
+                )
+                if e.code in (502, 503, 504) and attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from e
             except urllib.error.URLError as e:
                 last_error = EschatonError(f"Failed to connect to Eschaton engine at {url}: {e.reason}")
-                if attempt < 2:
+                if attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from e
@@ -362,10 +398,30 @@ class EschatonClient:
         except Exception:
             return self._request("GET", "/languages")
 
-    def preflight_check(self, source_code: str, language_id: int = 71) -> Dict[str, Any]:
+    def preflight_check(
+        self,
+        source_code: str,
+        language_id: Union[int, str] = 71,
+        suite: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Ask the gateway whether source can run in an Eschaton in-process suite."""
-        payload = {"source_code": source_code, "language_id": language_id}
+        payload: Dict[str, Any] = {
+            "source_code": source_code,
+            "language_id": _resolve_language_id(language_id),
+        }
+        if suite:
+            payload["suite"] = suite
         return self._request("POST", "/v1/execute/preflight", body=payload)
+
+    def reliability(self, limit: int = 25) -> Dict[str, Any]:
+        """Fetch tenant-scoped platform reliability (GET /v1/user/reliability)."""
+        clamped = max(1, min(100, int(limit)))
+        return self._request("GET", f"/v1/user/reliability?limit={clamped}")
+
+    def doctor(self, *, refresh: bool = False, include_endpoints: bool = False) -> Dict[str, Any]:
+        """Run the 7-step non-admin, zero-credit diagnostic matrix."""
+        from nephis.diagnostics import run_doctor
+        return run_doctor(self.base_url, self.api_key, refresh=refresh, include_endpoints=include_endpoints)
 
     def execute_routed(
         self,

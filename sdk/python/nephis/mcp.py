@@ -100,7 +100,7 @@ def get_client():
     return NephisCoreClient(base_url=NEPHIS_URL, api_key=get_current_api_key(), license_key=lic)
 
 
-def api_call(method, path, body=None, timeout=30, extra_headers=None):
+def api_call(method, path, body=None, timeout=120, extra_headers=None):
     global API_KEY
     if not API_KEY:
         API_KEY = get_current_api_key()
@@ -114,7 +114,7 @@ def api_call(method, path, body=None, timeout=30, extra_headers=None):
         headers["X-API-Key"] = API_KEY
     if extra_headers:
         headers.update(extra_headers)
-    if method.upper() == "POST" and path == "/v1/execute":
+    if method.upper() == "POST":
         headers["Idempotency-Key"] = str(uuid.uuid4())
     data = None
     if body is not None:
@@ -129,17 +129,121 @@ def api_call(method, path, body=None, timeout=30, extra_headers=None):
                 return {}
             return json.loads(resp_bytes.decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_msg = e.read().decode("utf-8", errors="replace")
+        err_body = e.read().decode("utf-8", errors="replace")
+        err_msg = err_body
         try:
-            parsed = json.loads(err_msg)
-            if "error" in parsed:
-                err_msg = parsed["error"]
+            parsed = json.loads(err_body)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("message"), str) and parsed["message"]:
+                    err_msg = parsed["message"]
+                elif isinstance(parsed.get("error"), str) and parsed["error"]:
+                    err_msg = parsed["error"]
         except Exception:
             pass
-        raise RuntimeError(err_msg)
+        req_id = e.headers.get("X-Request-ID") if e.headers else None
+        suffix = f" [request_id={req_id}]" if req_id else ""
+        raise RuntimeError(f"HTTP {e.code} {method} {path}: {err_msg}{suffix}")
 
+
+# Ported launch allowlist for this legacy server. The TypeScript MCP gates
+# 53 of 136 tools; this server's 49 ananke_* tools share no names with that
+# set, so equivalence is by handler endpoint, not by name. Only tools whose
+# handlers call routes enabled on the TS launch surface are advertised and
+# dispatchable; everything else (frontier/avenue fiction, license, webhooks,
+# race/speculate, admin killswitch, preview/ephemeral flows) fails closed
+# with the honest not-enabled error and makes no call. The five
+# always-not-implemented research tools are a subset of this gate.
+_PY_MCP_ENABLED_TOOL_NAMES = {
+    "ananke_create_sandbox",    # POST /v1/sandboxes (thanaton_spawn_sandbox)
+    "ananke_destroy_sandbox",   # DELETE /v1/sandboxes/{id} (thanaton_destroy_sandbox)
+    "ananke_exec_command",      # POST /v1/sandboxes/{id}/exec (thanaton_exec_command)
+    "ananke_run_code",          # /v1/execute + /v1/sandboxes/run (eschaton_execute_suite)
+    "ananke_read_file",         # exec-based read (thanaton_exec_command route)
+    "ananke_submit_judge0",     # POST /submissions?wait=true (eschaton execute)
+    "ananke_analyze_migration", # /v1/tenants/branch/analyze-migration (mnemon_reconcile_schema)
+    "ananke_health",            # GET /healthz
+    "ananke_readyz",            # GET /readyz
+    "ananke_reliability",       # GET /v1/user/reliability
+    "ananke_account",           # GET /v1/account
+    "ananke_account_usage",     # GET /v1/account/usage
+    "ananke_user_metrics",      # GET /v1/user/metrics
+    "ananke_command_events",    # GET /v1/events
+    "ananke_eschaton_preflight_check", # POST /v1/execute/preflight
+    "ananke_doctor",            # 7-step non-admin diagnostics
+}
+
+
+def _py_mcp_tool_enabled(listed_name):
+    normalized = listed_name
+    for prefix in ("nephis_", "ciel_", "ananke_"):
+        if normalized.startswith(prefix):
+            normalized = "ananke_" + normalized[len(prefix):]
+            break
+    else:
+        normalized = "ananke_" + normalized
+    return normalized in _PY_MCP_ENABLED_TOOL_NAMES
 
 TOOLS = [
+    # Observability & Diagnostics
+    {
+        "name": "nephis_health",
+        "description": "Probe public Nephis gateway health (/healthz) and optionally readiness (/readyz).",
+        "inputSchema": {"type": "object", "properties": {"include_readyz": {"type": "boolean", "default": True}}},
+    },
+    {
+        "name": "nephis_readyz",
+        "description": "Probe Nephis gateway readiness (/readyz), preserving 503 JSON payloads.",
+        "inputSchema": {"type": "object", "properties": {"refresh": {"type": "boolean", "default": False}}},
+    },
+    {
+        "name": "nephis_reliability",
+        "description": "Inspect real-time tenant reliability and upstream Tier 1/2 readiness (/v1/user/reliability).",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 25}}},
+    },
+    {
+        "name": "nephis_account",
+        "description": "Fetch authenticated tenant account status (/v1/account).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "nephis_account_usage",
+        "description": "Fetch authenticated tenant credit balance and daily quota usage (/v1/account/usage).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "nephis_user_metrics",
+        "description": "Fetch tenant-scoped usage metrics (/v1/user/metrics).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "command_events",
+        "description": "Read server-measured command provenance (/v1/events).",
+        "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "limit": {"type": "integer", "default": 50}}},
+    },
+    {
+        "name": "eschaton_preflight_check",
+        "description": "Run AST safety preflight check (/v1/execute/preflight).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_code": {"type": "string"},
+                "language_id": {"type": "integer", "default": 204},
+                "suite": {"type": "string"},
+            },
+            "required": ["source_code"],
+        },
+    },
+    {
+        "name": "nephis_doctor",
+        "description": "Run the 7-step non-admin, zero-credit diagnostic matrix.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {"type": "boolean", "default": False},
+                "include_endpoints": {"type": "boolean", "default": False},
+            },
+        },
+    },
     # Core Sandboxes & Universal Compute Dock
     {
         "name": "nephis_create_sandbox",
@@ -796,7 +900,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "nephis-mcp-server",
-                    "version": "2.0.0"
+                    "version": "1.1.1"
                 }
             }
         }
@@ -806,7 +910,7 @@ def handle_request(req):
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "tools": ALL_TOOLS
+                "tools": [tool for tool in ALL_TOOLS if _py_mcp_tool_enabled(tool.get("name", ""))]
             }
         }
         
@@ -821,6 +925,11 @@ def handle_request(req):
         else:
             if not tool_name.startswith("ananke_"):
                 tool_name = "ananke_" + tool_name
+
+        # Launch gate (ported): gated tools are neither advertised nor
+        # dispatchable; calling one returns the honest not-enabled error.
+        if tool_name not in _PY_MCP_ENABLED_TOOL_NAMES:
+            return _not_implemented(req_id, raw_tool_name)
 
         args = params.get("arguments", {})
         client = get_client()
@@ -1657,6 +1766,64 @@ def handle_request(req):
                     }
                 }
 
+            elif tool_name == "ananke_health":
+                include_readyz = args.get("include_readyz", True)
+                from .diagnostics import _probe_gateway_raw
+                base = resolve_base_url()
+                h = _probe_gateway_raw(base, "/healthz")
+                payload = {"healthz": h["data"] or {"raw_body": h["raw_body"], "network_error": h["network_error"]}, "http_status": h["http_status"]}
+                if include_readyz:
+                    r = _probe_gateway_raw(base, "/readyz")
+                    payload["readyz"] = {**(r["data"] or {"raw_body": r["raw_body"]}), "http_status": r["http_status"]}
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_readyz":
+                from .diagnostics import _probe_gateway_raw
+                path = "/readyz?refresh=1" if args.get("refresh") else "/readyz"
+                r = _probe_gateway_raw(resolve_base_url(), path)
+                payload = {**(r["data"] or {"raw_body": r["raw_body"]}), "http_status": r["http_status"], "request_id": r["request_id"] or None}
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_reliability":
+                limit = max(1, min(100, int(args.get("limit", 25))))
+                res = _api_request("GET", f"/v1/user/reliability?limit={limit}")
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_account":
+                res = _api_request("GET", "/v1/account")
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_account_usage":
+                res = _api_request("GET", "/v1/account/usage")
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_user_metrics":
+                res = _api_request("GET", "/v1/user/metrics")
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_command_events":
+                import urllib.parse as _up
+                qp = {}
+                if args.get("target"):
+                    qp["target"] = str(args["target"])
+                if args.get("limit") is not None:
+                    qp["limit"] = str(args["limit"])
+                qs = ("?" + _up.urlencode(qp)) if qp else ""
+                res = _api_request("GET", f"/v1/events{qs}")
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_eschaton_preflight_check":
+                body = {"source_code": str(args.get("source_code", "")), "language_id": int(args.get("language_id", 204))}
+                if args.get("suite"):
+                    body["suite"] = str(args["suite"])
+                res = _api_request("POST", "/v1/execute/preflight", body=body)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": False}}
+
+            elif tool_name == "ananke_doctor":
+                from .diagnostics import run_doctor
+                report = run_doctor(resolve_base_url(), resolve_api_key() or "", refresh=bool(args.get("refresh")), include_endpoints=bool(args.get("include_endpoints")))
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(report, indent=2)}], "isError": False}}
+
             elif tool_name in ("ananke_reap_prefetch", "ananke_prefetch"):
                 return _not_implemented(req_id, "ananke_reap_prefetch")
 
@@ -1692,6 +1859,12 @@ def handle_request(req):
 
 
 def main():
+    if "--version" in sys.argv or "-v" in sys.argv:
+        print("nephis-mcp-server 1.1.1")
+        return
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("nephis-mcp-server 1.1.1 (stdio MCP server)\nUsage: nephis-mcp [options]\n  -v, --version   Print version and exit\n  -h, --help      Print this help and exit\nRun without flags to serve MCP over stdio. Configure NEPHIS_API_KEY.\n")
+        return
     for line in sys.stdin:
         line = line.strip()
         if not line:

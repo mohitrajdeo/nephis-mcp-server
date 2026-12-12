@@ -135,19 +135,20 @@ def http_get(url, headers=None, timeout=30):
         import urllib.error
         req = urllib.request.Request(url, headers=req_headers)
         class DummyResp:
-            def __init__(self, status_code, text):
+            def __init__(self, status_code, text, resp_headers=None):
                 self.status_code = status_code
                 self.text = text
+                self.headers = resp_headers or {}
             def json(self):
                 return json.loads(self.text)
 
         try:
             with _urlopen(req, timeout=timeout) as resp:
                 data = resp.read().decode('utf-8')
-                return DummyResp(resp.status, data)
+                return DummyResp(resp.status, data, dict(resp.headers))
         except urllib.error.HTTPError as he:
             err_data = he.read().decode('utf-8', errors='replace')
-            return DummyResp(he.code, err_data)
+            return DummyResp(he.code, err_data, dict(he.headers) if he.headers else {})
         except Exception as ue:
             raise RuntimeError(f"HTTP GET failed: {ue}")
 
@@ -168,11 +169,18 @@ def http_post(url, json_data, headers=None, timeout=15):
         data = json.dumps(json_data).encode('utf-8')
         req = urllib.request.Request(url, data=data, headers=req_headers)
         class DummyResp:
-            def __init__(self, status_code, text):
+            def __init__(self, status_code, text, resp_headers=None):
                 self.status_code = status_code
                 self.text = text
+                self.headers = resp_headers or {}
             def json(self):
                 return json.loads(self.text)
+
+        try:
+            with _urlopen(req, timeout=timeout) as resp:
+                return DummyResp(resp.status, resp.read().decode('utf-8'), dict(resp.headers))
+        except urllib.error.HTTPError as he:
+            return DummyResp(he.code, he.read().decode('utf-8', errors='replace'), dict(he.headers) if he.headers else {})
 
         try:
             with _urlopen(req, timeout=timeout) as resp:
@@ -237,35 +245,44 @@ def run_host_command(commands, desc="Executing command on host", timeout=30):
 
 # ----------------- GLOBAL STATUS -----------------
 def cmd_status(args):
+    import urllib.parse as _up
+
     print_header("Eschaton Multi-Tier Fleet Status")
-    
+
     status_summary = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "nginx": {},
         "gateway": {},
-        "brain": {}
+        "readyz": {},
+        "brain": {},
     }
+    any_failed = False
 
-    # 1. Tier 1: Nginx / SSL check
-    try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection(('eschaton.theeducode.com', 443), timeout=4) as sock:
-            with ctx.wrap_socket(sock, server_hostname='eschaton.theeducode.com') as ssock:
-                cert = ssock.getpeercert()
-                expiry = cert.get('notAfter')
-                status_summary["nginx"] = {"status": "ONLINE", "ssl_expiry": expiry}
-                print(f"[{colorize('TIER 1 - NGINX', Colors.BOLD)}]   "
-                      f"SSL Edge Proxy: {colorize('ONLINE', Colors.GREEN)} (Valid until {expiry})")
-    except Exception as e:
-        status_summary["nginx"] = {"status": "ERROR", "error": str(e)}
-        print(f"[{colorize('TIER 1 - NGINX', Colors.BOLD)}]   "
-              f"SSL Edge Proxy: {colorize('ERROR', Colors.FAIL)} ({e})")
+    # 1. Tier 1: TLS Edge check using configured GATEWAY_URL
+    parsed_gw = _up.urlparse(GATEWAY_URL)
+    gw_host = parsed_gw.hostname or "eschaton.theeducode.com"
+    gw_port = parsed_gw.port or (443 if parsed_gw.scheme == "https" else 80)
+    if parsed_gw.scheme == "https":
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((gw_host, gw_port), timeout=4) as sock:
+                with ctx.wrap_socket(sock, server_hostname=gw_host) as ssock:
+                    cert = ssock.getpeercert()
+                    expiry = cert.get('notAfter')
+                    status_summary["nginx"] = {"status": "ONLINE", "host": gw_host, "ssl_expiry": expiry}
+                    print(f"[{colorize('TIER 1 - TLS', Colors.BOLD)}]     "
+                          f"Edge Proxy ({gw_host}): {colorize('ONLINE', Colors.GREEN)} (Valid until {expiry})")
+        except Exception as e:
+            any_failed = True
+            status_summary["nginx"] = {"status": "ERROR", "host": gw_host, "error": str(e)}
+            print(f"[{colorize('TIER 1 - TLS', Colors.BOLD)}]     "
+                  f"Edge Proxy ({gw_host}): {colorize('ERROR', Colors.FAIL)} ({e})")
+    else:
+        status_summary["nginx"] = {"status": "SKIPPED", "reason": "non-HTTPS gateway URL"}
 
-    # 2. Tier 2: Gateway Health check
+    # 2. Tier 2: Gateway /healthz & /readyz
     try:
-        resp = http_get(f"{GATEWAY_URL}/v1/livez", timeout=4)
-        if resp.status_code != 200:
-            resp = http_get(f"{GATEWAY_URL}/health", timeout=4)
+        resp = http_get(f"{GATEWAY_URL}/healthz", timeout=4)
         if resp.status_code == 200:
             try:
                 data = resp.json()
@@ -274,48 +291,96 @@ def cmd_status(args):
             status_summary["gateway"] = data
             reported = str(data.get("status", "UNVERIFIED")).upper()
             healthy = reported in ("OK", "HEALTHY", "ONLINE")
-            print(f"[{colorize('TIER 2 - GATEWAY', Colors.BOLD)}] "
-                  f"SaaS Control:   {colorize(('HEALTHY' if healthy else reported), (Colors.GREEN if healthy else Colors.FAIL))} "
-                  f"(status={reported}, version={data.get('version', 'unknown')})")
+            if not healthy:
+                any_failed = True
+            print(f"[{colorize('TIER 2 - HEALTHZ', Colors.BOLD)}] "
+                  f"Gateway Health: {colorize(('HEALTHY' if healthy else reported), (Colors.GREEN if healthy else Colors.FAIL))} "
+                  f"(status={reported}, brain={data.get('upstream_brain', '—')}, langs={data.get('supported_languages_count', '—')})")
         else:
+            any_failed = True
             status_summary["gateway"] = {"status": "ERROR", "code": resp.status_code}
-            print(f"[{colorize('TIER 2 - GATEWAY', Colors.BOLD)}] "
-                  f"SaaS Control:   {colorize('FAIL', Colors.FAIL)} (HTTP {resp.status_code})")
+            print(f"[{colorize('TIER 2 - HEALTHZ', Colors.BOLD)}] "
+                  f"Gateway Health: {colorize('FAIL', Colors.FAIL)} (HTTP {resp.status_code})")
     except Exception as e:
+        any_failed = True
         status_summary["gateway"] = {"status": "ERROR", "error": str(e)}
-        print(f"[{colorize('TIER 2 - GATEWAY', Colors.BOLD)}] "
-              f"SaaS Control:   {colorize('UNREACHABLE', Colors.FAIL)} ({e})")
+        print(f"[{colorize('TIER 2 - HEALTHZ', Colors.BOLD)}] "
+              f"Gateway Health: {colorize('UNREACHABLE', Colors.FAIL)} ({e})")
 
-    # 3. Tier 3: Brain Telemetry check (via Gateway Admin API)
     try:
-        resp = http_get(
-            f"{GATEWAY_URL}/v1/admin/telemetry",
-            headers={"X-Admin-Key": ADMIN_KEY},
-            timeout=5
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            status_summary["brain"] = data
-            metrics = data.get("metrics", {})
-            active_null = data.get("active_nullifiers", 0)
-            active_anni = data.get("active_annihilators", 0)
-            queue_depth = metrics.get("queue_depth", 0)
-            completed = data.get("telemetry", {}).get("submissions_completed", 0)
-            
-            print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
-                  f"Engine Cluster: {colorize('ONLINE', Colors.GREEN)} "
-                  f"({active_null} Nullifier, {active_anni} Annihilator | Queue: {queue_depth} | Completed: {completed})")
-        else:
-            status_summary["brain"] = {"status": "ERROR", "code": resp.status_code}
-            print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
-              f"Engine Cluster: {colorize('AUTH_ERROR', Colors.WARNING)} (HTTP {resp.status_code})")
+        r_resp = http_get(f"{GATEWAY_URL}/readyz", timeout=4)
+        try:
+            r_data = r_resp.json()
+        except Exception:
+            r_data = {"ready": False, "raw": r_resp.text.strip()[:120]}
+        status_summary["readyz"] = r_data
+        is_ready = r_resp.status_code == 200 and r_data.get("ready") is True
+        if not is_ready:
+            any_failed = True
+        print(f"[{colorize('TIER 2 - READYZ', Colors.BOLD)}]  "
+              f"Gateway Ready:  {colorize(('READY' if is_ready else 'NOT_READY'), (Colors.GREEN if is_ready else Colors.FAIL))} "
+              f"(HTTP {r_resp.status_code})")
     except Exception as e:
-        status_summary["brain"] = {"status": "ERROR", "error": str(e)}
-        print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
-              f"Engine Cluster: {colorize('ERROR', Colors.FAIL)} ({e})")
+        any_failed = True
+        status_summary["readyz"] = {"ready": False, "error": str(e)}
+        print(f"[{colorize('TIER 2 - READYZ', Colors.BOLD)}]  "
+              f"Gateway Ready:  {colorize('UNREACHABLE', Colors.FAIL)} ({e})")
+
+    # 3. Tier 3: Admin Telemetry ONLY if ADMIN_KEY is explicitly set; otherwise tenant reliability
+    if ADMIN_KEY:
+        try:
+            resp = http_get(
+                f"{GATEWAY_URL}/v1/admin/telemetry",
+                headers={"X-Admin-Key": ADMIN_KEY, "X-Admin-Secret": ADMIN_KEY},
+                timeout=5
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                status_summary["brain"] = data
+                metrics = data.get("metrics", {})
+                active_null = data.get("active_nullifiers", 0)
+                active_anni = data.get("active_annihilators", 0)
+                queue_depth = metrics.get("queue_depth", 0)
+                completed = data.get("telemetry", {}).get("submissions_completed", 0)
+                print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
+                      f"Engine Cluster: {colorize('ONLINE', Colors.GREEN)} "
+                      f"({active_null} Nullifier, {active_anni} Annihilator | Queue: {queue_depth} | Completed: {completed})")
+            else:
+                any_failed = True
+                status_summary["brain"] = {"status": "ERROR", "code": resp.status_code}
+                print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
+                      f"Engine Cluster: {colorize('AUTH_ERROR', Colors.FAIL)} (HTTP {resp.status_code})")
+        except Exception as e:
+            any_failed = True
+            status_summary["brain"] = {"status": "ERROR", "error": str(e)}
+            print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   "
+                  f"Engine Cluster: {colorize('ERROR', Colors.FAIL)} ({e})")
+    elif DEFAULT_API_KEY:
+        try:
+            rel = http_get(
+                f"{GATEWAY_URL}/v1/user/reliability?limit=5",
+                headers={"Authorization": f"Bearer {DEFAULT_API_KEY}", "X-API-Key": DEFAULT_API_KEY},
+                timeout=5,
+            )
+            if rel.status_code == 200:
+                r_data = rel.json()
+                status_summary["brain"] = r_data
+                verdict = str(r_data.get("overall_system_verdict", "UNKNOWN")).upper()
+                print(f"[{colorize('TIER 3 - RELIABILITY', Colors.BOLD)}] "
+                      f"Tenant Verdict: {colorize(verdict, Colors.GREEN if verdict == 'UP' else Colors.WARNING)}")
+            else:
+                status_summary["brain"] = {"status": "ERROR", "code": rel.status_code}
+        except Exception as e:
+            status_summary["brain"] = {"status": "ERROR", "error": str(e)}
+    else:
+        status_summary["brain"] = {"status": "skipped (tenant mode)"}
+        print(f"[{colorize('TIER 3 - BRAIN', Colors.BOLD)}]   skipped (tenant mode; set ESCHATON_ADMIN_KEY or NEPHIS_API_KEY)")
 
     if getattr(args, 'json', False):
         print("\n" + json.dumps(status_summary, indent=2))
+
+    if any_failed:
+        sys.exit(1)
 
 # ----------------- TIER 1: NGINX COMMANDS -----------------
 def cmd_nginx(args):
@@ -776,6 +841,27 @@ def cmd_run(args):
     print_header(f"Running File: {os.path.basename(file_path)} (Lang ID: {lang_id}, Suite: {suite})")
     execute_code_payload(lang_id, code, stdin_input, expected, suite, key, getattr(args, 'json', False))
 
+def cmd_doctor(args):
+    from nephis.diagnostics import render_doctor_text, run_doctor
+
+    key = getattr(args, "key", "") or DEFAULT_API_KEY or ""
+    report = run_doctor(
+        GATEWAY_URL,
+        key,
+        refresh=bool(getattr(args, "refresh", False)),
+        include_endpoints=bool(getattr(args, "include_endpoints", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_doctor_text(report))
+    verdict = report.get("overall_verdict", "FAIL")
+    if verdict == "FAIL":
+        sys.exit(1)
+    if verdict == "DEGRADED":
+        sys.exit(1 if getattr(args, "strict", False) else 2)
+
+
 def cmd_account(args):
     key = require_api_key(getattr(args, 'key', ''))
     if not key:
@@ -802,9 +888,13 @@ def cmd_account(args):
             print(f"Rate Limit:        {colorize(rl_str, Colors.WARNING)}")
             print(f"Key Prefix:        {data.get('key_prefix')}")
         else:
-            print_error(f"Account check failed (HTTP {resp.status_code}): {resp.text}")
+            req_id = getattr(resp, "headers", {}).get("X-Request-ID") or getattr(resp, "headers", {}).get("x-request-id") or ""
+            trace_part = f" [request_id={req_id}]" if req_id else ""
+            print_error(f"Account check failed (HTTP {resp.status_code}{trace_part}): {resp.text}")
+            sys.exit(1)
     except Exception as e:
         print_error(f"Failed to query account endpoint: {e}")
+        sys.exit(1)
 
 def cmd_languages(args):
     key = getattr(args, 'key', '') or DEFAULT_API_KEY
@@ -830,9 +920,13 @@ def cmd_languages(args):
                     print(f"{item}")
             print(colorize(f"\nTotal Available Compilers/Runtimes: {len(langs)}", Colors.DIM))
         else:
-            print_error(f"Failed to fetch languages (HTTP {resp.status_code}): {resp.text}")
+            req_id = getattr(resp, "headers", {}).get("X-Request-ID") or getattr(resp, "headers", {}).get("x-request-id") or ""
+            trace_part = f" [request_id={req_id}]" if req_id else ""
+            print_error(f"Failed to fetch languages (HTTP {resp.status_code}{trace_part}): {resp.text}")
+            sys.exit(1)
     except Exception as e:
         print_error(f"Failed to query languages endpoint: {e}")
+        sys.exit(1)
 
 def cmd_preflight(args):
     try:
@@ -843,9 +937,12 @@ def cmd_preflight(args):
         if key:
             headers["X-API-Key"] = key
             headers["Authorization"] = f"Bearer {key}"
+        pf_payload = {"source_code": source_code, "language_id": args.language_id}
+        if getattr(args, "suite", None):
+            pf_payload["suite"] = args.suite
         response = http_post(
             f"{GATEWAY_URL}/v1/execute/preflight",
-            json_data={"source_code": source_code, "language_id": args.language_id},
+            json_data=pf_payload,
             headers=headers,
             timeout=15,
         )
@@ -1145,6 +1242,11 @@ AI AGENT QUICKSTART WORKFLOW:
      $ eschatonctl man run
 """,
     )
+    try:
+        from eschaton import __version__ as _CLI_VERSION
+    except Exception:
+        _CLI_VERSION = "1.1.1"
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
     parser.add_argument("--json", action="store_true", help="Output raw JSON results where supported")
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON results")
@@ -1247,9 +1349,15 @@ EXAMPLES:
     p_route.add_argument("--sql", help="SQL override when --db-backend mnemon")
     p_route.add_argument("--key", default="", help="Optional API key")
 
-    p_preflight = subparsers.add_parser("preflight", help="Request the real Eschaton preflight verdict for a source file")
+    p_preflight = subparsers.add_parser("preflight", parents=[json_parent], help="Request the real Eschaton preflight verdict for a source file")
     p_preflight.add_argument("file", help="Path to source code file")
     p_preflight.add_argument("--language-id", type=int, default=71, help="Eschaton compiler language ID")
+    p_preflight.add_argument("--suite", default=None, help="Optional Eschaton suite (e.g. Apex, Void)")
+
+    p_doctor = subparsers.add_parser("doctor", aliases=["api-check"], parents=[json_parent], help="Run 7-step non-admin, zero-credit API diagnostics")
+    p_doctor.add_argument("--refresh", action="store_true", help="Bypass readiness cache (?refresh=1)")
+    p_doctor.add_argument("--include-endpoints", action="store_true", help="Include /v1/endpoints catalog")
+    p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
 
     # 9. batch (Multi-testcase execution across Apex, or Void suites)
     p_batch = subparsers.add_parser("batch", parents=[json_parent], help="Run parallel or streamed testcase matrix (Apex, Void suites)")
@@ -1357,6 +1465,8 @@ EXAMPLES:
         cmd_route(args)
     elif args.component == "preflight":
         cmd_preflight(args)
+    elif args.component in ("doctor", "api-check"):
+        cmd_doctor(args)
     elif args.component == "batch":
         cmd_batch(args)
     elif args.component == "complexity":

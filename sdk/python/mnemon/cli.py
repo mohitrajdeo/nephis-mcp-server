@@ -161,14 +161,17 @@ def print_table(headers: List[str], rows: List[List[Any]]) -> None:
 
 
 def cmd_list(args):
-    data = request("GET", "/v1/status")
-    items = normalize_list(data, "tenants", "projects", "instances")
-    if not items and isinstance(data, dict) and "status" in data and "tenants" not in data:
-        try:
-            p_data = request("GET", "/v1/projects")
-            items = normalize_list(p_data, "projects", "items")
-        except Exception:
-            pass
+    # /v1/status is master-only at the gateway (403 for tenant keys); the
+    # tenant-scoped project list works for every key. Status is the fallback.
+    data = None
+    try:
+        data = request("GET", "/v1/projects", exit_on_error=False)
+    except Exception:
+        data = None
+    items = normalize_list(data, "projects", "tenants", "items") if data else []
+    if not items:
+        data = request("GET", "/v1/status")
+        items = normalize_list(data, "tenants", "projects", "instances")
     headers = ["TENANT ID", "STATE", "PORT", "PID", "ACTIVE CONNS", "WAKES", "LAST ACTIVE"]
     rows = []
     for item in items:
@@ -382,15 +385,17 @@ def cmd_psql(args):
 
 
 def cmd_stats(args):
-    data = request("GET", "/v1/status")
-    items = normalize_list(data, "tenants", "projects")
-    if not items and isinstance(data, dict):
-        try:
-            p_data = request("GET", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}")
-            if isinstance(p_data, dict):
-                items = [p_data]
-        except Exception:
-            pass
+    # Project detail first (tenant keys allowed); /v1/status is master-only.
+    items = []
+    try:
+        p_data = request("GET", f"/v1/projects/{urllib.parse.quote(args.tenant_id)}", exit_on_error=False)
+        if isinstance(p_data, dict) and p_data.get("id"):
+            items = [p_data]
+    except Exception:
+        pass
+    if not items:
+        data = request("GET", "/v1/status")
+        items = normalize_list(data, "tenants", "projects")
 
     for item in items:
         tid = item.get("tenant_id") or item.get("id") or item.get("project_id")
@@ -408,29 +413,44 @@ def cmd_stats(args):
                 except Exception:
                     pass
 
-            freeze_state = "RUNNING"
-            mem_str = "0.00 MB"
-            peak_str = "0.00 MB"
-            cpu_str = ""
-            pids_str = "1"
+            freeze_state = "— (not measured)"
+            mem_str = "— (not measured)"
+            peak_str = "— (not measured)"
+            cpu_str = "— (not measured)"
+            pids_str = "— (not measured)"
 
             if cg and isinstance(cg, dict):
-                is_frozen = cg.get("frozen", False) or cg.get("state") == "PAUSED" or raw_state in ("PAUSED", "FROZEN")
-                freeze_state = "FROZEN ()" if is_frozen else "RUNNING"
-                mem_bytes = cg.get("memory_bytes", 0)
-                peak_bytes = cg.get("memory_peak_bytes", 0)
-                cpu_usec = cg.get("cpu_usage_usec", 0)
-                pids_val = cg.get("pids_current", 0)
+                if "frozen" in cg or "state" in cg or raw_state in ("PAUSED", "FROZEN", "ACTIVE", "RUNNING"):
+                    is_frozen = cg.get("frozen", False) or cg.get("state") == "PAUSED" or raw_state in ("PAUSED", "FROZEN")
+                    freeze_state = "FROZEN" if is_frozen else "RUNNING"
+                mem_bytes = cg.get("memory_bytes")
+                peak_bytes = cg.get("memory_peak_bytes")
+                cpu_usec = cg.get("cpu_usage_usec")
+                pids_val = cg.get("pids_current")
 
-                mem_str = f"{mem_bytes / (1024 * 1024):.2f} MB" if mem_bytes else "-"
-                peak_str = f"{peak_bytes / (1024 * 1024):.2f} MB" if peak_bytes else "-"
-                cpu_str = f"{cpu_usec / 1000.0:.2f} ms" if cpu_usec else "-"
-                pids_str = str(pids_val) if pids_val else "-"
+                mem_str = f"{mem_bytes / (1024 * 1024):.2f} MB" if mem_bytes is not None else "— (not measured)"
+                peak_str = f"{peak_bytes / (1024 * 1024):.2f} MB" if peak_bytes is not None else "— (not measured)"
+                cpu_str = f"{cpu_usec / 1000.0:.2f} ms" if cpu_usec is not None else "— (not measured)"
+                pids_str = str(pids_val) if pids_val is not None else "— (not measured)"
             else:
                 if raw_state in ("PAUSED", "FROZEN"):
-                    freeze_state = "FROZEN ()"
+                    freeze_state = "FROZEN"
                 elif raw_state in ("ACTIVE", "RUNNING"):
                     freeze_state = "RUNNING"
+
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "tenant_id": tid,
+                    "state": raw_state,
+                    "cgroups": cg if isinstance(cg, dict) else None,
+                    "port": item.get("port"),
+                    "pid": item.get("pid"),
+                    "active_conns": item.get("active_conns"),
+                    "wake_count": item.get("wake_count"),
+                    "last_active": item.get("last_active"),
+                    "cgroup_path": cgroup_path or None,
+                }, indent=2))
+                return
 
             headers = ["METRIC", "VALUE"]
             rows = [
@@ -455,18 +475,26 @@ def cmd_stats(args):
 
 
 def cmd_whoami(args):
+    # Thanaton whoami (no credits/email) succeeds via the gateway, which made
+    # the /v1/account fallback unreachable and hid the balance. Fetch both
+    # and merge: account fields fill what whoami lacks.
+    acct = None
+    try:
+        acct = request("GET", "/v1/account", exit_on_error=False)
+    except Exception:
+        pass
     data = None
     try:
         data = request("GET", "/v1/auth/whoami", exit_on_error=False)
     except Exception:
         pass
     if not data:
-        try:
-            data = request("GET", "/v1/account", exit_on_error=False)
-        except Exception:
-            pass
-    if not data:
-        data = request("GET", "/v1/auth/whoami")
+        data = acct or request("GET", "/v1/auth/whoami")
+    if isinstance(data, dict) and isinstance(acct, dict):
+        for k, v in acct.items():
+            data.setdefault(k, v)
+        if "credits" not in data and "balance_credits" in acct:
+            data["credits"] = acct["balance_credits"]
 
     print("==================================================================")
     print(" MNEMON CONTROL PLANE: IDENTITY & RESOURCE LIMITS               ")
@@ -551,12 +579,27 @@ def cmd_login(args):
 
 
 def cmd_claim(args):
-    payload = {"tenant_id": args.tenant_id, "claim_token": args.claim_token}
-    token = get_auth_token()
-    if token:
-        payload["api_key"] = token
-    res = request("POST", "/v1/auth/claim", body=payload)
-    print(f"[OK] Tenant '{args.tenant_id}' claimed successfully: {res}")
+    # There is no /v1/auth/claim route, and claim-agent-key requires a PoW
+    # challenge (challenge_nonce/solution_nonce/machine_signature) -- delegate
+    # to the shared bootstrap flow instead of posting an unusable payload.
+    from pathlib import Path as _Path
+    sdk_dir = _Path(__file__).resolve().parent.parent / "python"
+    if str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+    try:
+        from nephis.auth import bootstrap_agent_key
+        result = bootstrap_agent_key(base_url=get_base_url())
+    except Exception as e:
+        print(f"[!] Agent key claim failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    api_key = result.get("api_key", "")
+    cfg_dir = get_config_dir()
+    os.makedirs(cfg_dir, exist_ok=True)
+    cfg_file = os.path.join(cfg_dir, "config.json")
+    if api_key:
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"api_key": api_key}, f, indent=2)
+    print(f"[OK] Agent key claimed for tenant '{result.get('tenant_id', '')}'; saved to {cfg_file}")
 
 
 def cmd_studio(args):
@@ -732,7 +775,7 @@ def cmd_pooler(args):
             ["Waiting Clients", str(res.get("waiting_clients", 0))],
             ["Cache Hit Rate", f"{float(res.get('cache_hit_rate', 0.0))*100:.1f}%"],
             ["Avg Latency", f"{res.get('avg_latency_us', 0)} us"],
-            ["Health Status", res.get("status", "healthy")],
+            ["Health Status", res.get("status") or "unknown"],
         ]
         print_table(headers, rows)
 
@@ -1166,8 +1209,8 @@ def cmd_metrics(args) -> None:
     print(json.dumps(metrics_request(path), indent=2))
 
 
-def cmd_studio(args) -> None:
-    client = MnemonClient()
+def cmd_db_studio(args) -> None:
+    client = get_client()
     branch = getattr(args, "branch", None)
     if args.engine == "mysql":
         res = client.mysql_tables(args.project_id, branch=branch) if args.schema else client.mysql_query(args.project_id, args.query, branch=branch)
@@ -1184,6 +1227,29 @@ def cmd_studio(args) -> None:
         raise SystemExit(1)
     print(json.dumps(res, indent=2))
 
+
+
+def cmd_doctor(args) -> None:
+    from nephis.auth import resolve_base_url
+    from nephis.diagnostics import render_doctor_text, run_doctor
+
+    base_url = resolve_base_url()
+    api_key = resolve_api_key() or ""
+    report = run_doctor(
+        base_url,
+        api_key,
+        refresh=bool(getattr(args, "refresh", False)),
+        include_endpoints=bool(getattr(args, "include_endpoints", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_doctor_text(report))
+    verdict = report.get("overall_verdict", "FAIL")
+    if verdict == "FAIL":
+        sys.exit(1)
+    if verdict == "DEGRADED":
+        sys.exit(1 if getattr(args, "strict", False) else 2)
 
 
 def main():
@@ -1208,6 +1274,11 @@ AI AGENT QUICKSTART WORKFLOW:
      $ mnemon man branch
 """,
     )
+    try:
+        from mnemon import __version__ as _CLI_VERSION
+    except Exception:
+        _CLI_VERSION = "1.1.1"
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
     parser.add_argument("--json", action="store_true", help="Output raw JSON where supported")
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON where supported")
@@ -1544,7 +1615,14 @@ EXAMPLES:
     p_studio.add_argument("--query", "-q", default="", help="Query or command to execute")
     p_studio.add_argument("--schema", action="store_true", help="List tables or collections instead of executing a query")
     p_studio.add_argument("--branch", help="Optional branch name")
-    p_studio.set_defaults(func=cmd_studio)
+    p_studio.set_defaults(func=cmd_db_studio)
+
+    p_doctor = subparsers.add_parser("doctor", aliases=["api-check"], help="Run 7-step non-admin, zero-credit API diagnostics")
+    p_doctor.add_argument("--refresh", action="store_true", help="Bypass readiness cache (?refresh=1)")
+    p_doctor.add_argument("--include-endpoints", action="store_true", help="Include /v1/endpoints catalog")
+    p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
+    p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_doctor.set_defaults(func=cmd_doctor)
 
 
     args = parser.parse_args()

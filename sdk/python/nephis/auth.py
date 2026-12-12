@@ -209,7 +209,7 @@ def bootstrap_agent_key(base_url: Optional[str] = None) -> Dict[str, Any]:
         "challenge_nonce": nonce,
         "solution_nonce": sol,
         "machine_signature": sig,
-        "client_version": "1.0.2",
+        "client_version": "1.1.1",
         "name": name,
         "email": email,
     }).encode("utf-8")

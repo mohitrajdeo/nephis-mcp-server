@@ -23,6 +23,11 @@ _DEFAULT_SSL_CTX = _build_ssl_context()
 
 from .exceptions import (
     APIError,
+    AuthenticationError,
+    InsufficientCreditsError,
+    RateLimitError,
+    ServiceUnavailableError,
+    RequestTimeoutError,
     AnankeConnectionError,
     EscalationRequiredException,
     SQLError,
@@ -91,7 +96,7 @@ class Client:
     def __init__(
         self,
         base_url: Optional[str] = None,
-        timeout: float = 30.0,
+        timeout: float = 120.0,
         api_key: Optional[str] = None,
         license_key: Optional[str] = None
     ):
@@ -128,11 +133,93 @@ class Client:
 
     def reliability(self, limit: int = 25) -> Dict[str, Any]:
         """Fetch real-time tenant-scoped platform reliability, upstream Tier 1/2 status, and recent request traces."""
-        return self._request("GET", f"/v1/user/reliability?limit={int(limit)}")
+        clamped = max(1, min(100, int(limit)))
+        return self._request("GET", f"/v1/user/reliability?limit={clamped}")
 
     def user_metrics(self) -> Dict[str, Any]:
         """Fetch tenant-scoped usage metrics and execution analytics."""
         return self._request("GET", "/v1/user/metrics")
+
+    def health(self) -> Dict[str, Any]:
+        """Probe public gateway health (GET /healthz)."""
+        return self.diagnostics.health()
+
+    def readyz(self, refresh: bool = False) -> Dict[str, Any]:
+        """Probe gateway readiness (GET /readyz). Never discards 503 JSON payloads."""
+        return self.diagnostics.readyz(refresh=refresh)
+
+    def livez(self) -> Dict[str, Any]:
+        """Probe gateway liveness (GET /livez)."""
+        return self._request("GET", "/livez")
+
+    def whoami(self) -> Dict[str, Any]:
+        """Inspect current authenticated identity and tenant ceilings (GET /api/v1/auth/whoami)."""
+        return self._request("GET", "/api/v1/auth/whoami")
+
+    def get_account(self) -> Dict[str, Any]:
+        """Fetch authenticated tenant account status (GET /v1/account)."""
+        return self._request("GET", "/v1/account")
+
+    def get_account_usage(self) -> Dict[str, Any]:
+        """Fetch authenticated tenant credit balance and daily quota usage (GET /v1/account/usage)."""
+        return self._request("GET", "/v1/account/usage")
+
+    def get_user_quotas(self) -> Dict[str, Any]:
+        """Fetch tenant resource quotas (GET /api/v1/user/quotas)."""
+        return self._request("GET", "/api/v1/user/quotas")
+
+    def get_recent_logs(self) -> Any:
+        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)."""
+        return self._request("GET", "/api/v1/logs/recent")
+
+    def get_endpoints(self) -> Any:
+        """Discover public gateway endpoint catalog (GET /v1/endpoints)."""
+        return self._request("GET", "/v1/endpoints")
+
+    def get_rate_card(self) -> Any:
+        """Fetch billing rate card (GET /v1/billing/rate-card)."""
+        return self._request("GET", "/v1/billing/rate-card")
+
+    def get_sandbox_telemetry(self, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch sandbox telemetry (GET /api/v1/user/sandboxes/telemetry)."""
+        qs = f"?sandbox_id={urllib.parse.quote(sandbox_id)}" if sandbox_id else ""
+        return self._request("GET", f"/api/v1/user/sandboxes/telemetry{qs}")
+
+    def get_project_metrics(self, project_id: str) -> Dict[str, Any]:
+        """Fetch tenant-scoped project analytics (GET /api/v1/analytics/overview)."""
+        return self._request("GET", f"/api/v1/analytics/overview?project_id={urllib.parse.quote(project_id)}")
+
+    def report_client_log(
+        self,
+        level: str,
+        message: str,
+        *,
+        portal: str = "",
+        error: str = "",
+        request_id: str = "",
+        status: int = 0,
+        method: str = "",
+        url: str = "",
+        latency_ms: int = 0,
+        meta: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Submit a client-side diagnostic log (POST /v1/telemetry/client-logs)."""
+        return self.diagnostics.report_client_log(
+            level,
+            message,
+            portal=portal,
+            error=error,
+            request_id=request_id,
+            status=status,
+            method=method,
+            url=url,
+            latency_ms=latency_ms,
+            meta=meta,
+        )
+
+    def doctor(self, *, refresh: bool = False, include_endpoints: bool = False) -> Dict[str, Any]:
+        """Run the 7-step non-admin, zero-credit diagnostic matrix."""
+        return self.diagnostics.doctor(refresh=refresh, include_endpoints=include_endpoints)
 
     def _request(
         self,
@@ -152,6 +239,9 @@ class Client:
         if extra_headers:
             headers.update(extra_headers)
 
+        if method.upper() == "POST" and "Idempotency-Key" not in headers and "idempotency-key" not in headers:
+            import uuid as _uuid
+            headers["Idempotency-Key"] = str(_uuid.uuid4())
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -163,29 +253,47 @@ class Client:
                 resp_bytes = response.read()
                 if not resp_bytes:
                     return {}
-                return json.loads(resp_bytes.decode("utf-8"))
+                parsed = json.loads(resp_bytes.decode("utf-8"))
+                journal_pending = response.headers.get("X-Journal-Pending") or response.headers.get("x-journal-pending")
+                if isinstance(parsed, dict) and journal_pending == "1":
+                    parsed.setdefault("_warnings", [])
+                    parsed["_warnings"].append("Event journal write pending; command provenance is spooled and not yet persisted.")
+                return parsed
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
             err_msg = err_body
+            err_code = ""
             try:
                 parsed = json.loads(err_body)
-                if isinstance(parsed, dict) and "error" in parsed:
-                    err_msg = parsed["error"]
+                if isinstance(parsed, dict):
+                    err_code = str(parsed.get("error_code") or parsed.get("code") or "")
+                    if isinstance(parsed.get("message"), str) and parsed["message"]:
+                        err_msg = parsed["message"]
+                    elif isinstance(parsed.get("error"), str) and parsed["error"]:
+                        err_msg = parsed["error"]
             except Exception:
                 pass
-            req_id = e.headers.get("X-Request-ID") or e.headers.get("x-request-id") if e.headers else None
-            if req_id:
-                err_msg = f"{err_msg} [request_id={req_id}]"
+            req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
+            retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
+            retry_after = int(retry_raw) if retry_raw.isdigit() else None
 
-            if e.code == 404:
-                raise SandboxNotFoundError(err_msg, status_code=404, response_body=err_body)
+            if e.code == 404 and "sandbox" in path:
+                raise SandboxNotFoundError(err_msg, status_code=404, response_body=err_body, request_id=req_id, error_code=err_code)
             elif "sql" in path and e.code != 200:
-                raise SQLError(err_msg, status_code=e.code, response_body=err_body)
+                raise SQLError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code)
+            elif e.code in (401, 403):
+                raise AuthenticationError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code)
+            elif e.code == 402:
+                raise InsufficientCreditsError(err_msg, status_code=402, response_body=err_body, request_id=req_id, error_code=err_code)
+            elif e.code == 429:
+                raise RateLimitError(err_msg, status_code=429, response_body=err_body, request_id=req_id, error_code=err_code, retry_after=retry_after)
+            elif e.code == 503:
+                raise ServiceUnavailableError(err_msg, status_code=503, response_body=err_body, request_id=req_id, error_code=err_code)
             else:
-                raise APIError(err_msg, status_code=e.code, response_body=err_body)
+                raise APIError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code, retry_after=retry_after)
         except urllib.error.URLError as e:
             if "timed out" in str(e.reason).lower():
-                raise APIError(f"Request timed out after {self.timeout}s: {path}") from e
+                raise RequestTimeoutError(f"Request timed out after {self.timeout}s: {path}") from e
             raise AnankeConnectionError(url=url, reason=str(e.reason)) from e
 
     def run_code(self, code: str, language: str = "python") -> ExecResult:

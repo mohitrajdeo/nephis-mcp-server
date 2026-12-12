@@ -23,6 +23,7 @@ from nephis.auth import (
     resolve_api_key,
     load_stored_credentials,
     save_credentials,
+    bootstrap_agent_key,
 )
 
 __version__ = "1.1.1"
@@ -99,7 +100,7 @@ class ResearchManager:
 
 class NephisClient(ThanatonClient):
     """NEPHIS Cloud Platform Client with multi-dock support and alias bridges."""
-    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 30.0):
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0):
         resolved_base_url = resolve_base_url(base_url)
         resolved_api_key = resolve_api_key(api_key, base_url=resolved_base_url)
         super().__init__(base_url=resolved_base_url, api_key=resolved_api_key, timeout=timeout)
@@ -111,6 +112,49 @@ class NephisClient(ThanatonClient):
         self.research = ResearchManager(self)
         self.agentEnv = AgentEnvManager(self)
         self.agent_env = self.agentEnv
+
+    # ── Reliability, self-service keys, stream tickets, GitHub (parity with
+    # nephis.client.Client, which NephisClient does not inherit) ──
+    def reliability(self, limit: int = 25) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/user/reliability?limit={int(limit)}")
+
+    def user_metrics(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/user/metrics")
+
+    def list_api_keys(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/auth/keys")
+
+    def create_api_key(self, name: str, environment: Optional[str] = None, rate_limit_rps: Optional[int] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"name": name}
+        if environment:
+            body["environment"] = environment
+        if rate_limit_rps is not None:
+            body["rate_limit_rps"] = rate_limit_rps
+        return self._request("POST", "/v1/auth/keys", body=body)
+
+    def revoke_api_key(self, key_id: str) -> Dict[str, Any]:
+        import urllib.parse as _up
+        return self._request("DELETE", f"/v1/auth/keys/{_up.quote(key_id, safe='')}")
+
+    def refresh_session(self) -> Dict[str, Any]:
+        return self._request("POST", "/v1/auth/session/refresh")
+
+    def create_stream_ticket(self, scope: str = "*") -> Dict[str, Any]:
+        return self._request("POST", "/v1/auth/stream-ticket", body={"scope": scope})
+
+    def stream_url(self, scope: str = "logs:stream") -> str:
+        """Build an authenticated SSE URL with a fresh single-use ticket appended."""
+        import urllib.parse as _up
+        ticket = self.create_stream_ticket(scope).get("ticket", "")
+        path = "/api/v1/telemetry/stream" if scope == "telemetry:stream" else "/api/v1/logs/stream"
+        return f"{self.base_url}{path}?ticket={_up.quote(ticket, safe='')}"
+
+    def list_github_repos(self) -> Any:
+        return self._request("GET", "/v1/github/repos")
+
+    def list_github_branches(self, owner: str, repo: str) -> Any:
+        import urllib.parse as _up
+        return self._request("GET", f"/v1/github/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}/branches")
 
     def fast_batch(self, language_id: int, source_code: str, tests: List[Dict[str, str]]) -> Dict[str, Any]:
         """
@@ -164,5 +208,6 @@ __all__ = [
     "resolve_api_key",
     "load_stored_credentials",
     "save_credentials",
+    "bootstrap_agent_key",
     "__version__",
 ]

@@ -591,14 +591,29 @@ def cmd_deployments(args):
         sys.exit(1)
 
 
+def _fmt_num(val, suffix: str = "", precision=None) -> str:
+    if val is None:
+        return "—"
+    if precision is not None:
+        return f"{float(val):.{precision}f}{suffix}"
+    return f"{val}{suffix}"
+
+
 def cmd_deployment_status(args):
     client = get_client()
     try:
         res = client.projects.deployment_status(args.id)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return
         print(f"\n=== DEPLOYMENT STATUS: {args.id} ===")
         print(f"Status:      {res.get('status', 'UNKNOWN')}")
-        print(f"Build Time:  {res.get('build_ms', 0):.2f}ms")
-        print(f"Bundle Size: {res.get('size_bytes', 0)/(1024*1024):.2f} MB ({res.get('size_bytes', 0)} bytes)")
+        print(f"Build Time:  {_fmt_num(res.get('build_ms'), 'ms', 2)}")
+        size_b = res.get("size_bytes")
+        if size_b is None:
+            print("Bundle Size: —")
+        else:
+            print(f"Bundle Size: {float(size_b)/(1024*1024):.2f} MB ({size_b} bytes)")
         print(f"Worker Node: {res.get('node', '-')}")
     except Exception as e:
         print(f"[!] Deployment-status command failed: {e}", file=sys.stderr)
@@ -617,32 +632,38 @@ def cmd_set_preview(args):
         sys.exit(1)
 
 
-def metrics_request(path: str):
-    client = get_client()
-    base_url = client.base_url
-    token = client.api_key or ""
-    headers = {"Accept": "application/json", "User-Agent": "nephis-cli/1.0"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["X-API-Key"] = token
-    req = urllib.request.Request(base_url + path, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30, context=_DEFAULT_SSL_CTX) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        print(f"[ERROR] {exc.code}: {body}", file=sys.stderr)
-        raise SystemExit(1)
-
-
 def cmd_metrics(args) -> None:
-    paths = {
-        "overview": "/api/v1/metrics/fleet/overview",
-        "projects": "/api/v1/metrics/fleet/projects",
-        "deployments": "/api/v1/metrics/fleet/deployments",
-        "snapshots": "/api/v1/metrics/fleet/snapshots",
-    }
-    print(json.dumps(metrics_request(paths[args.scope]), indent=2))
+    client = get_client()
+    try:
+        if args.scope == "project":
+            project_id = getattr(args, "project_id", None)
+            if not project_id:
+                print("[!] Project ID is required for `thanaton metrics project <project_id>`.", file=sys.stderr)
+                sys.exit(1)
+            res = client._request("GET", f"/api/v1/analytics/overview?project_id={urllib.parse.quote(project_id, safe='')}")
+            print(json.dumps(res, indent=2))
+            return
+
+        paths = {
+            "overview": "/api/v1/metrics/fleet/overview",
+            "projects": "/api/v1/metrics/fleet/projects",
+            "deployments": "/api/v1/metrics/fleet/deployments",
+            "snapshots": "/api/v1/metrics/fleet/snapshots",
+        }
+        secret = (
+            getattr(args, "secret", None)
+            or os.environ.get("NEPHIS_ADMIN_SECRET")
+            or os.environ.get("THANATON_ADMIN_SECRET")
+            or os.environ.get("X_ADMIN_SECRET")
+            or getattr(client, "admin_secret", None)
+            or ""
+        )
+        headers = {"X-Admin-Secret": secret, "X-Admin-Key": secret} if secret else None
+        res = client._request("GET", paths[args.scope], headers=headers)
+        print(json.dumps(res, indent=2))
+    except Exception as e:
+        print(f"[ERROR] Metrics lookup failed: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_telemetry(args):
@@ -650,12 +671,24 @@ def cmd_telemetry(args):
     try:
         sbx_id = getattr(args, 'sandbox_id', None) or None
         res = client.projects.get_telemetry(sbx_id)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return
         print(f"\n=== SANDBOX TELEMETRY: {res.get('sandbox_id') or sbx_id or '—'} ===")
-        print(f"Tenant:      {res.get('tenant_id', '-')}")
-        print(f"Status:      {res.get('status', '-')}")
+        print(f"Tenant:          {res.get('tenant_id', '-')}")
+        print(f"Status:          {res.get('status') or '—'}")
+        print(f"Source:          {res.get('source') or '—'}")
+        print(f"Observed Events: {_fmt_num(res.get('observed_events'))}")
+        compute = res.get("compute")
+        if isinstance(compute, dict) and compute:
+            print(f"Compute:         {json.dumps(compute)}")
         timings = res.get("timings", {})
         if timings:
-            print(f"Boot Timings: stage={timings.get('stage_us', 0)}us, boot={timings.get('boot_us', 0)}us, exec={timings.get('exec_us', 0)}us")
+            print(
+                f"Boot Timings:    stage={_fmt_num(timings.get('stage_us'), 'us')}, "
+                f"boot={_fmt_num(timings.get('boot_us'), 'us')}, "
+                f"exec={_fmt_num(timings.get('exec_us'), 'us')}"
+            )
     except Exception as e:
         print(f"[!] Telemetry command failed: {e}", file=sys.stderr)
         sys.exit(1)
@@ -925,24 +958,62 @@ def cmd_whoami(args):
     client = get_client()
     key = client.api_key or ""
     masked = key if len(key) <= 8 else (key[:4] + "*" * (len(key) - 8) + key[-4:])
+    try:
+        quotas = client._request("GET", "/api/v1/user/quotas")
+    except Exception as e:
+        req_id = getattr(e, "request_id", "")
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "error": str(e),
+                "status_code": getattr(e, "status_code", None),
+                "request_id": req_id or None,
+                "base_url": client.base_url,
+            }, indent=2))
+        else:
+            print(f"[!] Failed to fetch identity/quotas from {client.base_url}: {e}", file=sys.stderr)
+            if req_id:
+                print(f"[!] Request ID: {req_id}", file=sys.stderr)
+        sys.exit(1)
+
+    if getattr(args, "json", False):
+        print(json.dumps({"base_url": client.base_url, "active_key": masked or None, "quotas": quotas}, indent=2))
+        return
+
     print("=" * 60)
     print(" THANATON HARDWARE MICROVM CONTROL PLANE IDENTITY")
     print("=" * 60)
     print(f"API Endpoint:     {client.base_url}")
     print(f"Active Key:       {masked or '(none - set NEPHIS_API_KEY)'}")
-    try:
-        quotas = client._request("GET", "/api/v1/user/quotas")
-        if isinstance(quotas, dict):
-            print(f"Tenant ID:        {quotas.get('tenant_id', 'unknown')}")
-            print(f"Organization:     {quotas.get('tenant_name', 'unknown')}")
-            print(f"Org Tier:         {str(quotas.get('tier', 'free')).upper()}")
-            print(f"Billing Status:   {str(quotas.get('billing_status', 'active')).upper()}")
-            print(f"Max Projects:     {quotas.get('max_projects', 3)}")
-            print(f"Max RAM per VM:   {quotas.get('max_memory_mb', 256)} MB")
-            print(f"Max vCPUs per VM: {quotas.get('max_vcpu', 1)}")
-    except Exception as e:
-        print(f"Status Note: Could not fetch live quotas ({e})")
+    if isinstance(quotas, dict):
+        print(f"Tenant ID:        {quotas.get('tenant_id', 'unknown')}")
+        print(f"Organization:     {quotas.get('tenant_name', 'unknown')}")
+        print(f"Org Tier:         {str(quotas.get('tier', 'free')).upper()}")
+        print(f"Billing Status:   {str(quotas.get('billing_status', 'active')).upper()}")
+        print(f"Max Projects:     {quotas.get('max_projects', 3)}")
+        print(f"Max RAM per VM:   {quotas.get('max_memory_mb', 256)} MB")
+        print(f"Max vCPUs per VM: {quotas.get('max_vcpu', 1)}")
     print("=" * 60)
+
+
+def cmd_doctor(args):
+    from nephis.diagnostics import render_doctor_text, run_doctor
+
+    client = get_client()
+    report = run_doctor(
+        client.base_url,
+        client.api_key or "",
+        refresh=bool(getattr(args, "refresh", False)),
+        include_endpoints=bool(getattr(args, "include_endpoints", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_doctor_text(report))
+    verdict = report.get("overall_verdict", "FAIL")
+    if verdict == "FAIL":
+        sys.exit(1)
+    if verdict == "DEGRADED":
+        sys.exit(1 if getattr(args, "strict", False) else 2)
 
 
 def cmd_admin(args):
@@ -1452,6 +1523,11 @@ AI AGENT QUICKSTART WORKFLOW:
      $ thanaton man deploy
 """,
     )
+    try:
+        from thanaton import __version__ as _CLI_VERSION
+    except Exception:
+        _CLI_VERSION = "1.1.1"
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # man (Linux manual command)
@@ -1743,6 +1819,7 @@ EXAMPLES:
     # deployment-status
     p_dep_stat = subparsers.add_parser("deployment-status", help="Inspect deployment build duration, bundle size, and worker node")
     p_dep_stat.add_argument("id", help="Target deployment ID")
+    p_dep_stat.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_dep_stat.set_defaults(func=cmd_deployment_status)
 
     # set-preview
@@ -1752,13 +1829,16 @@ EXAMPLES:
     p_preview.set_defaults(func=cmd_set_preview)
 
     # metrics
-    p_met = subparsers.add_parser("metrics", help="Query fleet metrics with value, unit, timestamp and source")
-    p_met.add_argument("scope", choices=["overview", "projects", "deployments", "snapshots"], help="Metrics view")
+    p_met = subparsers.add_parser("metrics", help="Query tenant project analytics or admin fleet metrics")
+    p_met.add_argument("scope", choices=["project", "overview", "projects", "deployments", "snapshots"], help="Metrics view")
+    p_met.add_argument("project_id", nargs="?", default=None, help="Target project ID (required when scope=project)")
+    p_met.add_argument("--secret", help="Admin secret for fleet scopes (or set NEPHIS_ADMIN_SECRET)")
     p_met.set_defaults(func=cmd_metrics)
 
     # telemetry
     p_telem = subparsers.add_parser("telemetry", help="Fetch real-time microVM hardware telemetry (CPU, RSS, network, disk)")
     p_telem.add_argument("sandbox_id", nargs="?", default="", help="Target sandbox ID (optional)")
+    p_telem.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_telem.set_defaults(func=cmd_telemetry)
 
     # cluster-metrics
@@ -1847,7 +1927,16 @@ EXAMPLES:
 
     # whoami
     p_whoami = subparsers.add_parser("whoami", help="Display active account identity and quotas")
+    p_whoami.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_whoami.set_defaults(func=cmd_whoami)
+
+    # doctor
+    p_doctor = subparsers.add_parser("doctor", aliases=["api-check"], help="Run 7-step non-admin, zero-credit API diagnostics")
+    p_doctor.add_argument("--refresh", action="store_true", help="Bypass readiness cache (?refresh=1)")
+    p_doctor.add_argument("--include-endpoints", action="store_true", help="Include /v1/endpoints catalog")
+    p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
+    p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     # admin
     p_adm = subparsers.add_parser("admin", help="Administrative fleet and node operations")

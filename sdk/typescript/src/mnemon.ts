@@ -16,6 +16,7 @@ declare const process: any;
 export interface MnemonClientOptions {
   apiUrl?: string;
   apiKey?: string;
+  adminSecret?: string;
   proxyHost?: string;
   proxyPort?: number;
   timeoutMs?: number;
@@ -61,15 +62,36 @@ export interface TimeTravelResult {
 }
 
 export class MnemonError extends Error {
-  constructor(message: string, public statusCode?: number, public responseBody?: string) {
+  public requestId: string;
+  public retryAfter?: number;
+  public errorCode?: string;
+  public remediation: string;
+
+  constructor(
+    message: string,
+    public statusCode?: number,
+    public responseBody?: string,
+    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string } = {}
+  ) {
     super(message);
     this.name = "MnemonError";
+    this.requestId = meta.requestId || "";
+    this.retryAfter = meta.retryAfter;
+    this.errorCode = meta.errorCode;
+    this.remediation = meta.remediation || (statusCode === 401 || statusCode === 403
+      ? "Check MNEMON_API_KEY or NEPHIS_API_KEY."
+      : statusCode === 402
+        ? "Credits exhausted. Inspect balance via /v1/account/usage."
+        : statusCode === 429
+          ? "Rate limit exceeded. Wait for Retry-After."
+          : "Verify request parameters and check Mnemon service status.");
   }
 }
 
 export class MnemonClient {
   private apiUrl: string;
   private apiKey?: string;
+  private adminSecret?: string;
   private proxyHost: string;
   private proxyPort: number;
   private timeoutMs: number;
@@ -82,9 +104,10 @@ export class MnemonClient {
 
     this.apiUrl = (options.apiUrl || envUrl || "https://db.theeducode.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey || envKey;
-    this.proxyHost = options.proxyHost || "127.0.0.1";
+    this.adminSecret = options.adminSecret;
+    this.proxyHost = options.proxyHost || (() => { try { return new URL(this.apiUrl).hostname || "127.0.0.1"; } catch { return "127.0.0.1"; } })();
     this.proxyPort = options.proxyPort || 5432;
-    this.timeoutMs = options.timeoutMs || 30000;
+    this.timeoutMs = options.timeoutMs || 120000;
   }
 
   private getHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -92,6 +115,9 @@ export class MnemonClient {
     if (this.apiKey) {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
       headers["X-API-Key"] = this.apiKey;
+    }
+    if (this.adminSecret && !headers["X-Admin-Secret"]) {
+      headers["X-Admin-Secret"] = this.adminSecret;
     }
     return headers;
   }
@@ -106,6 +132,15 @@ export class MnemonClient {
       binaryResponse?: boolean;
     } = {}
   ): Promise<T> {
+    // Gated admin guard (see ThanatonClient.request): /v1/admin/* requires
+    // an admin secret; without one, fail closed locally with a clear message.
+    const pathOnly = path.split("?")[0];
+    if (pathOnly.startsWith("/v1/admin/")) {
+      const hdrs = this.getHeaders(options.headers);
+      if (!hdrs["X-Admin-Secret"] && !hdrs["X-Admin-Key"]) {
+        throw new MnemonError(`Capability '${pathOnly}' requires admin credentials (MnemonClient adminSecret option); no operation was performed.`);
+      }
+    }
     let url = `${this.apiUrl}${path}`;
     if (options.params) {
       const sp = new URLSearchParams(options.params);
@@ -113,6 +148,9 @@ export class MnemonClient {
     }
 
     const headers = this.getHeaders(options.headers);
+    if (method.toUpperCase() === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+      headers["Idempotency-Key"] = crypto.randomUUID();
+    }
     let body: any = undefined;
 
     if (options.body !== undefined) {
@@ -138,10 +176,20 @@ export class MnemonClient {
 
         if (!res.ok) {
           const errText = await res.text();
+          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
+          const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : undefined;
+          let errorCode: string | undefined;
+          try {
+            const parsedErr = JSON.parse(errText);
+            errorCode = parsedErr?.error_code || parsedErr?.code;
+          } catch {}
+          const tracePart = reqId ? `, request_id=${reqId}` : "";
           throw new MnemonError(
-            `Mnemon API error ${res.status}: ${errText}`,
+            `Mnemon API error ${res.status}${tracePart}: ${errText}`,
             res.status,
-            errText
+            errText,
+            { requestId: reqId, retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined, errorCode }
           );
         }
 
@@ -164,7 +212,7 @@ export class MnemonClient {
         if (err instanceof MnemonError) {
           throw err;
         }
-        if (attempt === 0) {
+        if (attempt === 0 && ["GET", "HEAD", "DELETE", "POST"].includes(method.toUpperCase())) {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
@@ -177,7 +225,10 @@ export class MnemonClient {
   }
 
   async listDatabases(): Promise<TenantStatus[]> {
-    return this.request<TenantStatus[]>("GET", "/v1/status");
+    const res: any = await this.request<any>("GET", "/v1/projects");
+    if (Array.isArray(res)) return res;
+    if (res && Array.isArray(res.projects)) return res.projects;
+    return [];
   }
 
   async createDatabase(
@@ -330,8 +381,11 @@ export class MnemonClient {
     try {
       await this.request("DELETE", `/storage/v1/${tenantId}/${branch}/object/${key}`);
       return true;
-    } catch {
-      return false;
+    } catch (err: any) {
+      if (err instanceof MnemonError && err.statusCode === 404) {
+        return false;
+      }
+      throw err;
     }
   }
 
@@ -363,12 +417,24 @@ export class MnemonClient {
   }
 
   async freeze(tenantId: string): Promise<boolean> {
-    try {
-      await this.request("POST", "/v1/tenants/freeze", { params: { tenant: tenantId } });
-      return true;
-    } catch {
-      return false;
-    }
+    await this.request("POST", "/v1/tenants/freeze", { params: { tenant: tenantId } });
+    return true;
+  }
+
+  async getMetricsCatalog(): Promise<any> {
+    return this.request("GET", "/v1/metrics/catalog");
+  }
+
+  async getMetricsBranches(tenantId?: string): Promise<any> {
+    return this.request("GET", "/v1/metrics/branches", tenantId ? { params: { tenant_id: tenantId } } : {});
+  }
+
+  async getMetricsSnapshots(tenantId?: string): Promise<any> {
+    return this.request("GET", "/v1/metrics/snapshots", tenantId ? { params: { tenant_id: tenantId } } : {});
+  }
+
+  async getProjectMetrics(projectId: string): Promise<any> {
+    return this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/metrics/overview`);
   }
 
   async resume(tenantId: string): Promise<number> {
@@ -521,10 +587,7 @@ export class MnemonClient {
     _tenantId?: string,
     options: { enabled?: boolean; idleSec?: number } = {}
   ): Promise<any> {
-    if (options.enabled !== undefined || options.idleSec !== undefined) {
-      throw new Error("autoFreezePolicy mutation is not supported (no write endpoint); omit options to read stats.");
-    }
-    return this.request("GET", "/v1/admin/autofreeze/stats");
+    throw new Error("autoFreezePolicy is not supported: no autofreeze stats/policy route exists on the Mnemon control plane or gateway.");
   }
 
   async startImport(tenantId: string, sourceUrl: string): Promise<any> {

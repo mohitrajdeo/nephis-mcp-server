@@ -37,6 +37,9 @@ export {
   ThanatonConnectionError as NephisConnectionError,
   ThanatonAPIError as NephisAPIError,
   ThanatonAPIError,
+  AuthenticationError,
+  InsufficientCreditsError,
+  ServiceUnavailableError,
   ThanatonTimeoutError,
   ThanatonRateLimitError,
   ThanatonCapacityError,
@@ -146,6 +149,15 @@ export type {
   SetRuntimeProfileResult,
   MeshNode,
   SlotLiveMetricsResult,
+  HealthStatus,
+  ReadyzStatus,
+  LivezStatus,
+  ReliabilityReport,
+  AccountInfo,
+  AccountUsage,
+  ClientLogPayload,
+  DoctorCheck,
+  DoctorReport,
 } from "./types.js";
 
 export { ThanatonClient as default } from "./client.js";

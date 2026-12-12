@@ -24,6 +24,8 @@ _DEFAULT_SSL_CTX = _build_ssl_context()
 
 from .exceptions import (
     APIError,
+    AuthenticationError,
+    InsufficientCreditsError,
     EgressPolicyViolationError,
     EschatonFuelExhaustedError,
     EscalationRequiredException,
@@ -139,8 +141,8 @@ class SecretsManager:
         return self._client._request("POST", "/api/v1/sandboxes/secrets/inject", body=payload)
 
     def get(self, sandbox_id: str) -> Dict[str, Any]:
-        """Read active MMDS metadata for a sandbox."""
-        return self._client._request("GET", f"/api/v1/sandboxes/secrets?sandbox_id={sandbox_id}")
+        """MMDS readback is not exposed: the control plane only offers inject."""
+        raise NotImplementedError("sandboxes/secrets readback is not implemented by the control plane (inject-only); sandboxes/secrets/inject is available")
 
 
 class ProjectManager:
@@ -272,9 +274,8 @@ class ProjectManager:
         return self._client._request("GET", f"/api/v1/projects/diff?{urllib.parse.urlencode(params)}")
 
     def deploy_blue_green(self, project_id: str, version_tag: str = "v2") -> Dict[str, Any]:
-        """Perform an atomic blue/green deployment swap with dual-probe health and zero dropped requests."""
-        payload = {"project_id": project_id, "version_tag": version_tag}
-        return self._client._request("POST", "/api/v1/projects/blue-green/deploy", body=payload)
+        """No blue-green deploy route exists; deploy then promote-atomic instead."""
+        raise NotImplementedError("projects/blue-green/deploy endpoint is not implemented by the control plane; use deploy() followed by promote_atomic()")
 
     def env_list(self, project_id: str) -> List[Dict[str, Any]]:
         res = self._client._request("GET", f"/api/v1/projects/env?project_id={urllib.parse.quote(project_id, safe='')}")
@@ -438,7 +439,7 @@ class BillingManager:
 class Client:
     """Thanaton Control Plane Client."""
 
-    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 30.0, admin_secret: Optional[str] = None, api_url: Optional[str] = None):
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0, admin_secret: Optional[str] = None, api_url: Optional[str] = None):
         target_url = (
             api_url
             or base_url
@@ -459,7 +460,7 @@ class Client:
 
         # Unified Mnemon Serverless PostgreSQL Substrate Access
         try:
-            from mnemon.client import Client as MnemonClient
+            from mnemon.client import MnemonClient
             mnemon_url = os.environ.get("MNEMON_API_URL", f"{self.base_url}/v1/db")
             proxy_h = self.base_url.split("://")[-1].split(":")[0]
             self.mnemon = MnemonClient(api_url=mnemon_url, api_key=self.api_key, proxy_host=proxy_h)
@@ -531,8 +532,19 @@ class Client:
             req_headers["X-Admin-Secret"] = self.admin_secret
         if headers:
             req_headers.update(headers)
-        if method.upper() == "POST" and path == "/v1/execute" and "Idempotency-Key" not in req_headers:
+        if method.upper() == "POST" and "Idempotency-Key" not in req_headers:
             req_headers["Idempotency-Key"] = str(uuid.uuid4())
+
+        # Gated-methods guard (narrow, by design -- see TS ThanatonClient):
+        # admin-only or route-less paths fail closed locally unless an admin
+        # secret is configured/supplied. Tenant-callable routes gated only in
+        # the MCP allowlist remain callable and surface real server errors.
+        _path_only = path.split("?")[0]
+        _always_blocked = any(_path_only == p or _path_only.startswith(p + "/") for p in ("/v1/admin/autofreeze/stats", "/api/v1/health/dual-probe", "/v1/sandboxes/wal/rewind"))
+        _is_admin_path = _path_only.startswith(("/api/v1/admin/", "/api/v1/metrics/fleet/")) or _path_only in ("/v1/admin/queries/kill", "/v1/admin/branches/reap")
+        _has_admin = bool(getattr(self, "admin_secret", None)) or bool((headers or {}).get("X-Admin-Secret")) or bool((headers or {}).get("X-Admin-Key"))
+        if _always_blocked or (_is_admin_path and not _has_admin):
+            raise NotImplementedError(f"Capability '{_path_only}' is not enabled on the current deployment for tenant credentials; no operation was performed. Admin paths require an admin secret.")
 
         last_error = None
         for attempt in range(3):
@@ -543,9 +555,23 @@ class Client:
                     resp_bytes = response.read()
                     if not resp_bytes:
                         return {}
-                    return json.loads(resp_bytes.decode("utf-8"))
+                    parsed = json.loads(resp_bytes.decode("utf-8"))
+                    journal_pending = response.headers.get("X-Journal-Pending") or response.headers.get("x-journal-pending")
+                    if isinstance(parsed, dict) and journal_pending == "1":
+                        parsed.setdefault("_warnings", [])
+                        parsed["_warnings"].append("Event journal write pending; command provenance is spooled and not yet persisted.")
+                    return parsed
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8")
+                err_body = e.read().decode("utf-8", errors="replace")
+                req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
+                retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
+                err_code = ""
+                try:
+                    parsed_err = json.loads(err_body)
+                    if isinstance(parsed_err, dict):
+                        err_code = str(parsed_err.get("error_code") or parsed_err.get("code") or "")
+                except Exception:
+                    pass
                 # In-Flight Transparent Replay Protocol (X-Nephis-Replay)
                 if e.code == 503 and e.headers and e.headers.get("X-Nephis-Replay"):
                     replay_header = e.headers.get("X-Nephis-Replay")
@@ -569,7 +595,7 @@ class Client:
                                 next_headers["X-Nephis-Replay-Count"] = str(replay_count + 1)
                                 return replay_client._request(method, path, body=body, headers=next_headers)
 
-                if e.code in (502, 503, 504) and attempt < 2:
+                if e.code in (502, 503, 504) and attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
 
@@ -577,23 +603,53 @@ class Client:
                     raise SSRFSecurityViolationError(message=err_body) from e
                 elif e.code == 403 and ("EGRESS_BLOCKED" in err_body or "EGRESS_HOST_UNAUTHORIZED" in err_body):
                     raise EgressPolicyViolationError(message=err_body) from e
-                elif e.code == 404:
-                    raise SandboxNotFoundError(f"Endpoint or resource not found: {path}") from e
+                elif e.code in (401, 403):
+                    raise AuthenticationError(status_code=e.code, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code) from e
+                elif e.code == 402:
+                    raise InsufficientCreditsError(status_code=402, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code) from e
+                elif e.code == 404 and "sandbox" in path:
+                    raise SandboxNotFoundError(f"Sandbox not found ({path}) [request_id={req_id}]: {err_body}") from e
                 elif e.code == 429:
-                    retry_after = int(e.headers.get("Retry-After", 5)) if e.headers else 5
-                    raise ThanatonRateLimitError(retry_after=retry_after, message=err_body) from e
+                    retry_after = int(retry_raw) if retry_raw.isdigit() else 5
+                    raise ThanatonRateLimitError(retry_after=retry_after, message=err_body, request_id=req_id, response_body=err_body) from e
                 elif e.code == 503:
-                    raise ThanatonCapacityError(message=err_body) from e
+                    raise ThanatonCapacityError(message=err_body, request_id=req_id, response_body=err_body) from e
                 elif e.code == 400 and ("fuel" in err_body.lower() or "budget" in err_body.lower()):
                     raise EschatonFuelExhaustedError(message=err_body) from e
-                raise APIError(status_code=e.code, message=err_body) from e
+                raise APIError(
+                    status_code=e.code,
+                    message=err_body,
+                    request_id=req_id,
+                    response_body=err_body,
+                    error_code=err_code,
+                    retry_after=int(retry_raw) if retry_raw.isdigit() else None,
+                ) from e
             except urllib.error.URLError as e:
-                if attempt < 2 and "timed out" not in str(e.reason).lower():
+                if attempt < 2 and "timed out" not in str(e.reason).lower() and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 if "timed out" in str(e.reason).lower():
                     raise ThanatonTimeoutError(f"Request timed out after {self.timeout}s: {path}") from e
                 raise ThanatonConnectionError(url=url, reason=str(e.reason)) from e
+
+    def get_logs(self, project_slug: str) -> Dict[str, Any]:
+        """Fetch project logs by slug (mirrors MCP thanaton_get_logs)."""
+        return self._request("GET", f"/api/v1/projects/{urllib.parse.quote(project_slug, safe='')}/logs")
+
+    def get_fleet_projects(self, admin_secret: Optional[str] = None) -> Dict[str, Any]:
+        """Fleet project records. Admin credentials required (gateway 403 for tenant keys)."""
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        return self._request("GET", "/api/v1/metrics/fleet/projects", headers=headers)
+
+    def get_fleet_deployments(self, admin_secret: Optional[str] = None) -> Dict[str, Any]:
+        """Fleet deployment metrics. Admin credentials required (gateway 403 for tenant keys)."""
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        return self._request("GET", "/api/v1/metrics/fleet/deployments", headers=headers)
+
+    def get_fleet_snapshots(self, admin_secret: Optional[str] = None) -> Dict[str, Any]:
+        """Fleet snapshot inventory. Admin credentials required (gateway 403 for tenant keys)."""
+        headers = {"X-Admin-Secret": admin_secret} if admin_secret else None
+        return self._request("GET", "/api/v1/metrics/fleet/snapshots", headers=headers)
 
     def whoami(self) -> Dict[str, Any]:
         """Display active account identity and quotas."""
@@ -768,7 +824,7 @@ class Client:
             "enable_quarantine": enable_quarantine,
             "vm_snapshot_key": vm_snapshot_key or "snap-ci-default"
         }
-        return self._request("POST", "/api/v1/ci/accelerate", body=payload)
+        raise NotImplementedError("ci/accelerate endpoint is not implemented by the control plane")
 
     def db_branch(
         self,
@@ -786,7 +842,7 @@ class Client:
             "mask_pii": mask_pii,
             "reap_ttl_hours": reap_ttl_hours
         }
-        return self._request("POST", "/api/v1/db/branch", body=payload)
+        raise NotImplementedError("db/branch endpoint is not implemented by the control plane")
 
     def socket_handover(
         self,
@@ -802,7 +858,7 @@ class Client:
             "in_flight_requests": in_flight_requests,
             "listen_sockets": listen_sockets
         }
-        return self._request("POST", "/api/v1/socket/handover", body=payload)
+        raise NotImplementedError("socket/handover endpoint is not implemented by the control plane")
 
     def microvm_runner(
         self,
@@ -818,7 +874,7 @@ class Client:
             "sandboxes_count": sandboxes_count,
             "subcore_quota_milli": subcore_quota_milli
         }
-        return self._request("POST", "/api/v1/runner/execute", body=payload)
+        raise NotImplementedError("runner/execute endpoint is not implemented by the control plane")
 
     def finops_optimize(
         self,
@@ -832,7 +888,7 @@ class Client:
             "traffic_tb": traffic_tb,
             "volumes_count": volumes_count
         }
-        return self._request("POST", "/api/v1/finops/optimize", body=payload)
+        raise NotImplementedError("finops/optimize endpoint is not implemented by the control plane")
 
     # -------------------------------------------------------------
     # 8 Frontier Research Breakthroughs (P0, P1, P2, P3 Full Suite)
@@ -842,49 +898,49 @@ class Client:
         """P0 Thanaton: Catalyzer Physical Frame Sharing (SOSP '24).
         Deduplicates immutable physical memory pages across microVM sandboxes for 119x memory boost."""
         payload = {"template_id": template_id, "sandbox_count": sandbox_count}
-        return self._request("POST", "/api/v1/frontier/catalyzer/fork", body=payload)
+        raise NotImplementedError("frontier/catalyzer/fork endpoint is not implemented by the control plane")
 
     def ktls_sockmap_handover(self, conn_id: str = "sockmap-live-tls-01", target_gen: str = "gen-v2") -> Dict[str, Any]:
         """P0 Acheron: In-Kernel kTLS + eBPF SockMap Splicing (NSDI '25 / USENIX ATC '25).
         Migrates active TLS 1.3 TCP streams inside kernel with 0 dropped packets and 0 TLS renegotiation."""
         payload = {"conn_id": conn_id, "target_gen": target_gen}
-        return self._request("POST", "/api/v1/frontier/ktls/handover", body=payload)
+        raise NotImplementedError("frontier/ktls/handover endpoint is not implemented by the control plane")
 
     def deltabranch_fork(self, tenant_id: str = "tenant-core-prod", branch_count: int = 20, lsn: int = 5000) -> Dict[str, Any]:
         """P1 Mnemon-DB: B-Tree Delta Trails & Warm Buffer Pool Grafting (VLDB '25 / SIGMOD '24 Neon).
         Zero-copy database branches graft parent shared buffer pools for forks and 0 disk I/O."""
         payload = {"tenant_id": tenant_id, "branch_count": branch_count, "lsn": lsn}
-        return self._request("POST", "/api/v1/frontier/deltabranch/fork", body=payload)
+        raise NotImplementedError("frontier/deltabranch/fork endpoint is not implemented by the control plane")
 
     def rdt_partition_cache(self, sandbox_count: int = 120, arch: str = "auto") -> Dict[str, Any]:
         """P1 Hyperion: NUMA-Aware Intel RDT / ARM MPAM L3 Cache Partitioning (EuroSys '25 Cachier).
         Guarantees max stall latency by carving dedicated L3 cache ways and memory bandwidth."""
         payload = {"sandbox_count": sandbox_count, "arch": arch}
-        return self._request("POST", "/api/v1/frontier/rdt/partition", body=payload)
+        raise NotImplementedError("frontier/rdt/partition endpoint is not implemented by the control plane")
 
     def nvme_predicate_pushdown(self, tenant_id: str = "tenant-analytics", rows: int = 500000, value: int = 42) -> Dict[str, Any]:
         """P2 Lethe: In-Storage eBPF Predicate Pushdown via io_uring_cmd (SIGMOD '25 PushdownStorage).
         Direct columnar block filtering pushes SQL WHERE evaluation into NVMe controllers (> throughput)."""
         payload = {"tenant_id": tenant_id, "rows": rows, "value": value}
-        return self._request("POST", "/api/v1/frontier/nvme/pushdown", body=payload)
+        raise NotImplementedError("frontier/nvme/pushdown endpoint is not implemented by the control plane")
 
     def specfuzz_synthesize(self, vector_count: int = 100000) -> Dict[str, Any]:
         """P2 Aletheia: Coverage-Guided Evolutionary Micro-Fuzzing with 64KB AFL Bitmap (OSDI '24 SpecFuzz).
         Synthesizes evolutionary test vectors in < ."""
         payload = {"vector_count": vector_count}
-        return self._request("POST", "/api/v1/frontier/specfuzz/synthesize", body=payload)
+        raise NotImplementedError("frontier/specfuzz/synthesize endpoint is not implemented by the control plane")
 
     def vdso_deterministic_schedule(self, sandbox_id: str = "sbx-kronos-01", seed: int = 9876543210, thread_count: int = 8) -> Dict[str, Any]:
         """P3 Kronos: VDSO Unmapping & Concurrency Thread Permuter (OSDI '24 Hermit).
         Forces all time reads through hypervisor trap table and permutes mutex sequences for race reproduction."""
         payload = {"sandbox_id": sandbox_id, "seed": seed, "thread_count": thread_count}
-        return self._request("POST", "/api/v1/frontier/vdso/schedule", body=payload)
+        raise NotImplementedError("frontier/vdso/schedule endpoint is not implemented by the control plane")
 
     def rdma_cluster_commit(self, node_count: int = 100, tx_count: int = 10) -> Dict[str, Any]:
         """P3 atomic Coordinator: RDMA One-Sided Cluster Coordination (OSDI '24 FaRM v3 / FastCommit).
         Executes distributed two-phase commits across 100 cloud nodes in < 10 microseconds."""
         payload = {"node_count": node_count, "tx_count": tx_count}
-        return self._request("POST", "/api/v1/frontier/rdma/commit", body=payload)
+        raise NotImplementedError("frontier/rdma/commit endpoint is not implemented by the control plane")
 
     def create_snapshot(self, project_id: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Create a zero-copy NVMe volume snapshot of a microVM project."""
@@ -1190,6 +1246,74 @@ class Client:
             thanaton_client=self,
             mnemon_client=self.mnemon,
         )
+
+    def reliability(self, limit: int = 25) -> Dict[str, Any]:
+        """Fetch tenant-scoped platform reliability (GET /v1/user/reliability)."""
+        clamped = max(1, min(100, int(limit)))
+        return self._request("GET", f"/v1/user/reliability?limit={clamped}")
+
+    def get_account(self) -> Dict[str, Any]:
+        """Fetch authenticated tenant account status (GET /v1/account)."""
+        return self._request("GET", "/v1/account")
+
+    def get_account_usage(self) -> Dict[str, Any]:
+        """Fetch authenticated tenant credit balance and daily quota usage (GET /v1/account/usage)."""
+        return self._request("GET", "/v1/account/usage")
+
+    def get_user_quotas(self) -> Dict[str, Any]:
+        """Fetch tenant resource quotas (GET /api/v1/user/quotas)."""
+        return self._request("GET", "/api/v1/user/quotas")
+
+    def get_recent_logs(self) -> Any:
+        """Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)."""
+        return self._request("GET", "/api/v1/logs/recent")
+
+    def get_endpoints(self) -> Any:
+        """Discover public gateway endpoint catalog (GET /v1/endpoints)."""
+        return self._request("GET", "/v1/endpoints")
+
+    def get_rate_card(self) -> Any:
+        """Fetch billing rate card (GET /v1/billing/rate-card)."""
+        return self._request("GET", "/v1/billing/rate-card")
+
+    def report_client_log(
+        self,
+        level: str,
+        message: str,
+        *,
+        portal: str = "",
+        error: str = "",
+        request_id: str = "",
+        status: int = 0,
+        method: str = "",
+        url: str = "",
+        latency_ms: int = 0,
+        meta: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Submit a client-side diagnostic log (POST /v1/telemetry/client-logs)."""
+        payload: Dict[str, Any] = {"level": level, "message": message}
+        if portal:
+            payload["portal"] = portal
+        if error:
+            payload["error"] = error
+        if request_id:
+            payload["request_id"] = request_id
+        if status:
+            payload["status"] = int(status)
+        if method:
+            payload["method"] = method
+        if url:
+            payload["url"] = url
+        if latency_ms:
+            payload["latency_ms"] = int(latency_ms)
+        if meta:
+            payload["meta"] = meta
+        return self._request("POST", "/v1/telemetry/client-logs", body=payload)
+
+    def doctor(self, *, refresh: bool = False, include_endpoints: bool = False) -> Dict[str, Any]:
+        """Run the 7-step non-admin, zero-credit diagnostic matrix."""
+        from nephis.diagnostics import run_doctor
+        return run_doctor(self.base_url, self.api_key or "", refresh=refresh, include_endpoints=include_endpoints)
 
 
 ThanatonClient = Client
