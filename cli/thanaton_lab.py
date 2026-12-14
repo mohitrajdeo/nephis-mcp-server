@@ -180,7 +180,7 @@ def default_grant_scope(database_tenant_id):
 
 
 def build_grant_payload(database_tenant_id, grantee_tenant_id=None, owner_tenant_id=None,
-                        scope=None, visibility="granted", expires_at=None):
+                        scope=None, visibility="granted", expires_at=None, isolation_mode=None):
     visibility = (visibility or "granted").strip().lower()
     if visibility not in VALID_GRANT_VISIBILITIES:
         raise ValueError(
@@ -207,6 +207,8 @@ def build_grant_payload(database_tenant_id, grantee_tenant_id=None, owner_tenant
         payload["owner_tenant_id"] = owner_tenant_id
     if expires_at:
         payload["expires_at"] = expires_at
+    if isolation_mode is not None and str(isolation_mode).strip():
+        payload["isolation_mode"] = normalize_isolation_mode(isolation_mode)
     return payload
 
 
@@ -335,6 +337,7 @@ def cmd_grant_create(args):
             scope=args.scope,
             visibility=args.visibility,
             expires_at=args.expires_at,
+            isolation_mode=args.isolation_mode,
         )
     except ValueError as exc:
         print(f"[!] {exc}", file=sys.stderr)
@@ -526,6 +529,11 @@ def build_parser():
         help="Grant visibility (default: granted)",
     )
     p_g_create.add_argument("--expires-at", help="RFC3339 expiry timestamp")
+    p_g_create.add_argument(
+        "--isolation-mode",
+        choices=VALID_ISOLATION_MODES,
+        help="logical (default) or process",
+    )
     p_g_create.set_defaults(func=cmd_grant_create)
     p_g_list = grant_sub.add_parser(
         "list",

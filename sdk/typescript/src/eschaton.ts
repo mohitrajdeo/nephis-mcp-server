@@ -60,7 +60,7 @@ export interface RoutedExecutionOptions {
 }
 
 export interface RoutedExecutionResult {
-  routedTo: "eschaton" | "thanaton_microvm" | "mnemon";
+  routedTo: "eschaton" | "thanaton_sandbox" | "mnemon";
   preflight: any;
   result: any;
 }
@@ -145,7 +145,7 @@ export class EschatonClient {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "User-Agent": "Eschaton-TypeScript-SDK/1.0",
     };
 
     if (this.apiKey) {
@@ -244,7 +244,7 @@ export class EschatonClient {
         if (err instanceof EschatonError) {
           throw err;
         }
-        if (attempt < 2 && (err.name === "TypeError" || err.name === "AbortError" || err.message?.includes("fetch failed") || err.message?.includes("aborted"))) {
+        if (attempt < 2 && err.name !== "AbortError" && !err.message?.includes("aborted") && (err.name === "TypeError" || err.message?.includes("fetch failed"))) {
           await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
           continue;
         }
@@ -376,6 +376,19 @@ export class EschatonClient {
   }
 
   /**
+   * AddressSanitizer memory-leak and safety profile (MemoryProfile suite).
+   */
+  async memoryProfile(params: SanitizeCheckOptions): Promise<SanitizeCheckResult> {
+    const payload = {
+      language_id: params.languageId ?? 202,
+      source_code: params.sourceCode,
+      suite: "MemoryProfile",
+      test_cases: [{ id: 1, stdin: params.stdin ?? "" }],
+    };
+    return this.request<SanitizeCheckResult>("POST", "/v1/execute", payload);
+  }
+
+  /**
    * Automated SQL database grading with ephemeral schema injection across SQLite, Postgres, MySQL, Oracle.
    */
   async dbmsEval(params: DBMSEvalOptions): Promise<DBMSEvalResult> {
@@ -393,7 +406,7 @@ for row in conn.execute(query):
       schema_sql: params.schemaSql,
       stdin: params.stdin ?? "",
     };
-    if (params.expectedOutput) tc.expected_output = params.expectedOutput;
+    if (params.expectedOutput !== undefined) tc.expected_output = params.expectedOutput;
     const payload = {
       language_id: 204,
       source_code: sourceCode,
@@ -433,7 +446,7 @@ for row in conn.execute(query):
       files: { [inputFilename]: inputContent },
       output_file: outputFilename,
     };
-    if (params.expectedOutput) tc.expected_output = params.expectedOutput;
+    if (params.expectedOutput !== undefined) tc.expected_output = params.expectedOutput;
     const payload = {
       language_id: params.languageId ?? 204,
       source_code: params.sourceCode,
@@ -467,11 +480,79 @@ for row in conn.execute(query):
   /**
    * List supported compilers and version manifests.
    */
+  /**
+   * Judge0 drop-in single submission (POST /v1/submissions).
+   */
+  async submitSubmission(params: {
+    source_code: string;
+    language_id: number;
+    stdin?: string;
+    expected_output?: string;
+    base64_encoded?: boolean;
+    wait?: boolean;
+    callback_url?: string;
+    cpu_time_limit?: number;
+    wall_time_limit?: number;
+    memory_limit?: number;
+    idempotencyKey?: string;
+  }): Promise<any> {
+    const { base64_encoded = false, wait = true, idempotencyKey, ...body } = params;
+    const qs = `?base64_encoded=${base64_encoded ? "true" : "false"}&wait=${wait ? "true" : "false"}`;
+    const headers: Record<string, string> = idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {};
+    return this.request("POST", `/v1/submissions${qs}`, body, headers);
+  }
+
+  /**
+   * Judge0 drop-in submission status lookup (GET /v1/submissions/{token}).
+   */
+  async getSubmission(token: string, options: { base64_encoded?: boolean; fields?: string } = {}): Promise<any> {
+    const qs = `?base64_encoded=${options.base64_encoded ? "true" : "false"}${options.fields ? `&fields=${encodeURIComponent(options.fields)}` : ""}`;
+    return this.request("GET", `/v1/submissions/${encodeURIComponent(token)}${qs}`);
+  }
+
+  /**
+   * Judge0 drop-in batch submission (POST /v1/submissions/batch).
+   */
+  async submitBatch(
+    submissions: Array<Record<string, any>>,
+    options: { base64_encoded?: boolean; wait?: boolean; idempotencyKey?: string } = {}
+  ): Promise<any> {
+    const qs = `?base64_encoded=${options.base64_encoded ? "true" : "false"}&wait=${options.wait === false ? "false" : "true"}`;
+    const headers: Record<string, string> = options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {};
+    return this.request("POST", `/v1/submissions/batch${qs}`, { submissions }, headers);
+  }
+
+  /**
+   * Judge0 drop-in batch status lookup (GET /v1/submissions/batch?tokens=...).
+   */
+  async getBatchSubmissions(tokens: string[], options: { base64_encoded?: boolean; fields?: string } = {}): Promise<any> {
+    const tokenStr = tokens.map((t) => t.trim()).filter(Boolean).join(",");
+    const qs = `?tokens=${encodeURIComponent(tokenStr)}&base64_encoded=${options.base64_encoded ? "true" : "false"}${options.fields ? `&fields=${encodeURIComponent(options.fields)}` : ""}`;
+    return this.request("GET", `/v1/submissions/batch${qs}`);
+  }
+
+  /**
+   * Judge0 drop-in status code catalog (GET /v1/statuses).
+   */
+  async listStatuses(): Promise<any[]> {
+    return this.request("GET", "/v1/statuses");
+  }
+
+  /**
+   * Judge0 drop-in engine metadata (GET /v1/about).
+   */
+  async about(): Promise<any> {
+    return this.request("GET", "/v1/about");
+  }
+
   async listLanguages(): Promise<any[]> {
     try {
       return await this.request("GET", "/v1/languages");
-    } catch {
-      return await this.request("GET", "/languages");
+    } catch (err: any) {
+      if (err instanceof EschatonError && err.statusCode === 404) {
+        return await this.request("GET", "/languages");
+      }
+      throw err;
     }
   }
 
@@ -496,8 +577,8 @@ for row in conn.execute(query):
     const verdict = await this.preflightCheck(params.sourceCode, languageId);
 
     if (!verdict || verdict.allowed === false || verdict.verdict === "blocked") {
-      const backend = verdict?.recommended_backend ?? "thanaton_microvm";
-      if (backend !== "thanaton_microvm") {
+      const backend = verdict?.recommended_backend ?? "thanaton_sandbox";
+      if (backend !== "thanaton_sandbox" && backend !== "thanaton_microvm") {
         throw new EschatonError(`unsupported routing backend ${backend}`);
       }
       let thanaton = params.thanatonClient;
@@ -509,7 +590,7 @@ for row in conn.execute(query):
         code: params.sourceCode,
         language: this.thThanatonLanguage(languageId),
       });
-      return { routedTo: "thanaton_microvm", preflight: verdict, result };
+      return { routedTo: "thanaton_sandbox", preflight: verdict, result };
     }
 
     const suite = params.suite ?? "Apex";
@@ -549,7 +630,7 @@ for row in conn.execute(query):
       211: "php", 216: "ruby", 212: "bash",
     } as Record<number, string>)[languageId];
     if (!lang) {
-      throw new EschatonError(`unsupported language_id ${languageId} for thanaton_microvm routing`);
+      throw new EschatonError(`unsupported language_id ${languageId} for thanaton_sandbox routing`);
     }
     return lang;
   }

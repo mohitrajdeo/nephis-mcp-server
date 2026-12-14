@@ -47,6 +47,7 @@ GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize(
 {colorize("PRIMARY COMMANDS", BOLD)}
     {colorize("deploy", GREEN)} Deploy local project directory to Thanaton Fabric (Preview or Prod)
     {colorize("up", GREEN)} Provision and start a dedicated sandbox (copy deployment; design-partner preview)
+    {colorize("agent-env", GREEN)} 1-call stateful app + 6-DB sandboxes (up, get, checkpoint, rollback, speculate)
     {colorize("exec", GREEN)} Execute bash command inside an active sandbox
     {colorize("ps", GREEN)} List all active, hibernated, and managed sandboxes
     {colorize("sleep", GREEN)} Scale a sandbox to zero (hibernate RAM to snapshot; stasis is 0 CR per the live rate card)
@@ -97,6 +98,18 @@ GENERAL_MAN = f"""{colorize("THANATON(1)", BOLD)}                     {colorize(
 """
 
 COMMAND_MANS = {
+    "agent-env": f"""{colorize("THANATON-AGENT-ENV(1)", BOLD)}          {colorize("User Manual", DIM)}         {colorize("THANATON-AGENT-ENV(1)", BOLD)}
+
+{colorize("NAME", BOLD)}
+    thanaton-agent-env - 1-call stateful AI agent sandboxes with paired 6-DB branching
+
+{colorize("SYNOPSIS", BOLD)}
+    {colorize("thanaton agent-env up", GREEN)} [{colorize("--databases", CYAN)} postgres,redis] [{colorize("--runtime", CYAN)} node]
+    {colorize("thanaton agent-env get", GREEN)} {colorize("ENV_ID", YELLOW)}
+    {colorize("thanaton agent-env checkpoint", GREEN)} {colorize("ENV_ID", YELLOW)}
+    {colorize("thanaton agent-env rollback", GREEN)} {colorize("ENV_ID", YELLOW)} {colorize("CHECKPOINT_ID", YELLOW)}
+    {colorize("thanaton agent-env speculate", GREEN)} {colorize("BASE_ENV_ID", YELLOW)} {colorize("--candidates-json", CYAN)} '[...]'
+""",
     "deploy": f"""{colorize("THANATON-DEPLOY(1)", BOLD)}              {colorize("User Manual", DIM)}             {colorize("THANATON-DEPLOY(1)", BOLD)}
 
 {colorize("NAME", BOLD)}

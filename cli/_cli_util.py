@@ -365,7 +365,7 @@ def request(method, path, body=None, headers=None, base=None, timeout=None, requ
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
         request_headers["Content-Type"] = "application/json"
-    if method == "POST" and "Idempotency-Key" not in request_headers:
+    if method == "POST" and not _get_header_ci(request_headers, "Idempotency-Key"):
         request_headers["Idempotency-Key"] = str(uuid.uuid4())
     if timeout is None:
         raw_timeout = os.environ.get("NEPHIS_TIMEOUT", "60").strip()

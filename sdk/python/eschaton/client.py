@@ -90,7 +90,13 @@ _LANGUAGE_ALIASES: Dict[str, int] = {
     "kt": 214,
     "swift": 223,
     "dart": 217,
+    "scala": 218,
+    "elixir": 219,
+    "ex": 219,
+    "r": 220,
     "sql": 213,
+    "sql_direct": 250,
+    "java_oracle": 215,
 }
 
 
@@ -349,7 +355,7 @@ class EschatonClient:
     def sanitize_check(
         self,
         source_code: str,
-        language_id: int = 202,
+        language_id: Union[int, str] = 202,
         stdin: str = "",
     ) -> Dict[str, Any]:
         """AddressSanitizer (ASan) + UBSan memory safety and leak audit."""
@@ -357,6 +363,20 @@ class EschatonClient:
             source_code=source_code,
             language_id=language_id,
             suite="Sanitizer",
+            test_cases=[{"id": 1, "stdin": stdin}],
+        )
+
+    def memory_profile(
+        self,
+        source_code: str,
+        language_id: Union[int, str] = 202,
+        stdin: str = "",
+    ) -> Dict[str, Any]:
+        """AddressSanitizer memory-leak and safety profile (MemoryProfile suite)."""
+        return self.execute_suite(
+            source_code=source_code,
+            language_id=language_id,
+            suite="MemoryProfile",
             test_cases=[{"id": 1, "stdin": stdin}],
         )
 
@@ -382,7 +402,7 @@ class EschatonClient:
             actual_source = source_code
 
         tc: Dict[str, Any] = {"id": 1, "schema_sql": schema_sql, "stdin": stdin}
-        if expected_output:
+        if expected_output is not None:
             tc["expected_output"] = expected_output
         payload = {
             "language_id": 204,
@@ -417,18 +437,19 @@ class EschatonClient:
         input_content: str = "DATA",
         output_filename: str = "output.txt",
         expected_output: Optional[str] = None,
-        language_id: int = 204,
+        language_id: Union[int, str] = 204,
     ) -> Dict[str, Any]:
         """Isolated filesystem sandbox grading with custom input and output files."""
+        resolved_lang_id = _resolve_language_id(language_id)
         tc: Dict[str, Any] = {
             "id": 1,
             "files": {input_filename: input_content},
             "output_file": output_filename,
         }
-        if expected_output:
+        if expected_output is not None:
             tc["expected_output"] = expected_output
         payload = {
-            "language_id": language_id,
+            "language_id": resolved_lang_id,
             "source_code": source_code,
             "suite": "FileIO",
             "test_cases": [tc],
@@ -439,28 +460,120 @@ class EschatonClient:
         self,
         source_code: str,
         checker_code: str,
-        language_id: int = 202,
-        checker_language_id: int = 202,
+        language_id: Union[int, str] = 202,
+        checker_language_id: Union[int, str] = 202,
         stdin: str = "5.0",
         expected_output: str = "2.5",
     ) -> Dict[str, Any]:
         """Custom competitive programming checker binary validator."""
         payload = {
-            "language_id": language_id,
+            "language_id": _resolve_language_id(language_id),
             "source_code": source_code,
             "suite": "SpecialJudge",
             "checker_code": checker_code,
-            "checker_language_id": checker_language_id,
+            "checker_language_id": _resolve_language_id(checker_language_id),
             "test_cases": [{"id": 1, "stdin": stdin, "expected_output": expected_output}],
         }
         return self._request("POST", "/v1/execute", body=payload)
+
+    def submit_submission(
+        self,
+        source_code: str,
+        language_id: Union[int, str] = 71,
+        stdin: Optional[str] = None,
+        expected_output: Optional[str] = None,
+        base64_encoded: bool = False,
+        wait: bool = True,
+        callback_url: Optional[str] = None,
+        cpu_time_limit: Optional[float] = None,
+        wall_time_limit: Optional[float] = None,
+        memory_limit: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Judge0 drop-in single submission (POST /v1/submissions)."""
+        payload: Dict[str, Any] = {
+            "source_code": source_code,
+            "language_id": _resolve_language_id(language_id),
+        }
+        if stdin is not None:
+            payload["stdin"] = stdin
+        if expected_output is not None:
+            payload["expected_output"] = expected_output
+        if callback_url:
+            payload["callback_url"] = callback_url
+        if cpu_time_limit is not None:
+            payload["cpu_time_limit"] = cpu_time_limit
+        if wall_time_limit is not None:
+            payload["wall_time_limit"] = wall_time_limit
+        if memory_limit is not None:
+            payload["memory_limit"] = memory_limit
+        b64_val = "true" if base64_encoded else "false"
+        wait_val = "true" if wait else "false"
+        qs = f"?base64_encoded={b64_val}&wait={wait_val}"
+        return self._request("POST", f"/v1/submissions{qs}", body=payload, idempotency_key=idempotency_key)
+
+    def get_submission(
+        self,
+        token: str,
+        base64_encoded: bool = False,
+        fields: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Judge0 drop-in submission status lookup (GET /v1/submissions/{token})."""
+        b64_val = "true" if base64_encoded else "false"
+        qs = f"?base64_encoded={b64_val}"
+        if fields:
+            qs += f"&fields={fields}"
+        return self._request("GET", f"/v1/submissions/{token}{qs}")
+
+    def submit_batch(
+        self,
+        submissions: List[Dict[str, Any]],
+        base64_encoded: bool = False,
+        wait: bool = True,
+        idempotency_key: Optional[str] = None,
+    ) -> Any:
+        """Judge0 drop-in batch submission (POST /v1/submissions/batch)."""
+        normalized: List[Dict[str, Any]] = []
+        for item in submissions:
+            entry = dict(item)
+            if "language_id" in entry:
+                entry["language_id"] = _resolve_language_id(entry["language_id"])
+            normalized.append(entry)
+        b64_val = "true" if base64_encoded else "false"
+        wait_val = "true" if wait else "false"
+        qs = f"?base64_encoded={b64_val}&wait={wait_val}"
+        return self._request("POST", f"/v1/submissions/batch{qs}", body={"submissions": normalized}, idempotency_key=idempotency_key)
+
+    def get_batch_submissions(
+        self,
+        tokens: List[str],
+        base64_encoded: bool = False,
+        fields: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Judge0 drop-in batch status lookup (GET /v1/submissions/batch?tokens=...)."""
+        token_str = ",".join(t.strip() for t in tokens if t and t.strip())
+        b64_val = "true" if base64_encoded else "false"
+        qs = f"?tokens={token_str}&base64_encoded={b64_val}"
+        if fields:
+            qs += f"&fields={fields}"
+        return self._request("GET", f"/v1/submissions/batch{qs}")
+
+    def list_statuses(self) -> List[Dict[str, Any]]:
+        """Judge0 drop-in status code catalog (GET /v1/statuses)."""
+        return self._request("GET", "/v1/statuses")
+
+    def about(self) -> Dict[str, Any]:
+        """Judge0 drop-in engine metadata (GET /v1/about)."""
+        return self._request("GET", "/v1/about")
 
     def list_languages(self) -> List[Dict[str, Any]]:
         """Retrieve supported compiler runtimes and version manifests."""
         try:
             return self._request("GET", "/v1/languages")
-        except Exception:
-            return self._request("GET", "/languages")
+        except EschatonError as exc:
+            if exc.status_code == 404:
+                return self._request("GET", "/languages")
+            raise
 
     def preflight_check(
         self,
@@ -511,8 +624,8 @@ class EschatonClient:
             raise EschatonError("preflight returned a non-object verdict")
 
         if not verdict.get("allowed", False):
-            backend = verdict.get("recommended_backend", "thanaton_microvm")
-            if backend != "thanaton_microvm":
+            backend = verdict.get("recommended_backend", "thanaton_sandbox")
+            if backend not in ("thanaton_sandbox", "thanaton_microvm"):
                 raise EschatonError(f"unsupported routing backend {backend!r}")
             if thanaton_client is None:
                 from thanaton.client import Client as ThanatonClient
@@ -520,7 +633,7 @@ class EschatonClient:
                 thanaton_client = ThanatonClient(base_url=self.base_url, api_key=self.api_key)
             result = thanaton_client.run_code(source_code, language=self._thanaton_language(resolved_lang_id))
             return {
-                "routed_to": "thanaton_microvm",
+                "routed_to": "thanaton_sandbox",
                 "preflight": verdict,
                 "result": self._route_result(result),
             }
@@ -562,7 +675,7 @@ class EschatonClient:
             211: "php", 216: "ruby", 212: "bash",
         }.get(language_id)
         if lang is None:
-            raise EschatonError(f"unsupported language_id {language_id} for thanaton_microvm routing")
+            raise EschatonError(f"unsupported language_id {language_id} for thanaton_sandbox routing")
         return lang
 
     @staticmethod

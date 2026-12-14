@@ -168,7 +168,7 @@ class AnankeConnectionError(AnankeError):
 
 
 class EscalationRequiredException(AnankeError):
-    """Raised when an in-memory Tier 0 verifier operation requires hardware MicroVM escalation."""
+    """Raised when an in-memory Tier 0 verifier operation requires escalation to an isolated Thanaton sandbox."""
 
     def __init__(
         self,

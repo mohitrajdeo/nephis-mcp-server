@@ -1,0 +1,23 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": [
+    "mohitrajdeo"
+  ],
+  "name": "nephis-mcp-server",
+  "description": "Ephemeral execution — code in, execute, done: Nephis Execute runs, Nephis Preview hosted copies, and copy-on-branch databases created on demand and released after use.",
+  "type": "mcp_server",
+  "status": "active",
+  "transport": [
+    "stdio",
+    "http"
+  ],
+  "keywords": [
+    "mcp-server",
+    "sandbox",
+    "postgresql",
+    "judge0",
+    "thanaton",
+    "mnemon",
+    "eschaton"
+  ]
+}

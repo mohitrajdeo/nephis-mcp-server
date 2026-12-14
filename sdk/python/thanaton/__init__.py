@@ -1,6 +1,6 @@
 """Thanaton: copy-deployment sandboxes and execution fabric for AI coding agents (design-partner preview)."""
 
-from .client import Client, SandboxManager, ThanatonClient
+from .client import AgentEnvManager, Client, SandboxManager, ThanatonClient
 
 Thanaton = Client
 from .config import detect_project_runtime, generate_nephis_toml, parse_nephis_toml
@@ -28,6 +28,7 @@ __all__ = [
     "Thanaton",
     "Sandbox",
     "SandboxManager",
+    "AgentEnvManager",
     "ExecResult",
     "parse_nephis_toml",
     "detect_project_runtime",

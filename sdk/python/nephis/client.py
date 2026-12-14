@@ -75,6 +75,7 @@ def _branch_payload(
     return payload
 
 from .exceptions import (
+    AnankeError,
     APIError,
     AuthenticationError,
     InsufficientCreditsError,
@@ -348,7 +349,7 @@ class Client:
         self.last_request_id = sent_req_id
         self.last_warnings = []
 
-        if method.upper() == "POST" and "Idempotency-Key" not in headers and "idempotency-key" not in headers:
+        if method.upper() == "POST" and not get_header_ci(headers, "Idempotency-Key"):
             import uuid as _uuid
             headers["Idempotency-Key"] = str(_uuid.uuid4())
         if body is not None:
@@ -553,8 +554,10 @@ class Client:
 
         try:
             return self._request("POST", "/api/v1/speculate", body=payload)
+        except AnankeError:
+            raise
         except Exception as exc:
-            raise RuntimeError("speculate failed: %s. No result was measured." % exc)
+            raise RuntimeError("speculate failed: %s. No result was measured." % exc) from exc
     # -------------------------------------------------------------
     # 5 Commercial Production Avenues (v2.0 Full Suite)
     # -------------------------------------------------------------
@@ -687,24 +690,21 @@ class Client:
         }
         try:
             return self._request("POST", "/api/v1/speculate/race", body=payload)
+        except AnankeError:
+            raise
         except Exception as exc:
-            raise RuntimeError("race failed: %s. No result was measured." % exc)
+            raise RuntimeError("race failed: %s. No result was measured." % exc) from exc
+
     def rewind_database(
         self,
         target_lsn: str = "16/B374D848",
         tenant_id: Optional[str] = None,
         target_time: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Fork an isolated database branch from historical PostgreSQL WAL in (point-in-time recovery)."""
-        payload: Dict[str, Any] = {"target_lsn": target_lsn}
-        if tenant_id:
-            payload["tenant_id"] = tenant_id
-        if target_time:
-            payload["target_time"] = target_time
-        try:
-            return self._request("POST", "/v1/sandboxes/wal/rewind", body=payload)
-        except Exception as exc:
-            raise RuntimeError("rewind_database failed: %s. No result was measured." % exc)
+        """Point-in-time recovery (PITR) / WAL rewind is dropped and not supported."""
+        raise NotImplementedError(
+            "Point-in-time recovery (PITR) / WAL rewind is dropped and not supported; use Mnemon CoW branches or snapshots instead."
+        )
 
     # ------------------------------------------------------------------
     # Phase 2: Cohorts, Bounded Grading Queue, Runtime Profiles & Mesh

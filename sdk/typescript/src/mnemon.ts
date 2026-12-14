@@ -414,8 +414,13 @@ export class MnemonClient {
     const parentBranch = typeof options === "string" ? options : (options.parentBranch ?? "main");
     const maskPii = typeof options === "object" ? Boolean(options.maskPii) : false;
     const targetLsn = typeof options === "object" ? options.targetLsn : undefined;
-    const engine = typeof options === "object" ? (options.engine || "postgres") : "postgres";
-    const isolationMode = typeof options === "object" ? (options.isolationMode || options.isolation_mode) : undefined;
+    const rawEngine = (typeof options === "object" ? (options.engine || "postgres") : "postgres").toLowerCase();
+    const engine = rawEngine === "postgresql" ? "postgres" : rawEngine === "mariadb" ? "mysql" : rawEngine;
+    if (!["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"].includes(engine)) {
+      throw new Error(`Unsupported database engine "${rawEngine}"; supported engines are postgres, mysql, mongodb, redis, sqlite, qdrant.`);
+    }
+    const rawIso = typeof options === "object" ? (options.isolationMode || options.isolation_mode) : undefined;
+    const isolationMode = rawIso === ("database" as any) ? "logical" : rawIso;
     const executionMode = typeof options === "object" ? (options.executionMode || options.execution_mode) : undefined;
     if (isolationMode !== undefined && isolationMode !== "logical" && isolationMode !== "process") {
       throw new Error(`invalid isolation_mode; must be "logical" or "process"`);
@@ -428,29 +433,42 @@ export class MnemonClient {
       throw new Error(`grants must be a subset of ["fork_read", "fork_grade"]; got ${JSON.stringify(options.grants)}.`);
     }
 
-    const payload: any = {
-      tenant_id: tenantId,
-      new_branch: newBranch,
-      parent_branch: parentBranch,
-      mask_pii: maskPii,
-      engine,
-    };
-    if (isolationMode) {
-      payload.isolation_mode = isolationMode;
+    let path = "/v1/tenants/branch";
+    let payload: any;
+    if (engine === "mongodb" || engine === "redis" || engine === "sqlite" || engine === "qdrant") {
+      path = `/v1/${engine}/tenants/branch`;
+      payload = {
+        parent_tenant: tenantId,
+        new_branch: newBranch,
+      };
+      if (isolationMode) {
+        payload.isolation_mode = isolationMode;
+      }
+    } else {
+      payload = {
+        tenant_id: tenantId,
+        new_branch: newBranch,
+        parent_branch: parentBranch,
+        mask_pii: maskPii,
+        engine,
+      };
+      if (isolationMode) {
+        payload.isolation_mode = isolationMode;
+      }
+      if (executionMode) {
+        payload.execution_mode = executionMode;
+      }
+      if (typeof options === "object" && options.databases !== undefined) {
+        payload.databases = options.databases;
+      }
+      if (typeof options === "object" && options.grants !== undefined) {
+        payload.grants = options.grants;
+      }
+      if (targetLsn) {
+        payload.target_lsn = targetLsn;
+      }
     }
-    if (executionMode) {
-      payload.execution_mode = executionMode;
-    }
-    if (typeof options === "object" && options.databases !== undefined) {
-      payload.databases = options.databases;
-    }
-    if (typeof options === "object" && options.grants !== undefined) {
-      payload.grants = options.grants;
-    }
-    if (targetLsn) {
-      payload.target_lsn = targetLsn;
-    }
-    const res = await this.request("POST", "/v1/tenants/branch", { body: payload });
+    const res = await this.request("POST", path, { body: payload });
     res.engine = engine;
     if (!res.connection_string && (res.uri || res.dsn)) {
       res.connection_string = res.uri || res.dsn;
@@ -468,7 +486,8 @@ export class MnemonClient {
     projectId: string,
     options: import("./types.js").CreateBranchOptions = {}
   ): Promise<import("./types.js").BranchCreateResult> {
-    const isolationMode = options.isolationMode ?? (options as any).isolation_mode;
+    const rawIso = options.isolationMode ?? (options as any).isolation_mode;
+    const isolationMode = rawIso === ("database" as any) ? "logical" : rawIso;
     if (isolationMode !== undefined && isolationMode !== "logical" && isolationMode !== "process") {
       throw new Error(`invalid isolation_mode; must be "logical" or "process"`);
     }

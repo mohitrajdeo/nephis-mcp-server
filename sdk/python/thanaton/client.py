@@ -551,6 +551,139 @@ class BillingManager:
         return res if isinstance(res, list) else []
 
 
+
+AGENT_ENV_DB_ENGINES = ("postgres", "mysql", "sqlite", "mongodb", "redis", "qdrant")
+
+
+def _assert_agent_env_databases(value: Optional[List[str]]) -> None:
+    if value is not None and (
+        not isinstance(value, (list, tuple))
+        or any(str(d).lower() not in AGENT_ENV_DB_ENGINES for d in value)
+    ):
+        raise ValueError(
+            'databases must be a subset of ["postgres", "mysql", "sqlite", "mongodb", "redis", "qdrant"]'
+        )
+
+
+class AgentEnvManager:
+    """Manages 1-call stateful AI agent sandboxes (/v1/agent-env/*)."""
+
+    def __init__(self, client: "Client"):
+        self._client = client
+
+    def up(
+        self,
+        name: Optional[str] = None,
+        base_env_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        branch_name: Optional[str] = None,
+        runtime: Optional[str] = None,
+        template: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        db_projects: Optional[Dict[str, str]] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Provision or clone a paired app branch and selective Mnemon 6-DB branch(es)."""
+        _assert_isolation_mode(isolation_mode)
+        _assert_execution_mode(execution_mode)
+        _assert_lab_grants(grants)
+        _assert_agent_env_databases(databases)
+        payload: Dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if base_env_id is not None:
+            payload["base_env_id"] = base_env_id
+        if project_id is not None:
+            payload["project_id"] = project_id
+        if parent_branch is not None:
+            payload["parent_branch"] = parent_branch
+        if branch_name is not None:
+            payload["branch_name"] = branch_name
+        if runtime is not None:
+            payload["runtime"] = runtime
+        if template is not None:
+            payload["template"] = template
+        if databases is not None:
+            payload["databases"] = [str(d).lower() for d in databases]
+        if db_projects is not None:
+            for eng in db_projects.keys():
+                if str(eng).lower() not in AGENT_ENV_DB_ENGINES:
+                    raise ValueError(f"unsupported database engine in db_projects: {eng!r}")
+            payload["db_projects"] = db_projects
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if execution_mode is not None:
+            payload["execution_mode"] = execution_mode
+        if grants is not None:
+            payload["grants"] = grants
+        return self._client._request("POST", "/v1/agent-env/up", body=payload)
+
+    def get(self, env_id: str) -> Dict[str, Any]:
+        """Retrieve an existing stateful agent environment by env_id."""
+        eid = str(env_id or "").strip()
+        if not eid:
+            raise ValueError("env_id is required")
+        return self._client._request("GET", f"/v1/agent-env/{urllib.parse.quote(eid, safe='')}")
+
+    def checkpoint(self, env_id: str) -> Dict[str, Any]:
+        """Snapshot paired app state and Mnemon DB branch(es) of an agent environment."""
+        eid = str(env_id or "").strip()
+        if not eid:
+            raise ValueError("env_id is required")
+        return self._client._request(
+            "POST",
+            f"/v1/agent-env/{urllib.parse.quote(eid, safe='')}/checkpoint",
+            body={},
+        )
+
+    def rollback(self, env_id: str, checkpoint_id: str) -> Dict[str, Any]:
+        """Restore paired app state and Mnemon DB branch(es) to a checkpoint_id in lockstep."""
+        eid = str(env_id or "").strip()
+        ckpt = str(checkpoint_id or "").strip()
+        if not eid or not ckpt:
+            raise ValueError("env_id and checkpoint_id are required")
+        return self._client._request(
+            "POST",
+            f"/v1/agent-env/{urllib.parse.quote(eid, safe='')}/rollback",
+            body={"checkpoint_id": ckpt},
+        )
+
+    def speculate(
+        self,
+        base_env_id: str,
+        candidates: List[Dict[str, Any]],
+        verify_command: Optional[str] = None,
+        eschaton_suite: Optional[str] = None,
+        test_cases: Optional[List[Any]] = None,
+        keep_winner: bool = True,
+        timeout_sec: int = 30,
+    ) -> Dict[str, Any]:
+        """Clone N isolated app+DB branches in parallel, verify/grade, and tear down losers."""
+        beid = str(base_env_id or "").strip()
+        if not beid:
+            raise ValueError("base_env_id is required")
+        if not isinstance(candidates, list) or len(candidates) == 0:
+            raise ValueError("at least one candidate is required")
+        if len(candidates) > 16:
+            raise ValueError("maximum 16 candidates per speculation run")
+        payload: Dict[str, Any] = {
+            "base_env_id": beid,
+            "candidates": candidates,
+            "keep_winner": keep_winner,
+            "timeout_sec": timeout_sec,
+        }
+        if verify_command is not None:
+            payload["verify_command"] = verify_command
+        if eschaton_suite is not None:
+            payload["eschaton_suite"] = eschaton_suite
+        if test_cases is not None:
+            payload["test_cases"] = test_cases
+        return self._client._request("POST", "/v1/agent-env/speculate", body=payload)
+
+
 class Client:
     """Thanaton Control Plane Client."""
 
@@ -585,6 +718,7 @@ class Client:
         self.volumes = VolumeManager(self)
         self.secrets = SecretsManager(self)
         self.billing = BillingManager(self)
+        self.agent_env = AgentEnvManager(self)
 
         # Unified Mnemon Serverless PostgreSQL Substrate Access
         try:

@@ -47,9 +47,19 @@ DATABASE_ENV_VAR_BY_ENGINE = {
 }
 
 
-def assert_isolation_mode(value: Optional[str]) -> None:
-    if value is not None and value not in ISOLATION_MODES:
+def normalize_isolation_mode(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm == "database":
+        norm = "logical"
+    if norm not in ISOLATION_MODES:
         raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+    return norm
+
+
+def assert_isolation_mode(value: Optional[str]) -> None:
+    normalize_isolation_mode(value)
 
 
 def assert_execution_mode(value: Optional[str]) -> None:
@@ -407,34 +417,52 @@ class MnemonClient:
         Branch-creation latency: Not measured; no fixed figure published.
         Billable: credit-metered per request.
         """
-        if engine.lower() != "postgres":
-            raise NotImplementedError("The Mnemon branch API currently supports PostgreSQL only.")
-        if mask_pii:
-            raise NotImplementedError("The configured branch API does not support PII masking yet.")
-        assert_isolation_mode(isolation_mode)
+        eng = str(engine or "postgres").strip().lower()
+        if eng == "postgresql":
+            eng = "postgres"
+        elif eng == "mariadb":
+            eng = "mysql"
+        if eng not in ("postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"):
+            raise ValueError(
+                f'Unsupported database engine "{engine}"; supported engines are postgres, mysql, mongodb, redis, sqlite, qdrant.'
+            )
+        norm_iso = normalize_isolation_mode(isolation_mode)
         assert_execution_mode(execution_mode)
         assert_lab_grants(grants)
         assert_databases(databases)
         # Tenant route: create_database() provisions an engine tenant, not a
-        # control-plane project, so this route accepts its IDs.
-        payload: Dict[str, Any] = {
-            "tenant_id": tenant_id,
-            "new_branch": new_branch,
-            "parent_branch": parent_branch,
-            "engine": engine.lower(),
-        }
-        if target_lsn:
-            payload["target_lsn"] = self._lsn_to_int(target_lsn)
-        if isolation_mode is not None:
-            payload["isolation_mode"] = isolation_mode
-        if execution_mode is not None:
-            payload["execution_mode"] = execution_mode
-        if databases is not None:
-            payload["databases"] = databases
-        if grants is not None:
-            payload["grants"] = grants
-        resp = self._send("POST", 
-            f"{self.api_url}/v1/tenants/branch",
+        # control-plane project, so route each engine to its daemon branch endpoint.
+        if eng in ("mongodb", "redis", "sqlite", "qdrant"):
+            payload: Dict[str, Any] = {
+                "parent_tenant": tenant_id,
+                "new_branch": new_branch,
+            }
+            if norm_iso is not None:
+                payload["isolation_mode"] = norm_iso
+            path = f"/v1/{eng}/tenants/branch"
+        else:
+            payload = {
+                "tenant_id": tenant_id,
+                "new_branch": new_branch,
+                "parent_branch": parent_branch,
+                "engine": eng,
+            }
+            if mask_pii:
+                payload["mask_pii"] = True
+            if target_lsn:
+                payload["target_lsn"] = self._lsn_to_int(target_lsn)
+            if norm_iso is not None:
+                payload["isolation_mode"] = norm_iso
+            if execution_mode is not None:
+                payload["execution_mode"] = execution_mode
+            if databases is not None:
+                payload["databases"] = databases
+            if grants is not None:
+                payload["grants"] = grants
+            path = "/v1/tenants/branch"
+        resp = self._send(
+            "POST",
+            f"{self.api_url}{path}",
             json=payload,
             headers=self._idem_headers(),
             timeout=self._t(30),
@@ -481,7 +509,7 @@ class MnemonClient:
         grants: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Create a project branch via POST /v1/projects/{id}/branches (only provided fields are sent)."""
-        assert_isolation_mode(isolation_mode)
+        norm_iso = normalize_isolation_mode(isolation_mode)
         assert_execution_mode(execution_mode)
         assert_lab_grants(grants)
         assert_databases(databases)
@@ -490,18 +518,19 @@ class MnemonClient:
             payload["name"] = name
         if parent_branch is not None:
             payload["parent_branch"] = parent_branch
-        if isolation_mode is not None:
-            payload["isolation_mode"] = isolation_mode
+        if norm_iso is not None:
+            payload["isolation_mode"] = norm_iso
         if execution_mode is not None:
             payload["execution_mode"] = execution_mode
         if databases is not None:
             payload["databases"] = databases
         if grants is not None:
             payload["grants"] = grants
-        resp = self._send("POST", 
+        resp = self._send(
+            "POST",
             f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/branches",
             json=payload,
-            headers=self._headers(),
+            headers=self._idem_headers(),
             timeout=self._t(30),
         )
         if not resp.ok:

@@ -19,7 +19,9 @@ for _candidate in (current_dir.parent / "sdk" / "python", current_dir.parent / "
 from _cli_util import extract_global_flags
 
 VALID_ISOLATION_MODES = ("logical", "process")
-_BRANCH_PATH_RE = re.compile(r"^(/v1/tenants/branch|/v1/projects/[^/]+/branches)$")
+_BRANCH_PATH_RE = re.compile(
+    r"^(/v1/tenants/branch|/v1/(?:mongodb|redis|sqlite|qdrant)/tenants/branch|/v1/projects/[^/]+/branches)$"
+)
 _pending_isolation = {"mode": None}
 _mnemon_cli = None
 _original_request = None

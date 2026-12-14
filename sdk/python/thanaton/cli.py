@@ -516,6 +516,55 @@ def cmd_deploy_hooks(args):
         sys.exit(1)
 
 
+
+
+def cmd_agent_env(args):
+    client = get_client()
+    action = getattr(args, "action", None)
+    try:
+        if action == "up":
+            databases = [d.strip() for d in args.databases.split(",") if d.strip()] if getattr(args, "databases", None) else None
+            res = client.agent_env.up(
+                name=getattr(args, "name", None),
+                base_env_id=getattr(args, "base_env_id", None),
+                project_id=getattr(args, "project_id", None),
+                parent_branch=getattr(args, "parent_branch", None),
+                branch_name=getattr(args, "branch_name", None),
+                runtime=getattr(args, "runtime", None),
+                template=getattr(args, "template", None),
+                databases=databases,
+            )
+            print(json.dumps(res, indent=2))
+        elif action == "get":
+            res = client.agent_env.get(args.env_id)
+            print(json.dumps(res, indent=2))
+        elif action == "checkpoint":
+            res = client.agent_env.checkpoint(args.env_id)
+            print(json.dumps(res, indent=2))
+        elif action == "rollback":
+            res = client.agent_env.rollback(args.env_id, args.checkpoint_id)
+            print(json.dumps(res, indent=2))
+        elif action == "speculate":
+            candidates = json.loads(args.candidates_json)
+            res = client.agent_env.speculate(
+                base_env_id=args.base_env_id,
+                candidates=candidates,
+                verify_command=getattr(args, "verify_command", None),
+                eschaton_suite=getattr(args, "eschaton_suite", None),
+                keep_winner=getattr(args, "keep_winner", True),
+                timeout_sec=getattr(args, "timeout_sec", 30),
+            )
+            print(json.dumps(res, indent=2))
+        else:
+            print("Usage: thanaton agent-env {up,get,checkpoint,rollback,speculate}", file=sys.stderr)
+            sys.exit(2)
+    except Exception as e:
+        if hasattr(e, "status_code") or hasattr(e, "request_id"):
+            raise
+        print(f"[!] agent-env command failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_rollback(args):
     client = get_client()
     try:
@@ -1810,6 +1859,34 @@ EXAMPLES:
     p_hook_rm.add_argument("project_id", help="Target project ID")
     p_hook_rm.add_argument("hook_id", help="Target hook ID")
     p_hooks.set_defaults(func=cmd_deploy_hooks)
+
+    # agent-env (1-call stateful app + 6-DB sandboxes)
+    p_agent_env = subparsers.add_parser("agent-env", help="Manage 1-call stateful AI agent sandboxes (up, get, checkpoint, rollback, speculate)")
+    p_ae_sub = p_agent_env.add_subparsers(dest="action", required=True)
+    p_ae_up = p_ae_sub.add_parser("up", help="Provision or clone a paired app branch and selective Mnemon 6-DB branch(es)")
+    p_ae_up.add_argument("--name", help="Optional environment name")
+    p_ae_up.add_argument("--base-env-id", help="Existing env_id to clone from")
+    p_ae_up.add_argument("--project-id", help="Existing Thanaton project_id to branch from")
+    p_ae_up.add_argument("--parent-branch", help="Parent branch name (default: main)")
+    p_ae_up.add_argument("--branch-name", help="Target branch name")
+    p_ae_up.add_argument("--runtime", help="Runtime (e.g. node, python, go)")
+    p_ae_up.add_argument("--template", help="Optional project template")
+    p_ae_up.add_argument("--databases", help="Comma-separated DB engines (postgres,mysql,sqlite,mongodb,redis,qdrant)")
+    p_ae_get = p_ae_sub.add_parser("get", help="Inspect an existing agent environment")
+    p_ae_get.add_argument("env_id", help="Agent environment ID")
+    p_ae_ckpt = p_ae_sub.add_parser("checkpoint", help="Snapshot paired app state and Mnemon DB branch(es)")
+    p_ae_ckpt.add_argument("env_id", help="Agent environment ID")
+    p_ae_rb = p_ae_sub.add_parser("rollback", help="Restore paired app state and Mnemon DB branch(es) to a checkpoint")
+    p_ae_rb.add_argument("env_id", help="Agent environment ID")
+    p_ae_rb.add_argument("checkpoint_id", help="Checkpoint ID")
+    p_ae_spec = p_ae_sub.add_parser("speculate", help="Clone N isolated app+DB branches in parallel and grade candidates")
+    p_ae_spec.add_argument("base_env_id", help="Base agent environment ID")
+    p_ae_spec.add_argument("--candidates-json", required=True, help="JSON array of candidate specs")
+    p_ae_spec.add_argument("--verify-command", help="Verification command to run on each branch")
+    p_ae_spec.add_argument("--eschaton-suite", help="Optional Eschaton suite")
+    p_ae_spec.add_argument("--keep-winner", action=argparse.BooleanOptionalAction, default=True, help="Keep winning branch alive")
+    p_ae_spec.add_argument("--timeout-sec", type=int, default=30, help="Per-candidate timeout in seconds")
+    p_agent_env.set_defaults(func=cmd_agent_env)
 
     # rollback
     p_rollback = subparsers.add_parser("rollback", help="atomic rollback of production traffic to snapshot")

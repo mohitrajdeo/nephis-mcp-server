@@ -43,12 +43,22 @@ class Sandbox:
         self.last_active_at: str = data.get("last_active_at", "")
         self.boot_duration_ms: float = float(data.get("boot_duration_ms", 0.0))
 
-    def exec(self, command: str, timeout_ms: int = 10000) -> ExecResult:
+    def exec(
+        self,
+        command: str,
+        timeout_ms: int = 10000,
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[str] = None,
+    ) -> ExecResult:
         """Execute a shell command inside the sandbox."""
-        payload = {
+        payload: Dict[str, Any] = {
             "command": command,
-            "timeout_ms": timeout_ms
+            "timeout_ms": timeout_ms,
         }
+        if env is not None:
+            payload["env"] = env
+        if cwd is not None:
+            payload["cwd"] = cwd
         res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/exec", body=payload)
         if "exit_code" not in res or res["exit_code"] is None:
             raise RuntimeError(f"Sandbox exec response missing exit_code: {res}")

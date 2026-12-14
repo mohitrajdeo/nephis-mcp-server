@@ -48,7 +48,7 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
     7. Ephemeral SQL Sandbox:       {colorize("eschatonctl dbms solution.py --database postgres", GREEN)}
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
-    {colorize("run", GREEN)} Execute local source file (C++, Rust, Python, Go, Java, Zig, TS)
+    {colorize("run", GREEN)} Execute local source file (C++, Rust, Python, Go, Java, Swift, TS)
     {colorize("exec", GREEN)} Submit inline code string to live cluster
     {colorize("batch", GREEN)} Evaluate up to 50 test cases concurrently (Apex fanout)
     {colorize("complexity", GREEN)} Deterministic hardware instruction counting & Big-O analyzer
@@ -57,7 +57,7 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
     {colorize("fileio", GREEN)} Filesystem sandbox grading with input and output files
     {colorize("special-judge", GREEN)} Custom validator / test checker evaluation
     {colorize("account", GREEN)} Inspect tenant credits, tier, and rate limit status
-    {colorize("languages", GREEN)} List all 15+ supported compilers, versions, and language IDs
+    {colorize("languages", GREEN)} List all 29 supported compilers, versions, and language IDs
     {colorize("status", GREEN)} Comprehensive health check across edge proxy, gateway, and brain
     {colorize("gateway", GREEN)} Tier 2: SaaS Gateway, tenant governance & credit top-ups
     {colorize("brain", GREEN)} Tier 3: Compiler Microkernel & Worker Fleet status
@@ -94,7 +94,7 @@ COMMAND_MANS = {
 {colorize("DESCRIPTION", BOLD)}
     Compiles and executes a local source code file on Eschaton's bare-metal
     worker cluster. Automatically detects language from file extension (.cpp, .rs,
-    .py, .go, .java, .js, .ts, .zig, .sql). Evaluates output against expected stdout.
+    .py, .go, .java, .js, .ts, .swift, .sql). Evaluates output against expected stdout.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("FILE", BOLD)}

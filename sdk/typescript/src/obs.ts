@@ -179,7 +179,16 @@ export function emitDebugEvent(debugHook: DebugHook | undefined, event: DebugEve
       const redacted: Record<string, string> = {};
       for (const [k, v] of Object.entries(out.headers)) {
         const lower = k.toLowerCase();
-        redacted[k] = (lower === "authorization" || lower === "x-api-key" || lower === "x-admin-secret" || lower === "x-auth-token")
+        redacted[k] = (
+          lower === "authorization" ||
+          lower === "x-api-key" ||
+          lower === "x-admin-secret" ||
+          lower === "x-admin-key" ||
+          lower === "x-auth-token" ||
+          lower === "cookie" ||
+          lower === "set-cookie" ||
+          lower === "proxy-authorization"
+        )
           ? "[REDACTED]"
           : v;
       }

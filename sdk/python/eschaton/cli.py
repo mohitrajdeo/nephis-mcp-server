@@ -649,6 +649,7 @@ LANG_MAP = {
     'c++23': 222,
     'c': 201,
     'c17': 201,
+    'c23': 221,
     'python': 204,
     'py': 204,
     'python3': 204,
@@ -661,16 +662,27 @@ LANG_MAP = {
     'js': 63,
     'javascript': 63,
     'node': 63,
+    'nodejs': 63,
     'ts': 74,
     'typescript': 74,
     'sql': 213,
-    'zig': 224,
+    'php': 211,
     'kotlin': 214,
     'kt': 214,
     'csharp': 208,
     'cs': 208,
+    'c#': 208,
     'bash': 212,
-    'ruby': 216
+    'sh': 212,
+    'shell': 212,
+    'ruby': 216,
+    'rb': 216,
+    'dart': 217,
+    'scala': 218,
+    'elixir': 219,
+    'ex': 219,
+    'r': 220,
+    'swift': 223,
 }
 
 EXT_MAP = {
@@ -688,13 +700,20 @@ EXT_MAP = {
     '.js': 63,
     '.ts': 74,
     '.sql': 213,
-    '.zig': 224,
+    '.php': 211,
     '.kt': 214,
     '.sh': 212,
-    '.rb': 216
+    '.bash': 212,
+    '.rb': 216,
+    '.dart': 217,
+    '.scala': 218,
+    '.ex': 219,
+    '.exs': 219,
+    '.r': 220,
+    '.swift': 223,
 }
 
-def execute_code_payload(lang_id, code, stdin_input="", expected="", suite="Void", key=None, as_json=False):
+def execute_code_payload(lang_id, code, stdin_input="", expected=None, suite="Apex", key=None, as_json=False):
     api_key = require_api_key(key)
     if not api_key:
         return
@@ -702,26 +721,30 @@ def execute_code_payload(lang_id, code, stdin_input="", expected="", suite="Void
         "id": 1,
         "stdin": stdin_input or ""
     }
-    if expected:
+    if expected is not None and expected != "":
         tc["expected_output"] = expected
 
     payload = {
         "language_id": lang_id,
-        "suite": suite or "Void",
+        "suite": suite or "Apex",
         "source_code": code,
         "test_cases": [tc]
     }
 
     start = time.time()
     try:
+        import uuid
+        req_id = f"eschaton-cli-{uuid.uuid4().hex[:12]}"
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
             "X-API-Key": api_key,
-            "User-Agent": "Eschaton-CLI/2.0"
+            "X-Request-ID": req_id,
+            "Idempotency-Key": str(uuid.uuid4()),
+            "User-Agent": "Eschaton-CLI/2.1"
         }
 
-        resp = http_post(f"{GATEWAY_URL}/v1/execute", json_data=payload, headers=headers, timeout=20)
+        resp = http_post(f"{GATEWAY_URL}/v1/execute", json_data=payload, headers=headers, timeout=60)
         roundtrip_ms = round((time.time() - start) * 1000, 2)
         
         if resp.status_code == 200:
@@ -785,7 +808,7 @@ def cmd_exec(args):
     if user_suite and user_suite.upper() != "AUTO":
         suite = user_suite
     else:
-        suite = "Void" if lang_id in CORE_VOID_LANG_IDS else "Apex"
+        suite = "Apex"
 
     print_header(f"Executing {lang.upper()} (Suite: {suite}) against {GATEWAY_URL}")
     execute_code_payload(lang_id, code, stdin_input, expected, suite, key, getattr(args, 'json', False))
@@ -834,7 +857,7 @@ def cmd_run(args):
     if user_suite and user_suite.upper() != "AUTO":
         suite = user_suite
     else:
-        suite = "Void" if lang_id in CORE_VOID_LANG_IDS else "Apex"
+        suite = "Apex"
 
     key = getattr(args, 'key', '') or DEFAULT_API_KEY
 
@@ -955,7 +978,12 @@ def cmd_preflight(args):
         with open(args.file, "r", encoding="utf-8") as source_file:
             source_code = source_file.read()
         key = getattr(args, "key", "") or DEFAULT_API_KEY
-        headers = {"Content-Type": "application/json", "User-Agent": "Eschaton-CLI/2.1"}
+        import uuid
+        headers = {
+            "Content-Type": "application/json",
+            "X-Request-ID": f"eschaton-cli-{uuid.uuid4().hex[:12]}",
+            "User-Agent": "Eschaton-CLI/2.1",
+        }
         if key:
             headers["X-API-Key"] = key
             headers["Authorization"] = f"Bearer {key}"
@@ -1027,17 +1055,20 @@ def dispatch_suite_payload(payload, key=None, as_json=False, title="Executing"):
         return
     start = time.time()
     try:
+        import uuid
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
             "X-API-Key": api_key,
+            "X-Request-ID": f"eschaton-cli-{uuid.uuid4().hex[:12]}",
+            "Idempotency-Key": str(uuid.uuid4()),
             "User-Agent": "Eschaton-CLI/2.1"
         }
 
         # Never replay on a second origin after an ambiguous response: the first
         # service may already have run the code and charged for the execution.
         url = f"{GATEWAY_URL}/v1/execute"
-        resp = http_post(url, json_data=payload, headers=headers, timeout=30)
+        resp = http_post(url, json_data=payload, headers=headers, timeout=120)
 
         roundtrip_ms = round((time.time() - start) * 1000, 2)
         if resp.status_code == 200:
@@ -1096,7 +1127,7 @@ def resolve_code_and_lang(args):
             code = f.read()
     elif hasattr(args, "code") and args.code:
         code = args.code
-        lang_id = LANG_MAP.get(getattr(args, "lang", "python").lower(), 204)
+        lang_id = LANG_MAP.get((getattr(args, "lang", None) or "python").lower(), 204)
     else:
         print_error("Must specify a code file or --code string")
         sys.exit(1)
@@ -1132,8 +1163,12 @@ def cmd_batch(args):
 
 def cmd_complexity(args):
     code, lang_id = resolve_code_and_lang(args)
-    if lang_id not in (50, 54, 201, 202, 221, 222):
-        print_error("Complexity suite (Valgrind lackey) is supported for C and C++ (IDs 50, 54, 201, 202).")
+    if lang_id in (50, 221):
+        lang_id = 201
+    elif lang_id in (54, 222):
+        lang_id = 202
+    if lang_id not in (201, 202):
+        print_error("Complexity suite (Valgrind lackey) is only supported for C (201) and C++ (202).")
         sys.exit(1)
 
     inp = getattr(args, "input", "100") or "100"
@@ -1147,6 +1182,13 @@ def cmd_complexity(args):
 
 def cmd_sanitize(args):
     code, lang_id = resolve_code_and_lang(args)
+    if lang_id in (50, 221):
+        lang_id = 201
+    elif lang_id in (54, 222):
+        lang_id = 202
+    if lang_id not in (201, 202):
+        print_error("Sanitizer suite (ASan + UBSan) is only supported for C (201) and C++ (202).")
+        sys.exit(1)
     inp = getattr(args, "input", "") or ""
     payload = {
         "language_id": lang_id,
@@ -1164,20 +1206,20 @@ def cmd_dbms(args):
             schema_sql = f.read()
 
     database = getattr(args, "database", "sqlite") or "sqlite"
-    expected = getattr(args, "expected", "") or ""
+    expected = getattr(args, "expected", None)
+    tc = {
+        "id": 1,
+        "schema_sql": schema_sql,
+        "stdin": getattr(args, "input", "") or "",
+    }
+    if expected is not None and expected != "":
+        tc["expected_output"] = expected
     payload = {
         "language_id": lang_id,
         "suite": "DBMS",
         "database": database,
         "source_code": code,
-        "test_cases": [
-            {
-                "id": 1,
-                "schema_sql": schema_sql,
-                "stdin": getattr(args, "input", "") or "",
-                "expected_output": expected
-            }
-        ]
+        "test_cases": [tc]
     }
     dispatch_suite_payload(payload, key=getattr(args, "key", None), as_json=getattr(args, "json", False), title=f"DBMS SQL Evaluation ({database.upper()})")
 
@@ -1186,20 +1228,20 @@ def cmd_fileio(args):
     in_file = getattr(args, "input_name", "input.txt")
     in_content = getattr(args, "input_content", "DATA")
     out_file = getattr(args, "output_name", "output.txt")
-    expected = getattr(args, "expected", "")
+    expected = getattr(args, "expected", None)
+    tc = {
+        "id": 1,
+        "files": {in_file: in_content},
+        "output_file": out_file,
+    }
+    if expected is not None and expected != "":
+        tc["expected_output"] = expected
 
     payload = {
         "language_id": lang_id,
         "suite": "FileIO",
         "source_code": code,
-        "test_cases": [
-            {
-                "id": 1,
-                "files": {in_file: in_content},
-                "output_file": out_file,
-                "expected_output": expected
-            }
-        ]
+        "test_cases": [tc]
     }
     dispatch_suite_payload(payload, key=getattr(args, "key", None), as_json=getattr(args, "json", False), title="FileIO Filesystem Sandbox Grading")
 
@@ -1215,7 +1257,7 @@ def cmd_special_judge(args):
         print_error("Must specify --checker or --checker-file")
         sys.exit(1)
 
-    checker_lang_id = LANG_MAP.get(getattr(args, "checker_lang", "cpp").lower(), 202)
+    checker_lang_id = LANG_MAP.get((getattr(args, "checker_lang", None) or "cpp").lower(), 202)
     payload = {
         "language_id": lang_id,
         "suite": "SpecialJudge",

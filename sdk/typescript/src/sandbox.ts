@@ -37,7 +37,7 @@ export class Sandbox {
   public id: string;
   /** Organization or tenant ID associated with this sandbox */
   public tenantId: string;
-  /** Underlying virtualization runtime ('microvm', 'silicon', 'node', 'python') */
+  /** Underlying execution runtime ('sandbox', 'silicon', 'node', 'python') */
   public runtime: string;
   /** Current lifecycle state of the sandbox ('running', 'sleeping', 'frozen', 'stopped') */
   public state: SandboxState;
@@ -239,8 +239,15 @@ export class Sandbox {
    */
   async refresh(): Promise<Sandbox> {
     const meta = await this.client.request<SandboxMetadata>("GET", `/v1/sandboxes/${encodeURIComponent(this.id)}`);
-    this.state = meta.state;
-    this.lastActiveAt = meta.last_active_at;
+    this.tenantId = meta.tenant_id || (meta as any).tenant || this.tenantId;
+    this.runtime = meta.runtime || this.runtime;
+    this.state = meta.state || (meta as any).status || this.state || "unknown";
+    this.hasDb = meta.has_db ?? this.hasDb;
+    this.dbPort = meta.db_port;
+    this.dbUrl = meta.db_url;
+    this.bootDurationMs = Number(meta.boot_duration_ms ?? (meta as any).boot_time_ms ?? this.bootDurationMs ?? 0);
+    this.createdAt = meta.created_at || this.createdAt;
+    this.lastActiveAt = meta.last_active_at || this.lastActiveAt;
     return this;
   }
 
@@ -252,7 +259,7 @@ export class Sandbox {
   }
 
   /**
-   * Expose a guest TCP port via Layer 4 TCP port forwarding (antinat).
+   * Expose a guest TCP port via Layer 4 TCP port forwarding.
    *
    * @param guestPort - Guest port inside the sandbox (e.g. 5432, 8080, 50051)
    * @param protocol - Transport protocol (default: 'tcp')

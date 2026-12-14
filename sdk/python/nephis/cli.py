@@ -720,16 +720,12 @@ def cmd_race(args):
 
 
 def cmd_rewind(args):
-    client = get_client()
-    try:
-        print(f"[*] Rewinding database from PostgreSQL WAL LSN '{args.lsn}'...")
-        res = client.rewind_database(target_lsn=args.lsn, tenant_id=args.tenant)
-        print(f"[+] Point-in-time recovery completed in !")
-        print(f"    - Branch ID:   {res.get('branch_id')}")
-        print(f"    - Database URL: {res.get('db_url')}")
-    except Exception as e:
-        print(f"[!] Database rewind failed: {e}", file=sys.stderr)
-        sys.exit(1)
+    print(
+        "[!] Point-in-time recovery (PITR) / WAL rewind is dropped and no longer supported. "
+        "Use Mnemon CoW branches or snapshots instead.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 # ----------------------------------------------------
@@ -967,8 +963,7 @@ PRODUCT_SUITES = {
         "commands": [
             ("sql", "Run SQL queries against an isolated database branch"),
             ("rewind", "Fork an isolated database branch from historical WAL LSN ( CoW)"),
-            ("pitr", "Point-in-Time Recovery and WAL timeline rewind"),
-            ("cdc", "Zero-JVM Postgres WAL-to-Parquet columnar change-data capture (Walquet)"),
+                 ("cdc", "Zero-JVM Postgres WAL-to-Parquet columnar change-data capture (Walquet)"),
             ("pool", "eBPF client-side database connection pooler (Sockpool)"),
             ("bastion", "Zero-trust ephemeral DB bastion gateway and token mint"),
         ],
@@ -1324,7 +1319,7 @@ def main():
 
     # 1. ananke up
     p_up = subparsers.add_parser("up", help="Boot an isolated sandbox")
-    p_up.add_argument("--runtime", choices=["silicon", "microvm"], default="silicon", help="Execution runtime")
+    p_up.add_argument("--runtime", choices=["silicon"], default="silicon", help="Execution runtime")
     p_up.add_argument("--with-db", action="store_true", help="Bundle an ephemeral PostgreSQL 16 + pgvector instance")
     p_up.add_argument("--memory-mb", type=int, default=512, help="Memory ceiling in MB")
     p_up.add_argument("--memory", type=int, default=None, help="Alias for --memory-mb")
