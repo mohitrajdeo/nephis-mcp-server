@@ -256,7 +256,7 @@ def generate_nephis_toml(config: Dict[str, Any], output_path: str = "nephis.toml
     lines = [
         "# ==============================================================================",
         "# NEPHIS & THANATON DECLARATIVE SPECIFICATION (nephis.toml)",
-        "# KVM MicroVMs & Zero-Copy PostgreSQL Branching",
+        "# Copy-deployment sandboxes & PostgreSQL branching (design-partner preview)",
         "# ==============================================================================",
         "",
         "[project]",

@@ -49,14 +49,14 @@ class FinOpsManager:
             "stderr": ""
         }
 
-    def prune(self, regions: str = "us-east-1", confirm: bool = False) -> Dict[str, Any]:
+    def prune(self, regions: str = "us-east-1", confirm: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
         """Prune unattached, unprotected zombie resources across specified regions."""
         self._authority.assert_feature("finops")
         bin_path = self._get_bin_path()
         cmd = [bin_path, "prune", "--regions", regions]
         if confirm:
             cmd.append("--confirm-prune-i-know-what-i-am-doing")
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return {
             "exit_code": res.returncode,
             "stdout": res.stdout.strip(),

@@ -104,10 +104,10 @@ class ResearchManager:
 
 class NephisClient(ThanatonClient):
     """Nephis client for ephemeral execution, with multi-dock support and alias bridges."""
-    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0, admin_secret: Optional[str] = None):
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0, admin_secret: Optional[str] = None, request_id: Optional[str] = None, debug_hook: Optional[Any] = None):
         resolved_base_url = resolve_base_url(base_url)
         resolved_api_key = resolve_api_key(api_key, base_url=resolved_base_url)
-        super().__init__(base_url=resolved_base_url, api_key=resolved_api_key, timeout=timeout, admin_secret=admin_secret)
+        super().__init__(base_url=resolved_base_url, api_key=resolved_api_key, timeout=timeout, admin_secret=admin_secret, request_id=request_id, debug_hook=debug_hook)
         self.admin = AdminManager(self)
         self.specbox = SpecBoxManager(self)
         self.ozz = OZZManager(self)

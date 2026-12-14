@@ -1,14 +1,153 @@
 #!/usr/bin/env python3
-"""Mnemon CLI Launcher"""
+"""Mnemon CLI Launcher
+
+Adds --isolation-mode (logical|process) to `mnemon branch`, routes `mnemon man`
+to the local manual-page provider, and delegates all other commands to the SDK
+CLI (`sdk/python/mnemon/cli.py`).
+"""
+import re
 import sys
 from pathlib import Path
 
 current_dir = Path(__file__).resolve().parent
-sdk_python_dir = current_dir.parent / "python"
-if str(sdk_python_dir) not in sys.path:
-    sys.path.insert(0, str(sdk_python_dir))
+if str(current_dir) not in sys.path:
+    sys.path.insert(0, str(current_dir))
+for _candidate in (current_dir.parent / "sdk" / "python", current_dir.parent / "python"):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
 
-from mnemon.cli import main
+from _cli_util import extract_global_flags
+
+VALID_ISOLATION_MODES = ("logical", "process")
+_BRANCH_PATH_RE = re.compile(r"^(/v1/tenants/branch|/v1/projects/[^/]+/branches)$")
+_pending_isolation = {"mode": None}
+_mnemon_cli = None
+_original_request = None
+
+
+def _load_sdk_cli():
+    global _mnemon_cli, _original_request
+    if _mnemon_cli is None:
+        try:
+            import mnemon.cli as sdk_cli
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Nephis Python SDK (`mnemon.cli`) is not installed. "
+                "Install sdk/python or run `mnemon man` to view the manual."
+            ) from exc
+        _mnemon_cli = sdk_cli
+        _original_request = sdk_cli.request
+    return _mnemon_cli
+
+
+def extract_isolation_mode(argv):
+    """Remove --isolation-mode from argv and return (remaining_argv, mode).
+
+    Accepts 'logical' (default; all tiers) or 'process' (paid tiers; 402/403 on
+    free tier). Legacy alias 'database' is normalized to 'logical'.
+    """
+    remaining = []
+    mode = None
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--isolation-mode":
+            if index + 1 >= len(argv):
+                raise ValueError(
+                    "--isolation-mode requires a value (logical or process)"
+                )
+            mode = argv[index + 1]
+            index += 2
+            continue
+        if arg.startswith("--isolation-mode="):
+            mode = arg.split("=", 1)[1]
+            index += 1
+            continue
+        remaining.append(arg)
+        index += 1
+    if mode is not None:
+        mode = mode.strip().lower()
+        if mode == "database":
+            mode = "logical"
+        if mode not in VALID_ISOLATION_MODES:
+            raise ValueError(
+                f"invalid --isolation-mode {mode!r}; expected logical or process"
+            )
+    return remaining, mode
+
+
+def _is_branch_create_path(path):
+    clean = str(path or "").split("?", 1)[0].rstrip("/")
+    return bool(_BRANCH_PATH_RE.match(clean))
+
+
+def _request_with_isolation(method, path, body=None, *args, **kwargs):
+    mode = _pending_isolation["mode"]
+    if (
+        mode
+        and method.upper() == "POST"
+        and _is_branch_create_path(path)
+        and isinstance(body, dict)
+    ):
+        body = dict(body, isolation_mode=mode)
+    req_fn = _original_request
+    if req_fn is None:
+        req_fn = _load_sdk_cli().request
+    return req_fn(method, path, body, *args, **kwargs)
+
+
+def _sdk_supports_isolation_mode(sdk_cli):
+    """True when the imported SDK CLI already defines --isolation-mode."""
+    import inspect
+
+    try:
+        return "--isolation-mode" in inspect.getsource(sdk_cli)
+    except (OSError, TypeError):
+        return False
+
+
+def main_with_isolation(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    argv, _flags = extract_global_flags(argv, keep_json=True)
+    if argv and argv[0] == "man":
+        from mnemon_man import print_man_page
+
+        cmd = argv[1] if len(argv) > 1 else None
+        print_man_page(cmd)
+        return
+
+    try:
+        sdk_cli = _load_sdk_cli()
+    except RuntimeError as exc:
+        print(f"mnemon: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if _sdk_supports_isolation_mode(sdk_cli):
+        saved_argv = sys.argv
+        sys.argv = [saved_argv[0]] + argv
+        try:
+            sdk_cli.main()
+        finally:
+            sys.argv = saved_argv
+        return
+
+    try:
+        remaining, mode = extract_isolation_mode(argv)
+    except ValueError as exc:
+        print(f"mnemon: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+    _pending_isolation["mode"] = mode
+    saved_argv = sys.argv
+    sys.argv = [saved_argv[0]] + remaining
+    sdk_cli.request = _request_with_isolation
+    try:
+        sdk_cli.main()
+    finally:
+        sdk_cli.request = _original_request
+        sys.argv = saved_argv
+
 
 if __name__ == "__main__":
-    main()
+    main_with_isolation()

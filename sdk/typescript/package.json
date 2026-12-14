@@ -1,7 +1,7 @@
 {
   "name": "nephis",
-  "version": "1.1.1",
-  "description": "TypeScript SDK for the verified NEPHIS launch surface: Eschaton execution, sandbox/project queries, telemetry and selected Mnemon engines. Unverified methods fail closed.",
+  "version": "1.1.2",
+  "description": "TypeScript SDK for ephemeral Nephis execution (Nephis Execute) and hosted copies (Nephis Preview): Eschaton execution, sandbox/project queries, telemetry and selected Mnemon engines. Code in, execute, done; copies/branches on demand, released after use. Unverified methods fail closed.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
@@ -16,7 +16,7 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "test": "npm run build && node tests/run-with-ca.mjs tests/client.test.ts",
+    "test": "npm run build && node tests/run-with-ca.mjs tests/client.test.ts tests/branch_lab.test.ts",
     "test:phase2": "npm run build && node tests/run-with-ca.mjs tests/phase2.test.ts"
   },
   "files": [
@@ -25,7 +25,6 @@
   ],
   "keywords": [
     "nephis",
-    "microvm",
     "sandbox",
     "ai-agents",
     "code-interpreter",

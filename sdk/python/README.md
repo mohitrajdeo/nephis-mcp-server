@@ -1,6 +1,6 @@
 # Nephis Python SDKs
 
-This directory contains separate Python clients for Eschaton execution, Thanaton project/sandbox APIs, Mnemon database projects, and the unified Nephis package. The APIs are not interchangeable; use the product-specific client and constructor shown below.
+This directory contains separate Python clients for Eschaton execution, Thanaton project/sandbox APIs, Mnemon database projects, and the unified Nephis package. The APIs are not interchangeable; use the product-specific client and constructor shown below. Execution is ephemeral — code in, execute, done — with copies/branches created on demand from a base/parent and released after use (Nephis Execute for ephemeral runs; Nephis Preview for hosted copies); trial and paid keys have the same features, only credit balance and limits differ.
 
 ## Install and configure
 
@@ -48,7 +48,8 @@ The exported class is `NephisClient` (also exported as `Client`). Its constructo
 ## Launch capability list
 
 The release surface is an allowlist, not every method in the source. The
-canonical boundary is the 29-tool MCP allowlist in `docs/platform/LAUNCH_TOOL_LIST.md`.
+canonical boundary is the 95-tool MCP allowlist (enabled tools; unverified
+capabilities are gated fail-closed) in `docs/platform/LAUNCH_TOOL_LIST.md`.
 Representative verified methods:
 
 - `eschaton.EschatonClient`: `execute`, `execute_suite`, `preflight_check`,
@@ -57,8 +58,9 @@ Representative verified methods:
 - `thanaton.Client`: `whoami`, `get_wallet`, `list_invoices`, `list_projects`,
   `list_deployments`, `get_logs`, `deployment_status`, `inspect_environments`,
   and the verified fleet/project telemetry methods. Sandbox `create`/`exec`
-  proves a project/sandbox record and a real command, not a Firecracker VM by
-  itself.
+  proves a project/sandbox record and a real command; by itself it does not
+  prove a production sandbox — Thanaton is a single-process copy-deployment
+  design-partner preview, not a purchasable microVM plan.
 - `mnemon.MnemonClient`: `create_database`, `query`, `mongo_query`,
   `redis_command`, `sqlite_query`, `vector_search`, `vector_upsert`,
   `list_extensions`, `reconcile_schema`, `create_snapshot`, `list_snapshots`.
@@ -79,8 +81,8 @@ and [release gating evidence](../../docs/platform/RELEASE_GATING_2026-11-29.md).
 ## Source installation
 
 ```bash
-git clone https://github.com/mohitrajdeo/testing-judge0-vm.git
-cd testing-judge0-vm/sdk/python
+git clone https://github.com/mohitrajdeo/nephis-mcp-server.git
+cd nephis-mcp-server/sdk/python
 pip install -e .
 ```
 

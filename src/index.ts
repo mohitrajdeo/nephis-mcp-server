@@ -12,32 +12,50 @@ import {
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import * as crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execSync } from "node:child_process";
-import { checkTenantScope } from "./tenant-scope.js";
+import { checkTenantScope, validateTenantIdentifier } from "./tenant-scope.js";
+import {
+  buildMongoShellQuery,
+  buildRlsPolicySql,
+  extractResponseWarnings,
+  getHeaderCaseInsensitive,
+  hasIdempotencyHeader,
+  isGatewayPostRetrySafe,
+  MAX_API_RESPONSE_BYTES,
+  MAX_ERROR_BODY_BYTES,
+  MAX_PROBE_RESPONSE_BYTES,
+  readResponseTextBounded,
+  sanitizeOutboundHeaders,
+  validateBaseUrl,
+  validateBoundedInteger,
+  validateHttpUrl,
+  validateIdempotencyKey,
+  validateProjectIdentifier,
+  validateQdrantPath,
+  validateRequestId,
+  validateRlsExpression,
+} from "./security-guards.js";
 
 const CANONICAL_BASE_URL = "https://nephis.theeducode.com";
-const MCP_SERVER_VERSION = "1.1.1";
+const MCP_SERVER_VERSION = "1.1.3";
 const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/${MCP_SERVER_VERSION}`;
 
 function resolveGatewayUrl(): string {
-  const envUrl = process.env.NEPHIS_BASE_URL || process.env.NEPHIS_API_URL || process.env.CIEL_BASE_URL;
-  if (envUrl && envUrl.trim() && !envUrl.includes("127.0.0.1:8080")) {
-    return envUrl.trim().replace(/\/$/, "");
-  }
-  return CANONICAL_BASE_URL;
+  const envUrl =
+    process.env.NEPHIS_GATEWAY_URL ||
+    process.env.NEPHIS_BASE_URL ||
+    process.env.NEPHIS_API_URL ||
+    process.env.CIEL_BASE_URL;
+  return validateBaseUrl(envUrl, CANONICAL_BASE_URL, "127.0.0.1:8080");
 }
 
 const NEPHIS_GATEWAY_URL = resolveGatewayUrl();
 const NEPHIS_BASE_URL = NEPHIS_GATEWAY_URL;
-const THANATON_API_URL = (process.env.THANATON_API_URL && !process.env.THANATON_API_URL.includes("127.0.0.1:8080"))
-  ? process.env.THANATON_API_URL.trim().replace(/\/$/, "")
-  : NEPHIS_GATEWAY_URL;
-const ESCHATON_API_URL = (process.env.ESCHATON_API_URL && !process.env.ESCHATON_API_URL.includes("127.0.0.1:8080"))
-  ? process.env.ESCHATON_API_URL.trim().replace(/\/$/, "")
-  : NEPHIS_GATEWAY_URL;
+const THANATON_API_URL = validateBaseUrl(process.env.THANATON_API_URL, NEPHIS_GATEWAY_URL, "127.0.0.1:8080");
+const ESCHATON_API_URL = validateBaseUrl(process.env.ESCHATON_API_URL, NEPHIS_GATEWAY_URL, "127.0.0.1:8080");
 
 // Guard: Route console.log to stderr to ensure MCP JSON-RPC messages on stdout are never corrupted
 console.log = (...args: any[]) => {
@@ -65,9 +83,14 @@ function saveCredentials(data: any): void {
     fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });
   }
   const credPath = path.join(credDir, "credentials.json");
-  const tempPath = path.join(credDir, "credentials.tmp");
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tempPath, credPath);
+  const tempPath = path.join(credDir, `credentials.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tempPath, credPath);
+  } catch (err) {
+    try { fs.unlinkSync(tempPath); } catch {}
+    throw err;
+  }
   try {
     fs.chmodSync(credPath, 0o600);
     fs.chmodSync(credDir, 0o700);
@@ -121,49 +144,106 @@ interface SessionSandbox {
   createdAt: string;
 }
 
+const MAX_LOCAL_SANDBOXES = 500;
 const localSandboxes = new Map<string, SessionSandbox>();
 
-interface LocalBranchTable {
-  columns: string[];
-  rows: Record<string, any>[];
+function trackLocalSandbox(sandbox: SessionSandbox): void {
+  if (!sandbox.id) return;
+  if (localSandboxes.size >= MAX_LOCAL_SANDBOXES && !localSandboxes.has(sandbox.id)) {
+    const oldestKey = localSandboxes.keys().next().value;
+    if (oldestKey !== undefined) {
+      localSandboxes.delete(oldestKey);
+    }
+  }
+  localSandboxes.set(sandbox.id, sandbox);
 }
-
-interface LocalBranch {
-  tenant_id: string;
-  branch_id: string;
-  parent_branch: string;
-  port: number;
-  created_at: string;
-  current_lsn: string;
-  delta_storage_bytes: number;
-  tables: Map<string, LocalBranchTable>;
-}
-
-const localBranches = new Map<string, LocalBranch>();
 
 function isHttpApiError(err: any): boolean {
-  // Never turn failed product API calls into fabricated successful results.
-  return Boolean(err);
+  // Let McpApiError bubble to the top-level structured JSON error envelope
+  // (status_code, request_id, service, error_code, raw_body, remediation).
+  return Boolean(err) && !(err instanceof McpApiError);
 }
 
-function remediationForStatus(status: number): string {
-  if (status === 401 || status === 403) {
-    return "Check NEPHIS_API_KEY (or ~/.nephis/credentials.json) and verify tenant permissions via nephis_account or nephisctl whoami.";
+function normalizeIsolationMode(raw: unknown): { value?: "logical" | "process"; error?: string } {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { value: "logical" };
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === "logical" || normalized === "database") {
+    return { value: "logical" };
+  }
+  if (normalized === "process") {
+    return { value: "process" };
+  }
+  return {
+    error: `Error: invalid 'isolation_mode' '${String(raw)}'. Allowed values: 'logical' (default, all tiers) or 'process' (paid tiers only).`,
+  };
+}
+
+function validateExecutionMode(raw: unknown): { value?: "sandbox"; error?: string } {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { value: "sandbox" };
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === "sandbox") {
+    return { value: "sandbox" };
+  }
+  if (normalized === "vm" || normalized === "microvm") {
+    return {
+      error: `Error: execution_mode '${String(raw)}' is deprecated and dropped (400). Use execution_mode: 'sandbox'.`,
+    };
+  }
+  return {
+    error: `Error: invalid 'execution_mode' '${String(raw)}'. Only 'sandbox' is supported.`,
+  };
+}
+
+function remediationForStatus(status: number, rawBody?: string): string {
+  const bodyLower = (rawBody || "").toLowerCase();
+  if (status === 400) {
+    if (bodyLower.includes("vm") || bodyLower.includes("microvm") || bodyLower.includes("execution_mode")) {
+      return "Legacy MicroVM ('vm'/'microvm') execution_mode is dropped. Retry with execution_mode: 'sandbox'.";
+    }
+    if (bodyLower.includes("isolation_mode")) {
+      return "Invalid isolation_mode. Use 'logical' (default, all tiers) or 'process' (paid tiers only).";
+    }
+    return "Validation error (400). Verify required arguments, enum values (isolation_mode: 'logical'|'process', execution_mode: 'sandbox'), and payload syntax.";
+  }
+  if (status === 401) {
+    return "Unauthorized (401). Check NEPHIS_API_KEY (or ~/.nephis/credentials.json) and verify identity via nephis_account or nephisctl whoami.";
   }
   if (status === 402) {
-    return "Credits exhausted or billing limit reached. Inspect balance via nephis_account / nephis_account_usage and top up.";
+    if (bodyLower.includes("process") || bodyLower.includes("isolation") || bodyLower.includes("tier")) {
+      return "Tier upgrade required (402): isolation_mode 'process' requires a paid tier. Retry with isolation_mode: 'logical' or upgrade your plan.";
+    }
+    return "Credits exhausted or paid tier required (402). Inspect balance via nephis_account / nephis_account_usage and top up or switch to isolation_mode: 'logical'.";
   }
-  if (status === 429) {
-    return "Rate limit exceeded. Respect Retry-After before retrying.";
-  }
-  if (status === 503) {
-    return "Service unavailable or upstream degraded. Inspect nephis_readyz or nephis_reliability.";
+  if (status === 403) {
+    if (bodyLower.includes("process") || bodyLower.includes("isolation") || bodyLower.includes("free")) {
+      return "Forbidden (403): isolation_mode 'process' is restricted to paid tiers. Retry with isolation_mode: 'logical' or upgrade your tier.";
+    }
+    if (bodyLower.includes("fork_read") || bodyLower.includes("grade")) {
+      return "Forbidden (403): database_grants scope 'fork_read' allows branching/running only; grading requires 'fork_grade' scope and targeting your own branch (not main).";
+    }
+    return "Forbidden (403). Verify tenant ownership, tier entitlements, grant scope (fork_read vs fork_grade), or NEPHIS_ADMIN_SECRET for fleet tools.";
   }
   if (status === 404) {
-    return "Resource or endpoint not found. Verify IDs and endpoint path.";
+    return "Resource or endpoint not found (404). Verify tenant_id, project_id, branch_id, and endpoint path.";
+  }
+  if (status === 409) {
+    return "Conflict (409). The branch, slug, or resource already exists or is in a conflicting state; choose a unique name or inspect existing resources first.";
+  }
+  if (status === 429) {
+    return "Rate limit exceeded (429). Respect Retry-After header before retrying.";
+  }
+  if (status === 502) {
+    return "Bad gateway (502) from upstream proxy. Capture request_id, inspect nephis_health / nephis_readyz, and retry idempotent calls.";
+  }
+  if (status === 503) {
+    return "Service unavailable or upstream degraded (503). Inspect nephis_readyz or nephis_reliability.";
   }
   if (status >= 500) {
-    return "Upstream server error. Capture request_id and check nephis_reliability / nephis_health.";
+    return "Upstream server error (5xx). Capture request_id and check nephis_reliability / nephis_health.";
   }
   return "Verify request parameters and try again.";
 }
@@ -174,8 +254,12 @@ class McpApiError extends Error {
   service: string;
   retryAfter?: string;
   rawBody: string;
+  rawBodyTruncated?: boolean;
+  rawBodyBytes?: number;
   remediation: string;
   errorCode?: string;
+  durationMs?: number;
+  warnings?: string[];
 
   constructor(opts: {
     message: string;
@@ -184,8 +268,12 @@ class McpApiError extends Error {
     service: string;
     retryAfter?: string;
     rawBody: string;
+    rawBodyTruncated?: boolean;
+    rawBodyBytes?: number;
     remediation?: string;
     errorCode?: string;
+    durationMs?: number;
+    warnings?: string[];
   }) {
     super(opts.message);
     this.name = "McpApiError";
@@ -194,28 +282,90 @@ class McpApiError extends Error {
     this.service = opts.service;
     this.retryAfter = opts.retryAfter || undefined;
     this.rawBody = opts.rawBody;
-    this.remediation = opts.remediation || remediationForStatus(opts.statusCode);
+    this.rawBodyTruncated = opts.rawBodyTruncated;
+    this.rawBodyBytes = opts.rawBodyBytes;
+    this.remediation = opts.remediation || remediationForStatus(opts.statusCode, opts.rawBody);
     this.errorCode = opts.errorCode;
+    this.durationMs = opts.durationMs;
+    this.warnings = opts.warnings && opts.warnings.length > 0 ? opts.warnings : undefined;
   }
 }
 
-async function parseApiResponse(res: Response, serviceName: string): Promise<any> {
-  const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+interface ToolCallTraceContext {
+  toolRequestId: string;
+  startedAt: number;
+  lastRequestId: string;
+  warnings: string[];
+}
+
+const toolTraceStorage = new AsyncLocalStorage<ToolCallTraceContext>();
+
+function generateRequestId(prefix: string = "mcp"): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+function ensureOutboundRequestId(headers: Record<string, string>): string {
+  const existing = getHeaderCaseInsensitive(headers, "X-Request-ID");
+  if (existing) {
+    return existing;
+  }
+  const reqId = generateRequestId("mcp");
+  headers["X-Request-ID"] = reqId;
+  return reqId;
+}
+
+function recordToolTrace(requestId: string, warnings: string[]): void {
+  const store = toolTraceStorage.getStore();
+  if (!store) return;
+  if (requestId) {
+    store.lastRequestId = requestId;
+  }
+  for (const w of warnings) {
+    if (w && !store.warnings.includes(w)) {
+      store.warnings.push(w);
+    }
+  }
+}
+
+async function parseApiResponse(
+  res: Response,
+  serviceName: string,
+  reqCtx?: { requestId?: string; durationMs?: number }
+): Promise<any> {
+  const reqId =
+    res.headers.get("x-request-id") ||
+    res.headers.get("X-Request-ID") ||
+    reqCtx?.requestId ||
+    "";
+  const durationMs = reqCtx?.durationMs;
   const nephisEnv = res.headers.get("x-nephis-env") || res.headers.get("X-Nephis-Env") || "";
   const latencyUs = res.headers.get("x-gateway-latency-us") || res.headers.get("X-Gateway-Latency-Us") || "";
   const retryAfter = res.headers.get("retry-after") || res.headers.get("Retry-After") || "";
-  const journalPending = res.headers.get("x-journal-pending") || res.headers.get("X-Journal-Pending") || "";
-
-  const rawText = await res.text().catch(() => res.statusText || "");
 
   if (!res.ok) {
-    let errorCode: string | undefined;
+    let rawText = "";
+    let rawBodyTruncated = false;
+    let rawBodyBytes = 0;
     try {
-      const parsedErr = JSON.parse(rawText);
-      if (parsedErr && typeof parsedErr === "object") {
-        errorCode = parsedErr.error_code || parsedErr.code;
-      }
-    } catch {}
+      const readRes = await readResponseTextBounded(res, MAX_ERROR_BODY_BYTES);
+      rawText = readRes.text;
+      rawBodyTruncated = readRes.truncated;
+      rawBodyBytes = readRes.totalBytes;
+    } catch (readErr: any) {
+      rawText = `[error body stream failed: ${readErr?.message || String(readErr)}]`;
+    }
+    let errorCode: string | undefined;
+    let parsedErr: any = undefined;
+    if (!rawBodyTruncated) {
+      try {
+        parsedErr = JSON.parse(rawText);
+        if (parsedErr && typeof parsedErr === "object") {
+          errorCode = parsedErr.error_code || parsedErr.code;
+        }
+      } catch {}
+    }
+    const errWarnings = extractResponseWarnings(res.headers, parsedErr);
+    recordToolTrace(reqId, errWarnings);
     const tracePart = reqId ? `, request_id=${reqId}` : "";
     throw new McpApiError({
       message: `${serviceName} API error (${res.status}${tracePart}): ${rawText || res.statusText}`,
@@ -224,34 +374,75 @@ async function parseApiResponse(res: Response, serviceName: string): Promise<any
       service: serviceName,
       retryAfter: retryAfter || undefined,
       rawBody: rawText || res.statusText || "",
+      rawBodyTruncated: rawBodyTruncated || undefined,
+      rawBodyBytes: rawBodyTruncated ? rawBodyBytes : undefined,
       errorCode,
+      durationMs,
+      warnings: errWarnings,
     });
   }
+
+  let rawText: string;
+  try {
+    const readRes = await readResponseTextBounded(res, MAX_API_RESPONSE_BYTES);
+    if (readRes.truncated) {
+      throw new Error(
+        `${serviceName} response exceeded ${MAX_API_RESPONSE_BYTES} byte limit (HTTP ${res.status}${reqId ? `, request_id=${reqId}` : ""}).`
+      );
+    }
+    rawText = readRes.text;
+  } catch (readErr: any) {
+    if (readErr instanceof Error && readErr.message.includes("byte limit")) {
+      throw readErr;
+    }
+    throw new Error(
+      `${serviceName} response stream error (HTTP ${res.status}${reqId ? `, request_id=${reqId}` : ""}): ${readErr?.message || String(readErr)}`
+    );
+  }
+
+  let data: any = undefined;
+  let isJson = false;
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+      isJson = true;
+    } catch {
+      isJson = false;
+    }
+  }
+
+  const warnings = extractResponseWarnings(res.headers, isJson ? data : undefined);
+  recordToolTrace(reqId, warnings);
 
   const traceObj: Record<string, any> = {
     http_status: res.status,
     ...(reqId ? { request_id: reqId } : {}),
+    ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
     ...(nephisEnv ? { env: nephisEnv } : {}),
     ...(latencyUs ? { gateway_latency_us: Number(latencyUs) || latencyUs } : {}),
-    ...(journalPending === "1"
-      ? { _warnings: ["Event journal write pending; command provenance is spooled and not yet persisted."] }
-      : {}),
+    ...(warnings.length > 0 ? { warnings, _warnings: warnings } : {}),
   };
 
   if (!rawText.trim()) {
-    return { ok: true, _trace: traceObj };
+    return {
+      ok: true,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      _trace: traceObj,
+    };
   }
 
-  let data: any;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    return { raw_text: rawText, _trace: traceObj };
+  if (!isJson) {
+    return {
+      raw_text: rawText,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      _trace: traceObj,
+    };
   }
 
   if (data && typeof data === "object" && !Array.isArray(data)) {
     return {
       ...data,
+      ...(warnings.length > 0 && !Array.isArray(data.warnings) ? { warnings } : {}),
       _trace: traceObj,
     };
   }
@@ -270,7 +461,7 @@ async function callGatewayApi(endpoint: string, options: RequestInit = {}): Prom
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": USER_AGENT,
-    ...(options.headers as Record<string, string>),
+    ...sanitizeOutboundHeaders(options.headers as Record<string, string> | undefined),
   };
 
   const apiKey = await getOrResolveApiKey();
@@ -278,23 +469,31 @@ async function callGatewayApi(endpoint: string, options: RequestInit = {}): Prom
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["X-API-Key"] = apiKey;
   }
-  delete headers["X-Tenant-ID"];
-  delete headers["X-User-Tier"];
 
   const methodUpper = (options.method || "GET").toUpperCase();
-  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+  const postRetrySafe = methodUpper === "POST" && isGatewayPostRetrySafe(endpoint);
+  if (postRetrySafe && !hasIdempotencyHeader(headers)) {
     headers["Idempotency-Key"] = crypto.randomUUID();
   }
-  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
+  const canRetry =
+    ["GET", "HEAD", "DELETE"].includes(methodUpper) ||
+    (postRetrySafe && hasIdempotencyHeader(headers));
+
+  const requestId = ensureOutboundRequestId(headers);
+  recordToolTrace(requestId, []);
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    const reqStarted = Date.now();
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(65000),
         ...options,
         headers,
       });
-      return await parseApiResponse(res, "Nephis Gateway");
+      return await parseApiResponse(res, "Nephis Gateway", {
+        requestId,
+        durationMs: Date.now() - reqStarted,
+      });
     } catch (err: any) {
       if (err instanceof McpApiError) {
         throw err;
@@ -321,7 +520,7 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": USER_AGENT,
-    ...(options.headers as Record<string, string>),
+    ...sanitizeOutboundHeaders(options.headers as Record<string, string> | undefined),
   };
 
   const apiKey = await getOrResolveApiKey();
@@ -329,18 +528,20 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["X-API-Key"] = apiKey;
   }
-  delete headers["X-Tenant-ID"];
-  delete headers["X-User-Tier"];
   // One Idempotency-Key per logical POST (generated once, before the retry
   // loop) makes a retried create safe: the gateway replays instead of
   // provisioning a duplicate sandbox/project/branch.
   const methodUpper = (options.method || "GET").toUpperCase();
-  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+  if (methodUpper === "POST" && !hasIdempotencyHeader(headers)) {
     headers["Idempotency-Key"] = crypto.randomUUID();
   }
-  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
+  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || hasIdempotencyHeader(headers);
+
+  const requestId = ensureOutboundRequestId(headers);
+  recordToolTrace(requestId, []);
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    const reqStarted = Date.now();
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(65000),
@@ -348,8 +549,14 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
         headers,
       });
 
-      return await parseApiResponse(res, "Thanaton");
+      return await parseApiResponse(res, "Thanaton", {
+        requestId,
+        durationMs: Date.now() - reqStarted,
+      });
     } catch (err: any) {
+      if (err instanceof McpApiError) {
+        throw err;
+      }
       if (canRetry && attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
@@ -367,12 +574,19 @@ async function callThanatonApi(endpoint: string, options: RequestInit = {}): Pro
   }
 }
 
-const CANONICAL_MNEMON_URL = process.env.MNEMON_API_URL || "https://db.theeducode.com";
-const MNEMON_API_URL = (process.env.MNEMON_API_URL && !process.env.MNEMON_API_URL.includes("127.0.0.1:9090"))
-  ? process.env.MNEMON_API_URL.trim().replace(/\/$/, "")
-  : CANONICAL_MNEMON_URL;
+const CANONICAL_MNEMON_URL = "https://db.theeducode.com";
+const _customGatewayOverride =
+  NEPHIS_GATEWAY_URL !== CANONICAL_BASE_URL ? NEPHIS_GATEWAY_URL : "";
+const MNEMON_API_URL = validateBaseUrl(
+  process.env.MNEMON_API_URL,
+  _customGatewayOverride || CANONICAL_MNEMON_URL,
+  "127.0.0.1:9090"
+);
 
-const MNEMON_DIRECT_URL = process.env.MNEMON_DIRECT_URL || process.env.MNEMON_URL || "https://db.theeducode.com";
+const MNEMON_DIRECT_URL = validateBaseUrl(
+  process.env.MNEMON_DIRECT_URL || process.env.MNEMON_URL,
+  _customGatewayOverride || CANONICAL_MNEMON_URL
+);
 
 async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promise<any> {
   const envMnemon = process.env.MNEMON_DIRECT_URL || process.env.MNEMON_URL;
@@ -383,12 +597,22 @@ async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promi
                         endpoint.startsWith("/v1/tenants/") ||
                         endpoint.startsWith("/v1/admin/") ||
                         endpoint.startsWith("/v1/metrics/");
-  const base = envMnemon ? envMnemon.replace(/\/+$/, "") : (isMultiEngine ? MNEMON_DIRECT_URL : MNEMON_API_URL);
-  const url = `${base}${endpoint}`;
+  const base = envMnemon
+    ? validateBaseUrl(envMnemon, MNEMON_DIRECT_URL)
+    : (isMultiEngine ? MNEMON_DIRECT_URL : MNEMON_API_URL);
+  let routedEndpoint = endpoint;
+  try {
+    const parsedHost = new URL(base).hostname.toLowerCase();
+    const isMnemonHost = parsedHost.startsWith("db.") || parsedHost.startsWith("mnemon.");
+    if (!isMnemonHost && (endpoint === "/v1/projects" || endpoint.startsWith("/v1/projects/"))) {
+      routedEndpoint = `/db/api${endpoint}`;
+    }
+  } catch {}
+  const url = `${base}${routedEndpoint}`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": USER_AGENT,
-    ...(options.headers as Record<string, string>),
+    ...sanitizeOutboundHeaders(options.headers as Record<string, string> | undefined),
   };
 
   const apiKey = await getOrResolveApiKey();
@@ -396,19 +620,27 @@ async function callMnemonApi(endpoint: string, options: RequestInit = {}): Promi
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["X-API-Key"] = apiKey;
   }
-  delete headers["X-Tenant-ID"];
-  delete headers["X-User-Tier"];
   const methodUpper = (options.method || "GET").toUpperCase();
-  if (methodUpper === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+  if (methodUpper === "POST" && !hasIdempotencyHeader(headers)) {
     headers["Idempotency-Key"] = crypto.randomUUID();
   }
-  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || !!headers["Idempotency-Key"];
+  const canRetry = ["GET", "HEAD", "DELETE"].includes(methodUpper) || hasIdempotencyHeader(headers);
+
+  const requestId = ensureOutboundRequestId(headers);
+  recordToolTrace(requestId, []);
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    const reqStarted = Date.now();
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(65000), ...options, headers });
-      return await parseApiResponse(res, "Mnemon");
+      return await parseApiResponse(res, "Mnemon", {
+        requestId,
+        durationMs: Date.now() - reqStarted,
+      });
     } catch (err: any) {
+      if (err instanceof McpApiError) {
+        throw err;
+      }
       if (canRetry && attempt === 0 && (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
@@ -429,24 +661,41 @@ async function callEschatonApi(endpoint: string, options: RequestInit = {}): Pro
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": USER_AGENT,
-    ...(options.headers as Record<string, string>),
+    ...sanitizeOutboundHeaders(options.headers as Record<string, string> | undefined),
   };
 
   const apiKey = await getEschatonApiKey();
   headers["Authorization"] = `Bearer ${apiKey}`;
   headers["X-API-Key"] = apiKey;
-  delete headers["X-Tenant-ID"];
-  delete headers["X-User-Tier"];
-  if (options.method?.toUpperCase() === "POST" && endpoint === "/v1/execute" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
+  const methodUpper = (options.method || "GET").toUpperCase();
+  const eschatonPath = endpoint.split("?")[0];
+  if (
+    methodUpper === "POST" &&
+    (eschatonPath === "/v1/execute" || eschatonPath === "/v1/submissions" || eschatonPath === "/v1/batch") &&
+    !hasIdempotencyHeader(headers)
+  ) {
     headers["Idempotency-Key"] = crypto.randomUUID();
   }
 
+  const requestId = ensureOutboundRequestId(headers);
+  recordToolTrace(requestId, []);
+  const reqStarted = Date.now();
+
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(65000), ...options, headers });
-    return await parseApiResponse(res, "Eschaton");
+    return await parseApiResponse(res, "Eschaton", {
+      requestId,
+      durationMs: Date.now() - reqStarted,
+    });
   } catch (err: any) {
+    if (err instanceof McpApiError) {
+      throw err;
+    }
     if (err.cause?.code === "ECONNREFUSED" || err.message?.includes("fetch failed")) {
       throw new Error(`Cannot reach Nephis gateway at ${ESCHATON_API_URL}. Ensure network connectivity or check service status.`);
+    }
+    if (err.name === "TimeoutError") {
+      throw new Error(`Eschaton API timeout after 65000ms calling ${endpoint} (method ${methodUpper}).`);
     }
     throw err;
   }
@@ -473,6 +722,7 @@ const ENABLED_TOOLS = new Set<string>([
   "nephis_account_usage",
   "nephis_user_quotas",
   "nephis_recent_logs",
+  "nephis_trace_request",
   "nephis_endpoints",
   "nephis_rate_card",
   "nephis_report_client_log",
@@ -657,8 +907,15 @@ const TOOLS: Tool[] = [
       properties: {
         runtime: {
           type: "string",
-          enum: ["microvm", "silicon", "node", "python"],
-          description: "Runtime environment type (default: 'microvm')",
+          enum: ["sandbox", "node", "python", "silicon", "microvm"],
+          default: "sandbox",
+          description: "Runtime environment type (default: 'sandbox'; legacy 'microvm'/'silicon' values execute in sandbox mode)",
+        },
+        execution_mode: {
+          type: "string",
+          enum: ["sandbox"],
+          default: "sandbox",
+          description: "Execution isolation mode: only 'sandbox' is supported (legacy MicroVM 'vm' mode is dropped and rejected with 400)",
         },
         memory_mb: {
           type: "number",
@@ -740,7 +997,7 @@ const TOOLS: Tool[] = [
         name: { type: "string", description: "Project name" },
         slug: { type: "string", description: "Optional custom project slug" },
         runtime: { type: "string", enum: ["nodejs", "python", "go", "rust", "docker"], description: "Application runtime (default: nodejs)" },
-        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution isolation mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card)" },
+        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution isolation mode: 'sandbox' only (legacy MicroVM 'vm' mode is dropped and rejected with 400)" },
         app_port: { type: "number", description: "Internal HTTP listening port (default: 3000)" },
       },
       required: ["name"],
@@ -815,7 +1072,7 @@ const TOOLS: Tool[] = [
         code: { type: "string", description: "Source code of the application entrypoint (e.g. FastAPI, Flask, Express, or Next.js code)" },
         filename: { type: "string", description: "Entrypoint filename (default: app.py for python, server.js for nodejs)" },
         runtime: { type: "string", enum: ["python", "nodejs"], description: "Runtime environment" },
-        execution_mode: { type: "string", enum: ["sandbox", "vm"], description: "Execution mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card)" },
+        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution mode: 'sandbox' only (legacy MicroVM 'vm' mode is dropped and rejected with 400)" },
       },
       required: ["project_slug"],
     },
@@ -1132,7 +1389,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_sqlite_query",
-    description: "Execute embedded SQL on an isolated single-file zero-daemon SQLite branch (FICLONE , 0 MB idle RAM).",
+    description: "Execute embedded SQL on an isolated single-file zero-daemon SQLite branch (FICLONE copy-on-write; idle pricing per live rate card).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1154,15 +1411,16 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_create_branch",
-    description: "Fork an copy-on-write database branch across PostgreSQL, MySQL, MongoDB, Redis, SQLite, or Qdrant without storage duplication.",
+    description: "Fork a copy-on-write database branch across PostgreSQL, MySQL, MariaDB, MongoDB, Redis, SQLite, or Qdrant. Supports tiered isolation_mode ('logical' for all tiers; 'process' for paid tiers only, rejected with 402/403 on free tier).",
     inputSchema: {
       type: "object",
       properties: {
-        tenant_id: { type: "string", description: "Database tenant/cluster identifier" },
+        tenant_id: { type: "string", description: "Database tenant/cluster identifier (sent as parent_tenant for sqlite/redis/mongodb/qdrant)" },
         new_branch: { type: "string", description: "Name for the new branch (e.g. 'feature-migration')" },
-        parent_branch: { type: "string", description: "Parent branch name (default: 'main')" },
-        engine: { type: "string", enum: ["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant"], description: "Storage engine (default: postgres)" },
-        target_lsn: { type: "number", description: "Optional WAL LSN for point-in-time fork" },
+        parent_branch: { type: "string", default: "main", description: "Parent branch name (default: 'main')" },
+        engine: { type: "string", enum: ["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant"], default: "postgres", description: "Storage engine (default: postgres)" },
+        target_lsn: { type: "number", description: "Optional WAL LSN for point-in-time fork (postgres)" },
+        isolation_mode: { type: "string", enum: ["logical", "process"], default: "logical", description: "Isolation mode: 'logical' (default, schema/namespace isolation, all tiers; 'database' aliases to 'logical') or 'process' (physical CoW + dedicated process, paid tiers only; free tier returns 402/403)" },
       },
       required: ["tenant_id", "new_branch"],
     },
@@ -1181,7 +1439,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_reset_branch",
-    description: "Reset an ephemeral database branch back to its parent snapshot in , wiping all test mutations.",
+    description: "Reset an ephemeral database branch back to its parent snapshot, wiping all test mutations.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1559,8 +1817,9 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         project_id: { type: "string", description: "Mnemon project / tenant ID" },
-        branch: { type: "string", description: "Branch name to clone index from" },
+        branch: { type: "string", description: "New branch name for the cloned vector collection/index" },
         index_name: { type: "string", description: "pgvector HNSW index name" },
+        isolation_mode: { type: "string", enum: ["logical", "process"], default: "logical", description: "Isolation mode: 'logical' (default, all tiers) or 'process' (paid tiers only)" },
       },
       required: ["project_id", "branch", "index_name"],
     },
@@ -1995,8 +2254,20 @@ const TOOLS: Tool[] = [
         project_id: { type: "string", description: "Project ID/slug passed as ?project= (required at runtime; pass a project from thanaton_list_projects)" },
         project_slug: { type: "string", description: "Alias for project_id" },
         project: { type: "string", description: "Alias for project_id" },
-        limit: { type: "number", description: "Optional maximum number of log entries to return" },
+        limit: { type: "number", description: "Optional maximum number of log entries to return (1-500)" },
       },
+    },
+  },
+  {
+    name: "nephis_trace_request",
+    description: "Trace a request across gateway and downstream services using GET /v1/admin/observability/trace?request_id=... for debugging. Sends X-Admin-Secret when configured via env or provided.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", description: "Correlation X-Request-ID to trace (allowed characters: A-Z, a-z, 0-9, ., _, :, -; max 128 chars)" },
+        admin_secret: { type: "string", description: "Optional X-Admin-Secret override (falls back to NEPHIS_ADMIN_SECRET / THANATON_ADMIN_SECRET / X_ADMIN_SECRET)" },
+      },
+      required: ["request_id"],
     },
   },
   {
@@ -2079,7 +2350,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_execute_routed",
-    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton sandbox; DBMS work with db_backend=mnemon runs against a real Mnemon database.",
+    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton sandbox (execution_mode: 'sandbox'); DBMS work with db_backend=mnemon runs against a real Mnemon database. For lab grading, database_grants scope 'fork_read' allows clone+run while 'fork_grade' is required for /grade.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2372,7 +2643,7 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        scope: { type: "string", enum: ["*", "logs:stream", "telemetry:stream"], description: "Optional stream scope (default: *)" },
+        scope: { type: "string", enum: ["*", "logs:stream", "telemetry:stream", "cdc:stream"], description: "Optional stream scope (default: *)" },
       },
     },
   },
@@ -2521,13 +2792,52 @@ let authenticatedTenantId: string | undefined;
 // upstream (>5s) still resolves identity whenever it finishes, instead of
 // orphaning the fetch and fail-closing tenant-scoped tools all session.
 let tenantIdentityPromise: Promise<void> | null = null;
+let tenantIdentityFailedAt = 0;
+const TENANT_IDENTITY_RETRY_COOLDOWN_MS = 30_000;
+
+function startTenantIdentityResolution(): Promise<void> {
+  const p = callGatewayApi("/api/v1/auth/whoami")
+    .then((identity: any) => {
+      if (identity?.tenant_id) {
+        authenticatedTenantId = String(identity.tenant_id);
+        tenantIdentityFailedAt = 0;
+      } else {
+        tenantIdentityFailedAt = Date.now();
+        tenantIdentityPromise = null;
+      }
+    })
+    .catch((err: any) => {
+      tenantIdentityFailedAt = Date.now();
+      tenantIdentityPromise = null;
+      console.error(`[Thanaton MCP] Tenant identity resolution failed: ${err.message}`);
+    });
+  tenantIdentityPromise = p;
+  return p;
+}
 
 async function ensureTenantIdentity(): Promise<void> {
-  if (authenticatedTenantId || !tenantIdentityPromise) return;
-  await Promise.race([
-    tenantIdentityPromise,
-    new Promise((resolve) => setTimeout(resolve, 3000)),
-  ]);
+  if (authenticatedTenantId) return;
+  if (!tenantIdentityPromise) {
+    if (tenantIdentityFailedAt && Date.now() - tenantIdentityFailedAt < TENANT_IDENTITY_RETRY_COOLDOWN_MS) {
+      return;
+    }
+    startTenantIdentityResolution();
+  }
+  if (!tenantIdentityPromise) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      tenantIdentityPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 3000);
+        if (typeof (timer as any).unref === "function") {
+          (timer as any).unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 // Initialize MCP Server
@@ -2577,6 +2887,8 @@ async function probeGatewayRaw(
     "Content-Type": "application/json",
     "User-Agent": USER_AGENT,
   };
+  const outboundReqId = ensureOutboundRequestId(headers);
+  recordToolTrace(outboundReqId, []);
   if (options.withAuth !== false) {
     const apiKey = await getOrResolveApiKey();
     if (apiKey) {
@@ -2593,21 +2905,27 @@ async function probeGatewayRaw(
       signal: AbortSignal.timeout(15000),
     });
     const latency_ms = Date.now() - started;
-    const request_id = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
-    const raw_body = await res.text().catch(() => "");
+    const request_id = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || outboundReqId;
+    const probeWarnings = extractResponseWarnings(res.headers);
+    recordToolTrace(request_id, probeWarnings);
+    const readRes = await readResponseTextBounded(res, MAX_PROBE_RESPONSE_BYTES);
+    const raw_body = readRes.text;
     let data: any = null;
-    try {
-      data = raw_body ? JSON.parse(raw_body) : null;
-    } catch {
-      data = null;
+    if (!readRes.truncated) {
+      try {
+        data = raw_body ? JSON.parse(raw_body) : null;
+      } catch {
+        data = null;
+      }
     }
     return {
-      ok: res.ok,
+      ok: res.ok && !readRes.truncated,
       http_status: res.status,
       latency_ms,
       request_id,
       raw_body,
       data,
+      ...(readRes.truncated ? { network_error: `Probe response exceeded ${MAX_PROBE_RESPONSE_BYTES} byte limit` } : {}),
     };
   } catch (err: any) {
     return {
@@ -2889,8 +3207,48 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
+function enrichToolResultWithTrace(result: any, ctx: ToolCallTraceContext): any {
+  if (!result || !Array.isArray(result.content) || result.content.length === 0) {
+    return result;
+  }
+  const durationMs = Date.now() - ctx.startedAt;
+  const requestId = ctx.lastRequestId || ctx.toolRequestId;
+  const first = result.content[0];
+  if (first && first.type === "text" && typeof first.text === "string") {
+    const trimmed = first.text.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (parsed.request_id === undefined) {
+            parsed.request_id = requestId;
+          }
+          if (parsed.duration_ms === undefined) {
+            parsed.duration_ms = durationMs;
+          }
+          if (ctx.warnings.length > 0 && !Array.isArray(parsed.warnings)) {
+            parsed.warnings = [...ctx.warnings];
+          }
+          return {
+            ...result,
+            content: [{ ...first, text: JSON.stringify(parsed, null, 2) }, ...result.content.slice(1)],
+          };
+        }
+      } catch {}
+    }
+  }
+  return result;
+}
+
 // Register call tool handler
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const toolCtx: ToolCallTraceContext = {
+    toolRequestId: generateRequestId("mcp"),
+    startedAt: Date.now(),
+    lastRequestId: "",
+    warnings: [],
+  };
+  return toolTraceStorage.run(toolCtx, async () => {
   const { name: requestedName, arguments: args } = request.params;
   const name = TOOL_ALIASES[requestedName] ?? requestedName;
 
@@ -2906,35 +3264,68 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   const rawArgs = (args || {}) as Record<string, unknown>;
-  const scopedArgs: Record<string, unknown> = {
-    ...rawArgs,
-    tenant_id: rawArgs.tenant_id ?? (name.startsWith("mnemon_") ? rawArgs.project_id : undefined),
-  };
+  const allowCrossTenant = process.env.NEPHIS_ALLOW_CROSS_TENANT === "1";
   // mnemon_create_tenant provisions a brand-new tenant_id, so there is no
-  // pre-existing scope to match; the gateway namespaces it under the caller.
-  if (name !== "mnemon_create_tenant") {
+  // pre-existing scope to match; still validate the identifier syntax so
+  // path-traversal, non-string, and control-character inputs are rejected.
+  if (name === "mnemon_create_tenant") {
+    const idCheck = validateTenantIdentifier(rawArgs.tenant_id, "tenant_id");
+    if (idCheck.error) {
+      return {
+        content: [{ type: "text", text: idCheck.error }],
+        isError: true,
+      };
+    }
+  } else {
     await ensureTenantIdentity();
-  }
-  const scope = name === "mnemon_create_tenant"
-    ? { allowed: true }
-    : checkTenantScope(
-        scopedArgs,
-        authenticatedTenantId,
-        process.env.NEPHIS_ALLOW_CROSS_TENANT === "1"
-      );
-  if (!scope.allowed) {
-    return {
-      content: [{ type: "text", text: scope.reason ?? "Tenant scope check failed." }],
-      isError: true,
+    const scopedArgs: Record<string, unknown> = {
+      ...rawArgs,
+      tenant_id: rawArgs.tenant_id ?? (name.startsWith("mnemon_") ? rawArgs.project_id : undefined),
     };
+    const scope = checkTenantScope(scopedArgs, authenticatedTenantId, allowCrossTenant);
+    if (!scope.allowed) {
+      return {
+        content: [{ type: "text", text: scope.reason ?? "Tenant scope check failed." }],
+        isError: true,
+      };
+    }
+    // If a mnemon_* tool receives BOTH tenant_id and project_id, validate project_id too
+    // so an in-scope tenant_id cannot mask an out-of-scope or traversal project_id.
+    if (
+      name.startsWith("mnemon_") &&
+      rawArgs.tenant_id !== undefined &&
+      rawArgs.project_id !== undefined &&
+      rawArgs.project_id !== rawArgs.tenant_id
+    ) {
+      const projectScope = checkTenantScope(
+        { tenant_id: rawArgs.project_id },
+        authenticatedTenantId,
+        allowCrossTenant
+      );
+      if (!projectScope.allowed) {
+        return {
+          content: [{ type: "text", text: projectScope.reason ?? "Project scope check failed." }],
+          isError: true,
+        };
+      }
+    }
   }
 
-  try {
+  const executeTool = async () => {
     switch (name) {
       case "command_events": {
         const params = new URLSearchParams();
         if (args?.target) params.set("target", String(args.target));
-        if (args?.limit) params.set("limit", String(args.limit));
+        if (args?.limit !== undefined) {
+          const limitNum = Number(args.limit);
+          if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 200) {
+            return {
+              content: [{ type: "text", text: "Error: 'limit' must be an integer between 1 and 200." }],
+              isError: true,
+            };
+          }
+          params.set("limit", String(limitNum));
+        }
         const qs = params.toString();
         const result = await callGatewayApi(qs ? `/v1/events?${qs}` : "/v1/events");
         return {
@@ -2943,7 +3334,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "thanaton_spawn_sandbox": {
-        const runtime = (args?.runtime as string) || "microvm";
+        const execCheck = validateExecutionMode(args?.execution_mode);
+        if (execCheck.error) {
+          return { content: [{ type: "text", text: execCheck.error }], isError: true };
+        }
+        const runtime = (args?.runtime as string) || "sandbox";
         const memoryMb = (args?.memory_mb as number) || 256;
         const withDb = Boolean(args?.with_db);
 
@@ -2952,20 +3347,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             method: "POST",
             body: JSON.stringify({
               runtime,
+              execution_mode: execCheck.value,
               memory_mb: memoryMb,
               with_db: withDb,
             }),
           });
 
-          localSandboxes.set(res.id, {
-            id: res.id,
-            runtime,
-            state: "running",
-            memoryMb,
-            hasDb: withDb,
-            dbUrl: res.db_url,
-            createdAt: new Date().toISOString(),
-          });
+          if (typeof res?.id === "string" && res.id.trim()) {
+            trackLocalSandbox({
+              id: res.id,
+              runtime,
+              state: "running",
+              memoryMb,
+              hasDb: withDb,
+              dbUrl: res.db_url,
+              createdAt: new Date().toISOString(),
+            });
+          }
 
           return {
             content: [
@@ -3149,6 +3547,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ],
           };
         } catch (err: any) {
+          if (err instanceof McpApiError && err.statusCode !== 404 && err.statusCode !== 405) {
+            throw err;
+          }
           try {
             const resp = await callThanatonApi("/api/v1/sandboxes");
             const list = Array.isArray(resp) ? resp : (resp?.sandboxes || resp?.projects || []);
@@ -3161,6 +3562,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               ],
             };
           } catch (fallbackErr: any) {
+            if (fallbackErr instanceof McpApiError) throw fallbackErr;
+            if (err instanceof McpApiError) throw err;
             return {
               content: [
                 {
@@ -3190,7 +3593,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           } else {
             localSandboxes.set(sandboxId, {
               id: sandboxId,
-              runtime: "microvm",
+              runtime: "sandbox",
               state: "running",
               memoryMb: 256,
               hasDb: false,
@@ -3233,7 +3636,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           } else {
             localSandboxes.set(sandboxId, {
               id: sandboxId,
-              runtime: "microvm",
+              runtime: "sandbox",
               state: "sleeping",
               memoryMb: 256,
               hasDb: false,
@@ -3311,13 +3714,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "thanaton_create_project": {
         const a = (args || {}) as any;
+        const execCheck = validateExecutionMode(a.execution_mode);
+        if (execCheck.error) {
+          return { content: [{ type: "text", text: execCheck.error }], isError: true };
+        }
         const res = await callThanatonApi("/api/v1/projects", {
           method: "POST",
           body: JSON.stringify({
             name: a.name,
             slug: a.slug || "",
             runtime: a.runtime || "nodejs",
-            execution_mode: a.execution_mode || "sandbox",
+            execution_mode: execCheck.value,
             app_port: a.app_port || 3000,
           }),
         });
@@ -3367,13 +3774,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             isError: true,
           };
         }
+        const execCheck = validateExecutionMode(a.execution_mode);
+        if (execCheck.error) {
+          return { content: [{ type: "text", text: execCheck.error }], isError: true };
+        }
         const runtime = String(a.runtime || "python");
         const defaultFilename = runtime === "nodejs" ? "server.js" : "app.py";
         const body: Record<string, any> = {
           code: a.code || "",
           filename: a.filename || defaultFilename,
           runtime,
-          execution_mode: a.execution_mode || "sandbox",
+          execution_mode: execCheck.value,
         };
         if (a.environment) body.environment = String(a.environment);
         if (a.branch) body.branch = String(a.branch);
@@ -3726,9 +4137,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const a = (args || {}) as any;
         const tenant_id = String(a.tenant_id || authenticatedTenantId || "").trim();
         const new_branch = String(a.new_branch || "").trim();
-        const parent_branch = String(a.parent_branch || "main");
+        const parent_branch = String(a.parent_branch || "main").trim() || "main";
         const target_lsn = Number(a.target_lsn || 0);
         const engine = String(a.engine || "postgres").toLowerCase();
+        const isoCheck = normalizeIsolationMode(a.isolation_mode);
 
         if (!tenant_id) {
           return {
@@ -3742,32 +4154,49 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             isError: true,
           };
         }
+        if (isoCheck.error) {
+          return {
+            content: [{ type: "text", text: isoCheck.error }],
+            isError: true,
+          };
+        }
+        const isolation_mode = isoCheck.value!;
 
         try {
           let res: any;
           if (engine === "sqlite" || engine === "redis" || engine === "mongodb" || engine === "qdrant") {
+            const parent_tenant = parent_branch && parent_branch !== "main" ? parent_branch : tenant_id;
+            const multiEngineBody = {
+              parent_tenant,
+              tenant_id,
+              new_branch,
+              parent_branch,
+              engine,
+              isolation_mode,
+            };
             res = await callMnemonApi(`/v1/${engine}/tenants/branch`, {
               method: "POST",
-              body: JSON.stringify({
-                parent_tenant: tenant_id,
-                new_branch,
-                ...(a.isolation_mode ? { isolation_mode: String(a.isolation_mode) } : {}),
-              }),
+              body: JSON.stringify(multiEngineBody),
             });
           } else {
+            const branchBody: any = {
+              tenant_id,
+              new_branch,
+              parent_branch,
+              target_lsn,
+              engine,
+              isolation_mode,
+            };
             res = await callMnemonApi("/v1/tenants/branch", {
               method: "POST",
-              body: JSON.stringify({
-                tenant_id,
-                new_branch,
-                parent_branch,
-                target_lsn,
-                engine,
-              }),
+              body: JSON.stringify(branchBody),
             });
           }
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
+          if (apiErr instanceof McpApiError) {
+            throw apiErr;
+          }
           if (isHttpApiError(apiErr)) {
             return {
               content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
@@ -3797,7 +4226,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               method: "POST",
               body: JSON.stringify({ tenant_id }),
             });
-          } catch {}
+          } catch (provErr: any) {
+            if (!(provErr instanceof McpApiError && provErr.statusCode === 409)) {
+              throw provErr;
+            }
+          }
 
           const res = await callMnemonApi(`/v1/redis/tenants/query`, {
             method: "POST",
@@ -3830,13 +4263,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         if (!query) {
-          if (action === "insertOne") {
-            query = `db.${collection}.insertOne(${JSON.stringify(a.document || {})})`;
-          } else if (action === "find") {
-            query = `db.${collection}.find(${JSON.stringify(a.filter || {})}).toArray()`;
-          } else {
-            query = `db.${collection}.${action}()`;
+          const built = buildMongoShellQuery({
+            collection,
+            action,
+            document: a.document,
+            documents: a.documents,
+            filter: a.filter,
+            projection: a.projection,
+            pipeline: a.pipeline,
+          });
+          if (built.error) {
+            return {
+              content: [{ type: "text", text: built.error }],
+              isError: true,
+            };
           }
+          query = built.query!;
         }
 
         try {
@@ -3845,7 +4287,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               method: "POST",
               body: JSON.stringify({ tenant_id }),
             });
-          } catch {}
+          } catch (provErr: any) {
+            if (!(provErr instanceof McpApiError && provErr.statusCode === 409)) {
+              throw provErr;
+            }
+          }
 
           const res = await callMnemonApi(`/v1/mongodb/tenants/query`, {
             method: "POST",
@@ -3885,7 +4331,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               method: "POST",
               body: JSON.stringify({ tenant_id, max_memory_mb: 64 }),
             });
-          } catch {}
+          } catch (provErr: any) {
+            if (!(provErr instanceof McpApiError && provErr.statusCode === 409)) {
+              throw provErr;
+            }
+          }
 
           const res = await callMnemonApi("/v1/qdrant/tenants/proxy", {
             method: "POST",
@@ -3932,7 +4382,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               method: "POST",
               body: JSON.stringify({ tenant_id, max_memory_mb: 64 }),
             });
-          } catch {}
+          } catch (provErr: any) {
+            if (!(provErr instanceof McpApiError && provErr.statusCode === 409)) {
+              throw provErr;
+            }
+          }
 
           const dim = points[0]?.vector?.length || 4;
           try {
@@ -3945,7 +4399,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 body: { vectors: { size: dim, distance: "Cosine" } },
               }),
             });
-          } catch {}
+          } catch (collErr: any) {
+            if (!(collErr instanceof McpApiError && collErr.statusCode === 409)) {
+              throw collErr;
+            }
+          }
 
           const res = await callMnemonApi("/v1/qdrant/tenants/proxy", {
             method: "POST",
@@ -3987,7 +4445,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               body: JSON.stringify({ tenant_id }),
             });
           } catch (provErr: any) {
-            if (!/\(409\b/.test(String(provErr?.message || ""))) {
+            if (!(provErr instanceof McpApiError && provErr.statusCode === 409)) {
               throw provErr;
             }
           }
@@ -4271,13 +4729,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
+          if (apiErr instanceof McpApiError && apiErr.statusCode !== 404 && apiErr.statusCode !== 405) {
+            throw apiErr;
+          }
           try {
             const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || tenant_id))}/snapshots`, {
               method: "POST",
               body: JSON.stringify({ name, branch_id: a.branch_id || "main" }),
             });
             return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-          } catch {
+          } catch (fallbackErr: any) {
+            if (fallbackErr instanceof McpApiError) throw fallbackErr;
+            if (apiErr instanceof McpApiError) throw apiErr;
             return {
               content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
               isError: true,
@@ -4296,10 +4759,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const res = await callMnemonApi(`/v1/tenants/backups?tenant=${encodeURIComponent(tenant_id)}`);
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
+          if (apiErr instanceof McpApiError && apiErr.statusCode !== 404 && apiErr.statusCode !== 405) {
+            throw apiErr;
+          }
           try {
             const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || tenant_id))}/snapshots`);
             return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
-          } catch {
+          } catch (fallbackErr: any) {
+            if (fallbackErr instanceof McpApiError) throw fallbackErr;
+            if (apiErr instanceof McpApiError) throw apiErr;
             return {
               content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
               isError: true,
@@ -4393,8 +4861,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_admin_kill_query": {
         const a = (args || {}) as any;
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = adminSecret
+          ? { "X-Admin-Secret": adminSecret, "X-Admin-Key": adminSecret }
+          : {};
         const res = await callMnemonApi(`/v1/admin/queries/kill`, {
           method: "POST",
+          headers,
           body: JSON.stringify({ pid: a.pid, query_id: a.query_id, duration_sec: a.duration_sec }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -4402,8 +4875,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_admin_reap_branches": {
         const a = (args || {}) as any;
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = adminSecret
+          ? { "X-Admin-Secret": adminSecret, "X-Admin-Key": adminSecret }
+          : {};
         const res = await callMnemonApi(`/v1/admin/branches/reap`, {
           method: "POST",
+          headers,
           body: JSON.stringify({ max_age_hours: a.max_age_hours || 24, dry_run: !!a.dry_run }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -4495,14 +4973,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!project_id) {
           return { content: [{ type: "text", text: "Error: 'tenant_id' or 'project_id' is required." }], isError: true };
         }
+        const isoCheck = normalizeIsolationMode(a.isolation_mode);
+        if (isoCheck.error) {
+          return { content: [{ type: "text", text: isoCheck.error }], isError: true };
+        }
         const branch = String(a.branch || a.new_branch || `vec_clone_${Date.now()}`);
         try {
           const res = await callMnemonApi("/v1/qdrant/tenants/branch", {
             method: "POST",
-            body: JSON.stringify({ parent_tenant: project_id, new_branch: branch }),
+            body: JSON.stringify({
+              parent_tenant: project_id,
+              new_branch: branch,
+              isolation_mode: isoCheck.value,
+            }),
           });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         } catch (apiErr: any) {
+          if (apiErr instanceof McpApiError) {
+            throw apiErr;
+          }
           return {
             content: [{ type: "text", text: `Mnemon API Error: ${apiErr.message}` }],
             isError: true,
@@ -4521,7 +5010,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             isError: true,
           };
         }
-        const res = await callMnemonApi("/v1/admin/autofreeze/stats");
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = adminSecret
+          ? { "X-Admin-Secret": adminSecret, "X-Admin-Key": adminSecret }
+          : {};
+        const res = await callMnemonApi("/v1/admin/autofreeze/stats", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
@@ -4716,7 +5209,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_agent_env_up": {
         try {
-          const res = await callThanatonApi("/v1/agent-env/up", {
+          const res = await callGatewayApi("/v1/agent-env/up", {
             method: "POST",
             body: JSON.stringify(args || {}),
           });
@@ -4743,7 +5236,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          const res = await callThanatonApi(`/v1/agent-env/${encodeURIComponent(envId)}/checkpoint`, {
+          const res = await callGatewayApi(`/v1/agent-env/${encodeURIComponent(envId)}/checkpoint`, {
             method: "POST",
             body: JSON.stringify({}),
           });
@@ -4771,7 +5264,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          const res = await callThanatonApi(`/v1/agent-env/${encodeURIComponent(envId)}/rollback`, {
+          const res = await callGatewayApi(`/v1/agent-env/${encodeURIComponent(envId)}/rollback`, {
             method: "POST",
             body: JSON.stringify({ checkpoint_id: checkpointId }),
           });
@@ -4799,7 +5292,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
         try {
-          const res = await callThanatonApi("/v1/agent-env/speculate", {
+          const res = await callGatewayApi("/v1/agent-env/speculate", {
             method: "POST",
             body: JSON.stringify(args),
           });
@@ -5082,11 +5575,39 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_recent_logs": {
         const a = (args || {}) as any;
-        const project = String(a.project_id || a.project_slug || a.project || "").trim();
-        if (!project) return { content: [{ type: "text", text: "Error: 'project_id' is required (recent logs are project-scoped; pass a project from thanaton_list_projects)." }], isError: true };
-        const qs = new URLSearchParams({ project });
-        if (a.limit !== undefined && a.limit !== null && a.limit !== "") qs.set("limit", String(a.limit));
+        const rawProject = a.project_id ?? a.project_slug ?? a.project;
+        if (rawProject === undefined || rawProject === null || String(rawProject).trim() === "") {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required (recent logs are project-scoped; pass a project from thanaton_list_projects)." }], isError: true };
+        }
+        const projectCheck = validateProjectIdentifier(rawProject, "project_id");
+        if (projectCheck.error || !projectCheck.value) {
+          return { content: [{ type: "text", text: projectCheck.error || "Error: invalid 'project_id'." }], isError: true };
+        }
+        const limitCheck = validateBoundedInteger(a.limit, "limit", 1, 500);
+        if (limitCheck.error) {
+          return { content: [{ type: "text", text: limitCheck.error }], isError: true };
+        }
+        const qs = new URLSearchParams({ project: projectCheck.value });
+        if (limitCheck.value !== undefined) qs.set("limit", String(limitCheck.value));
         const res = await callGatewayApi(`/api/v1/logs/recent?${qs.toString()}`);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+
+      case "nephis_trace_request": {
+        const a = (args || {}) as any;
+        const reqIdCheck = validateRequestId(a.request_id, "request_id");
+        if (reqIdCheck.error || !reqIdCheck.value) {
+          return { content: [{ type: "text", text: reqIdCheck.error || "Error: 'request_id' is required." }], isError: true };
+        }
+        const adminSecret = String(a.admin_secret || "").trim() || getAdminSecret();
+        const extraHeaders: Record<string, string> = {};
+        if (adminSecret) {
+          extraHeaders["X-Admin-Secret"] = adminSecret;
+        }
+        const qs = new URLSearchParams({ request_id: reqIdCheck.value });
+        const res = await callGatewayApi(`/v1/admin/observability/trace?${qs.toString()}`, {
+          headers: extraHeaders,
+        });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
@@ -5102,9 +5623,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_report_client_log": {
         const a = (args || {}) as any;
+        const message = String(a.message || "").trim();
+        if (!message) {
+          return { content: [{ type: "text", text: "Error: 'message' is required." }], isError: true };
+        }
         const payload: Record<string, any> = {
           level: String(a.level || "INFO"),
-          message: String(a.message || ""),
+          message,
         };
         if (a.portal !== undefined) payload.portal = String(a.portal);
         if (a.request_id !== undefined) payload.request_id = String(a.request_id);
@@ -5132,9 +5657,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "eschaton_execute_suite": {
         const a = (args || {}) as any;
+        const sourceCode = String(a.source_code ?? "");
+        if (!sourceCode.trim()) {
+          return { content: [{ type: "text", text: "Error: 'source_code' is required." }], isError: true };
+        }
         const payload = {
           language_id: Number(a.language_id || 202),
-          source_code: String(a.source_code || ""),
+          source_code: sourceCode,
           suite: a.suite || "Apex",
           test_cases: a.test_cases || [{ id: 1, stdin: "" }],
           database: a.database,
@@ -5173,7 +5702,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             } as Record<number, string>)[languageId];
             if (!language) {
               return {
-                content: [{ type: "text", text: `Unsupported language_id ${languageId} for thanaton_microvm fallback.` }],
+                content: [{ type: "text", text: `Unsupported language_id ${languageId} for thanaton_sandbox fallback.` }],
                 isError: true,
               };
             }
@@ -5196,13 +5725,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             const cmd = cmdByLang[language];
             if (!cmd) {
               return {
-                content: [{ type: "text", text: `No thanaton_microvm runner configured for language '${language}'.` }],
+                content: [{ type: "text", text: `No thanaton_sandbox runner configured for language '${language}'.` }],
                 isError: true,
               };
             }
             const sbx: any = await callThanatonApi("/v1/sandboxes", {
               method: "POST",
-              body: JSON.stringify({ runtime: "microvm", memory_mb: 256, with_db: false }),
+              body: JSON.stringify({ runtime: "sandbox", execution_mode: "sandbox", memory_mb: 256, with_db: false }),
             });
             if (!sbx?.id) {
               throw new Error(`Thanaton sandbox creation returned no id: ${JSON.stringify(sbx)}`);
@@ -5219,7 +5748,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             return {
               content: [{
                 type: "text",
-                text: JSON.stringify({ routed_to: "thanaton_microvm", preflight, result: res }, null, 2),
+                text: JSON.stringify({ routed_to: preflight?.recommended_backend || preflight?.route || "thanaton_sandbox", preflight, result: res }, null, 2),
               }],
             };
           }
@@ -5268,7 +5797,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           language_id: Number(a.language_id || 202),
           source_code: String(a.source_code || ""),
           suite: "Complexity",
-          test_cases: [{ id: 1, stdin: String(a.stdin || "100") }],
+          test_cases: [{ id: 1, stdin: a.stdin !== undefined ? String(a.stdin) : "100" }],
         };
         const res = await callEschatonApi("/v1/execute", {
           method: "POST",
@@ -5308,8 +5837,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             {
               id: 1,
               schema_sql: String(a.schema_sql || ""),
-              stdin: String(a.stdin || ""),
-              expected_output: a.expected_output ? String(a.expected_output) : undefined,
+              stdin: String(a.stdin ?? ""),
+              expected_output: a.expected_output !== undefined ? String(a.expected_output) : undefined,
             },
           ],
         };
@@ -5323,7 +5852,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "eschaton_fileio_eval": {
         const a = (args || {}) as any;
         const inName = String(a.input_filename || "input.txt");
-        const inContent = String(a.input_content || "DATA");
+        const inContent = a.input_content !== undefined ? String(a.input_content) : "DATA";
         const outName = String(a.output_filename || "output.txt");
         const payload = {
           language_id: Number(a.language_id || 204),
@@ -5334,7 +5863,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               id: 1,
               files: { [inName]: inContent },
               output_file: outName,
-              expected_output: a.expected_output ? String(a.expected_output) : undefined,
+              expected_output: a.expected_output !== undefined ? String(a.expected_output) : undefined,
             },
           ],
         };
@@ -5356,8 +5885,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           test_cases: [
             {
               id: 1,
-              stdin: String(a.stdin || "5.0"),
-              expected_output: String(a.expected_output || "2.5"),
+              stdin: a.stdin !== undefined ? String(a.stdin) : "5.0",
+              expected_output: a.expected_output !== undefined ? String(a.expected_output) : "2.5",
             },
           ],
         };
@@ -5371,11 +5900,36 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "mnemon_rls_policy": {
         const a = (args || {}) as any;
         const tenant_id = String(a.tenant_id || "default");
-        const table = String(a.table || "").replace(/[^a-zA-Z0-9_]/g, "");
-        const policy_name = String(a.policy_name || `tenant_isolation_${table}`).replace(/[^a-zA-Z0-9_]/g, "");
-        const action = String(a.action || "ALL").toUpperCase();
-        const expr = String(a.expression || "tenant_id = current_setting('app.current_tenant', true)");
-        const sql = `ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY; DROP POLICY IF EXISTS "${policy_name}" ON "${table}"; CREATE POLICY "${policy_name}" ON "${table}" FOR ${action} USING (${expr}) WITH CHECK (${expr});`;
+        const table = String(a.table || "").trim();
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
+          return {
+            content: [{ type: "text", text: "Error: 'table' must be a valid SQL identifier matching ^[a-zA-Z_][a-zA-Z0-9_]*$." }],
+            isError: true,
+          };
+        }
+        const policy_name = String(a.policy_name || `tenant_isolation_${table}`).trim();
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(policy_name)) {
+          return {
+            content: [{ type: "text", text: "Error: 'policy_name' must be a valid SQL identifier matching ^[a-zA-Z_][a-zA-Z0-9_]*$." }],
+            isError: true,
+          };
+        }
+        const action = String(a.action || "ALL").trim().toUpperCase();
+        if (!["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"].includes(action)) {
+          return {
+            content: [{ type: "text", text: `Error: invalid RLS action '${action}'. Allowed: ALL, SELECT, INSERT, UPDATE, DELETE.` }],
+            isError: true,
+          };
+        }
+        const rawExpr = String(a.expression || "tenant_id = current_setting('app.current_tenant', true)");
+        const exprCheck = validateRlsExpression(rawExpr);
+        if (exprCheck.error) {
+          return {
+            content: [{ type: "text", text: exprCheck.error }],
+            isError: true,
+          };
+        }
+        const sql = buildRlsPolicySql(table, policy_name, action, exprCheck.value!);
         const res = await callMnemonApi("/v1/tenants/sql", {
           method: "POST",
           body: JSON.stringify({ tenant_id, query: sql }),
@@ -5417,21 +5971,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_prewarm_cohort": {
         const a = (args || {}) as any;
+        const count = Number(a.count);
+        if (!Number.isInteger(count) || count < 1 || count > 200) {
+          return { content: [{ type: "text", text: "Error: 'count' must be an integer between 1 and 200." }], isError: true };
+        }
+        const idemCheck = validateIdempotencyKey(a.idempotency_key);
+        if (idemCheck.error) {
+          return { content: [{ type: "text", text: idemCheck.error }], isError: true };
+        }
+        const webhookCheck = validateHttpUrl(a.webhook_url, "webhook_url");
+        if (webhookCheck.error) {
+          return { content: [{ type: "text", text: webhookCheck.error }], isError: true };
+        }
         const headers: Record<string, string> = {};
-        if (a.idempotency_key) headers["Idempotency-Key"] = String(a.idempotency_key);
-        const res = await callThanatonApi("/v1/cohorts/prewarm", {
+        if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+        const res = await callGatewayApi("/v1/cohorts/prewarm", {
           method: "POST",
           headers,
           body: JSON.stringify({
             cohort_id: a.cohort_id,
             name: a.name,
-            count: a.count,
+            count,
             template: a.template,
             runtime: a.runtime,
             db_engine: a.db_engine,
             profile: a.profile,
             external_ids: a.external_ids,
-            webhook_url: a.webhook_url,
+            webhook_url: webhookCheck.value,
             webhook_secret: a.webhook_secret,
           }),
         });
@@ -5439,29 +6005,47 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "nephis_get_cohort": {
-        const cohortId = String((args as any)?.cohort_id || "");
-        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}`);
+        const cohortId = String((args as any)?.cohort_id || "").trim();
+        if (!cohortId) {
+          return { content: [{ type: "text", text: "Error: 'cohort_id' is required." }], isError: true };
+        }
+        const res = await callGatewayApi(`/v1/cohorts/${encodeURIComponent(cohortId)}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_cohort_fleet": {
-        const cohortId = String((args as any)?.cohort_id || "");
-        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/fleet`);
+        const cohortId = String((args as any)?.cohort_id || "").trim();
+        if (!cohortId) {
+          return { content: [{ type: "text", text: "Error: 'cohort_id' is required." }], isError: true };
+        }
+        const res = await callGatewayApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/fleet`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_cohort_slot_action": {
         const a = (args || {}) as any;
-        const res = await callThanatonApi(
-          `/v1/cohorts/${encodeURIComponent(String(a.cohort_id || ""))}/slots/${encodeURIComponent(String(a.slot_id || ""))}/${encodeURIComponent(String(a.action || ""))}`,
+        const cohortId = String(a.cohort_id || "").trim();
+        const slotId = String(a.slot_id || "").trim();
+        const action = String(a.action || "").trim().toLowerCase();
+        if (!cohortId || !slotId || !["reset", "reclaim"].includes(action)) {
+          return {
+            content: [{ type: "text", text: "Error: 'cohort_id', 'slot_id', and valid 'action' ('reset' or 'reclaim') are required." }],
+            isError: true,
+          };
+        }
+        const res = await callGatewayApi(
+          `/v1/cohorts/${encodeURIComponent(cohortId)}/slots/${encodeURIComponent(slotId)}/${encodeURIComponent(action)}`,
           { method: "POST" }
         );
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_teardown_cohort": {
-        const cohortId = String((args as any)?.cohort_id || "");
-        const res = await callThanatonApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/teardown`, {
+        const cohortId = String((args as any)?.cohort_id || "").trim();
+        if (!cohortId) {
+          return { content: [{ type: "text", text: "Error: 'cohort_id' is required." }], isError: true };
+        }
+        const res = await callGatewayApi(`/v1/cohorts/${encodeURIComponent(cohortId)}/teardown`, {
           method: "POST",
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -5469,18 +6053,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_submit_job": {
         const a = (args || {}) as any;
+        const idemCheck = validateIdempotencyKey(a.idempotency_key);
+        if (idemCheck.error) {
+          return { content: [{ type: "text", text: idemCheck.error }], isError: true };
+        }
+        const targetCheck = validateHttpUrl(a.target_url, "target_url");
+        if (targetCheck.error) {
+          return { content: [{ type: "text", text: targetCheck.error }], isError: true };
+        }
+        const webhookCheck = validateHttpUrl(a.webhook_url, "webhook_url");
+        if (webhookCheck.error) {
+          return { content: [{ type: "text", text: webhookCheck.error }], isError: true };
+        }
         const headers: Record<string, string> = {};
-        if (a.idempotency_key) headers["Idempotency-Key"] = String(a.idempotency_key);
-        const res = await callThanatonApi("/v1/jobs/submit", {
+        if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+        const res = await callGatewayApi("/v1/jobs/submit", {
           method: "POST",
           headers,
           body: JSON.stringify({
             cohort_id: a.cohort_id,
             external_id: a.external_id,
             kind: a.kind || "code",
-            target_url: a.target_url,
+            target_url: targetCheck.value,
             payload: a.payload,
-            webhook_url: a.webhook_url,
+            webhook_url: webhookCheck.value,
             webhook_secret: a.webhook_secret,
           }),
         });
@@ -5488,8 +6084,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "nephis_get_job": {
-        const jobId = String((args as any)?.job_id || "");
-        const res = await callThanatonApi(`/v1/jobs/${encodeURIComponent(jobId)}`);
+        const jobId = String((args as any)?.job_id || "").trim();
+        if (!jobId) {
+          return { content: [{ type: "text", text: "Error: 'job_id' is required." }], isError: true };
+        }
+        const res = await callGatewayApi(`/v1/jobs/${encodeURIComponent(jobId)}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
@@ -5497,46 +6096,63 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const a = (args || {}) as any;
         const params = new URLSearchParams();
         if (a.cohort_id) params.set("cohort_id", String(a.cohort_id));
-        if (a.limit !== undefined) params.set("limit", String(a.limit));
+        if (a.limit !== undefined) {
+          const limitNum = Number(a.limit);
+          if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 500) {
+            return { content: [{ type: "text", text: "Error: 'limit' must be an integer between 1 and 500." }], isError: true };
+          }
+          params.set("limit", String(limitNum));
+        }
         const qs = params.toString();
-        const res = await callThanatonApi(`/v1/jobs/leaderboard${qs ? `?${qs}` : ""}`);
+        const res = await callGatewayApi(`/v1/jobs/leaderboard${qs ? `?${qs}` : ""}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_runtime_profile": {
         const a = (args || {}) as any;
-        const secret = String(a.admin_secret || process.env.NEPHIS_ADMIN_SECRET || "");
-        const headers: Record<string, string> = secret ? { "X-Admin-Secret": secret } : {};
+        const secret = String(a.admin_secret || getAdminSecret() || "").trim();
+        const headers: Record<string, string> = secret
+          ? { "X-Admin-Secret": secret, "X-Admin-Key": secret }
+          : {};
+        if (a.action === "set" && !String(a.profile || "").trim()) {
+          return { content: [{ type: "text", text: "Error: 'profile' is required when action='set'." }], isError: true };
+        }
         const res = a.action === "set"
-          ? await callThanatonApi("/v1/admin/profile", {
+          ? await callGatewayApi("/v1/admin/profile", {
               method: "POST",
               headers,
               body: JSON.stringify({ profile: a.profile, cohort_id: a.cohort_id }),
             })
-          : await callThanatonApi("/v1/admin/profile", { headers });
+          : await callGatewayApi("/v1/admin/profile", { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_list_mesh_nodes": {
         const a = (args || {}) as any;
-        const secret = String(a.admin_secret || process.env.NEPHIS_ADMIN_SECRET || "");
-        const headers: Record<string, string> = secret ? { "X-Admin-Secret": secret } : {};
+        const secret = String(a.admin_secret || getAdminSecret() || "").trim();
+        const headers: Record<string, string> = secret
+          ? { "X-Admin-Secret": secret, "X-Admin-Key": secret }
+          : {};
         const qs = a.kind ? `?kind=${encodeURIComponent(String(a.kind))}` : "";
-        const res = await callThanatonApi(`/v1/internal/nodes${qs}`, { headers });
+        const res = await callGatewayApi(`/v1/internal/nodes${qs}`, { headers });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_list_api_keys": {
-        const res = await callThanatonApi("/v1/auth/keys");
+        const res = await callGatewayApi("/v1/auth/keys");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_create_api_key": {
         const a = (args || {}) as any;
-        const res = await callThanatonApi("/v1/auth/keys", {
+        const keyName = String(a.name || "").trim();
+        if (!keyName) {
+          return { content: [{ type: "text", text: "Error: 'name' is required." }], isError: true };
+        }
+        const res = await callGatewayApi("/v1/auth/keys", {
           method: "POST",
           body: JSON.stringify({
-            name: String(a.name || ""),
+            name: keyName,
             ...(a.environment ? { environment: String(a.environment) } : {}),
             ...(a.rate_limit_rps !== undefined ? { rate_limit_rps: Number(a.rate_limit_rps) } : {}),
           }),
@@ -5546,7 +6162,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_revoke_api_key": {
         const a = (args || {}) as any;
-        const res = await callThanatonApi(`/v1/auth/keys/${encodeURIComponent(String(a.key_id || ""))}`, {
+        const keyId = String(a.key_id || "").trim();
+        if (!keyId) {
+          return { content: [{ type: "text", text: "Error: 'key_id' is required." }], isError: true };
+        }
+        const res = await callGatewayApi(`/v1/auth/keys/${encodeURIComponent(keyId)}`, {
           method: "DELETE",
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -5554,62 +6174,103 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "nephis_issue_stream_ticket": {
         const a = (args || {}) as any;
-        const res = await callThanatonApi("/v1/auth/stream-ticket", {
+        const scope = String(a.scope || "*").trim();
+        if (!["*", "logs:stream", "telemetry:stream", "cdc:stream"].includes(scope)) {
+          return {
+            content: [{ type: "text", text: `Error: invalid stream ticket scope '${scope}'. Allowed: *, logs:stream, telemetry:stream, cdc:stream.` }],
+            isError: true,
+          };
+        }
+        const adminSecret = getAdminSecret();
+        const headers: Record<string, string> = adminSecret
+          ? { "X-Admin-Secret": adminSecret, "X-Admin-Key": adminSecret }
+          : {};
+        const res = await callGatewayApi("/v1/auth/stream-ticket", {
           method: "POST",
-          body: JSON.stringify({ scope: String(a.scope || "*") }),
+          headers,
+          body: JSON.stringify({ scope }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_github_list_repos": {
-        const res = await callThanatonApi("/v1/github/repos");
+        const res = await callGatewayApi("/v1/github/repos");
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "nephis_github_list_branches": {
         const a = (args || {}) as any;
-        const owner = encodeURIComponent(String(a.owner || ""));
-        const repo = encodeURIComponent(String(a.repo || ""));
-        const res = await callThanatonApi(`/v1/github/repos/${owner}/${repo}/branches`);
+        const ownerRaw = String(a.owner || "").trim();
+        const repoRaw = String(a.repo || "").trim();
+        if (!ownerRaw || !repoRaw) {
+          return { content: [{ type: "text", text: "Error: 'owner' and 'repo' are required." }], isError: true };
+        }
+        const owner = encodeURIComponent(ownerRaw);
+        const repo = encodeURIComponent(repoRaw);
+        const res = await callGatewayApi(`/v1/github/repos/${owner}/${repo}/branches`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_mysql_tables": {
         const a = (args || {}) as any;
+        const projectId = String(a.project_id || "").trim();
+        if (!projectId) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
         const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mysql/tables${qs}`);
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mysql/tables${qs}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_sqlite_tables": {
         const a = (args || {}) as any;
+        const projectId = String(a.project_id || "").trim();
+        if (!projectId) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
         const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/sqlite/tables${qs}`);
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/sqlite/tables${qs}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_mongodb_collections": {
         const a = (args || {}) as any;
+        const projectId = String(a.project_id || "").trim();
+        if (!projectId) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
         const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mongodb/collections${qs}`);
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mongodb/collections${qs}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_qdrant_collections": {
         const a = (args || {}) as any;
+        const projectId = String(a.project_id || "").trim();
+        if (!projectId) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
         const qs = a.branch ? `?branch=${encodeURIComponent(String(a.branch))}` : "";
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/qdrant/collections${qs}`);
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/qdrant/collections${qs}`);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_qdrant_query": {
         const a = (args || {}) as any;
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/qdrant/query`, {
+        const projectId = String(a.project_id || "").trim();
+        if (!projectId) {
+          return { content: [{ type: "text", text: "Error: 'project_id' is required." }], isError: true };
+        }
+        const pathCheck = validateQdrantPath(a.path);
+        if (pathCheck.error) {
+          return { content: [{ type: "text", text: pathCheck.error }], isError: true };
+        }
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/qdrant/query`, {
           method: "POST",
           body: JSON.stringify({
             query: a.query,
             method: a.method,
-            path: a.path,
+            path: pathCheck.value,
             body: a.body,
             branch: a.branch,
           }),
@@ -5619,37 +6280,59 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "mnemon_project_mysql_query": {
         const a = (args || {}) as any;
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mysql/query`, {
+        const projectId = String(a.project_id || "").trim();
+        const query = String(a.query || "").trim();
+        if (!projectId || !query) {
+          return { content: [{ type: "text", text: "Error: 'project_id' and 'query' are required." }], isError: true };
+        }
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mysql/query`, {
           method: "POST",
-          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+          body: JSON.stringify({ query, branch: a.branch }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_project_sqlite_query": {
         const a = (args || {}) as any;
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/sqlite/query`, {
+        const projectId = String(a.project_id || "").trim();
+        const query = String(a.query || "").trim();
+        if (!projectId || !query) {
+          return { content: [{ type: "text", text: "Error: 'project_id' and 'query' are required." }], isError: true };
+        }
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/sqlite/query`, {
           method: "POST",
-          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+          body: JSON.stringify({ query, branch: a.branch }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_project_mongodb_query": {
         const a = (args || {}) as any;
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/mongodb/query`, {
+        const projectId = String(a.project_id || "").trim();
+        const query = String(a.query || "").trim();
+        if (!projectId || !query) {
+          return { content: [{ type: "text", text: "Error: 'project_id' and 'query' are required." }], isError: true };
+        }
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/mongodb/query`, {
           method: "POST",
-          body: JSON.stringify({ query: String(a.query || ""), branch: a.branch }),
+          body: JSON.stringify({ query, branch: a.branch }),
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
 
       case "mnemon_project_redis_command": {
         const a = (args || {}) as any;
+        const projectId = String(a.project_id || "").trim();
+        const hasCommand = typeof a.command === "string"
+          ? a.command.trim().length > 0
+          : Array.isArray(a.command) && a.command.length > 0;
+        if (!projectId || !hasCommand) {
+          return { content: [{ type: "text", text: "Error: 'project_id' and 'command' are required." }], isError: true };
+        }
         const body = typeof a.command === "string"
           ? { query: a.command, branch: a.branch }
           : { command: a.command, branch: a.branch };
-        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(String(a.project_id || ""))}/redis/command`, {
+        const res = await callMnemonApi(`/v1/projects/${encodeURIComponent(projectId)}/redis/command`, {
           method: "POST",
           body: JSON.stringify(body),
         });
@@ -5662,16 +6345,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           isError: true,
         };
     }
+  };
+
+  try {
+    const rawResult = await executeTool();
+    return enrichToolResultWithTrace(rawResult, toolCtx);
   } catch (err: any) {
+    const durationMs = Date.now() - toolCtx.startedAt;
     if (err instanceof McpApiError) {
+      const mergedWarnings = Array.from(new Set([...(err.warnings || []), ...toolCtx.warnings]));
       const errPayload: Record<string, any> = {
         error: err.message,
         status_code: err.statusCode,
-        request_id: err.requestId || null,
+        request_id: err.requestId || toolCtx.lastRequestId || toolCtx.toolRequestId,
+        duration_ms: err.durationMs ?? durationMs,
         service: err.service,
         ...(err.retryAfter ? { retry_after: err.retryAfter } : {}),
         ...(err.errorCode ? { error_code: err.errorCode } : {}),
+        ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
         raw_body: err.rawBody,
+        ...(err.rawBodyTruncated ? { raw_body_truncated: true, raw_body_bytes: err.rawBodyBytes } : {}),
         remediation: err.remediation,
       };
       return {
@@ -5679,11 +6372,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         isError: true,
       };
     }
+    const errPayload: Record<string, any> = {
+      error: `Error executing ${name}: ${err?.message || String(err)}`,
+      tool: name,
+      request_id: toolCtx.lastRequestId || toolCtx.toolRequestId,
+      duration_ms: durationMs,
+      ...(toolCtx.warnings.length > 0 ? { warnings: [...toolCtx.warnings] } : {}),
+      remediation: "Check network connectivity, gateway URL, and request parameters, then inspect logs or trace with the request_id.",
+    };
     return {
-      content: [{ type: "text", text: `Error executing ${name}: ${err.message}` }],
+      content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
       isError: true,
     };
   }
+  });
 });
 
 // Run the MCP Server over standard I/O transport
@@ -5695,10 +6397,32 @@ async function main() {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     process.stdout.write(
       `nephis-mcp-server ${MCP_SERVER_VERSION} (stdio MCP server)\n` +
-      `Usage: nephis-mcp-server [options]\n` +
-      `  -v, --version   Print version and exit\n` +
-      `  -h, --help      Print this help and exit\n` +
-      `Run without flags to serve MCP over stdio. Configure NEPHIS_API_KEY.\n`
+      `\nUsage:\n` +
+      `  nephis-mcp-server [options]\n` +
+      `\nOptions:\n` +
+      `  -v, --version   Print server version and exit\n` +
+      `  -h, --help      Print this help text and exit\n` +
+      `\nEnvironment Variables:\n` +
+      `  NEPHIS_API_KEY        Required API key (or ~/.nephis/credentials.json)\n` +
+      `  NEPHIS_GATEWAY_URL    Gateway base URL (default: https://nephis.theeducode.com)\n` +
+      `  THANATON_API_URL      Thanaton compute API URL\n` +
+      `  MNEMON_API_URL        Mnemon database API URL (default: https://db.theeducode.com)\n` +
+      `  ESCHATON_API_URL      Eschaton execution API URL\n` +
+      `  NEPHIS_ADMIN_SECRET   Optional operator secret to enable 4 admin fleet tools (96 vs 92 tools)\n` +
+      `\nPlatform Mode Contracts:\n` +
+      `  isolation_mode        'logical' (default, all tiers) | 'process' (paid tiers only; free tier -> 402/403)\n` +
+      `  execution_mode        'sandbox' only (legacy MicroVM 'vm'/'microvm' is dropped -> 400)\n` +
+      `  database_grants.scope 'fork_read' (clone + run) | 'fork_grade' (clone + run + /grade)\n` +
+      `\nCommon Tool Workflows:\n` +
+      `  Auth / Health:  nephis_account, nephis_health, nephis_readyz\n` +
+      `  Compute:        thanaton_list_projects, thanaton_create_project, thanaton_deploy_code, thanaton_get_logs\n` +
+      `  Sandboxes:      thanaton_spawn_sandbox, thanaton_list_sandboxes, thanaton_destroy_sandbox\n` +
+      `  Databases:      mnemon_list_tenants, mnemon_create_branch, mnemon_execute_sql, mnemon_diff_branch\n` +
+      `  Execution:      eschaton_preflight_check, eschaton_execute_routed, eschaton_dbms_eval\n` +
+      `\nError Contract:\n` +
+      `  API errors return structured JSON with status_code, request_id, error_code, raw_body, and remediation\n` +
+      `  (400 validation, 401 auth, 402 credits/tier, 403 forbidden/tier/scope, 404 not found, 409 conflict, 429 rate limit, 5xx upstream).\n` +
+      `\nRun without flags to serve MCP JSON-RPC over stdio.\n`
     );
     return;
   }
@@ -5709,13 +6433,7 @@ async function main() {
   // Resolve tenant identity in the background so stdio initialize/tools/list never block on upstream latency.
   // Store the underlying promise (no race wrapper): tools/call awaits it via
   // ensureTenantIdentity(), and a slow whoami still lands whenever it finishes.
-  tenantIdentityPromise = callGatewayApi("/api/v1/auth/whoami")
-    .then((identity: any) => {
-      authenticatedTenantId = identity?.tenant_id;
-    })
-    .catch((err: any) => {
-      console.error(`[Thanaton MCP] Tenant identity resolution failed: ${err.message}`);
-    });
+  startTenantIdentityResolution();
 
   const shutdown = async () => {
     try {

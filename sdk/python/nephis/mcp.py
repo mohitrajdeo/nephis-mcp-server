@@ -2,7 +2,7 @@
 """
 NEPHIS MODEL CONTEXT PROTOCOL (MCP) SERVER
 Standard JSON-RPC 2.0 stdio MCP Server for AI Coding Agents.
-Provides high-speed microVM sandboxing, execution, and deterministic infrastructure tools.
+Provides isolated sandboxing, execution, and deterministic infrastructure tools.
 """
 
 import sys
@@ -155,6 +155,8 @@ def api_call(method, path, body=None, timeout=120, extra_headers=None):
 # always-not-implemented research tools are a subset of this gate.
 _PY_MCP_ENABLED_TOOL_NAMES = {
     "ananke_create_sandbox",    # POST /v1/sandboxes (thanaton_spawn_sandbox)
+    "ananke_create_lab_branch", # POST /api/v1/labs/{id}/branches
+    "ananke_grade_lab_branch",  # POST /api/v1/labs/{id}/branches/{branch}/grade
     "ananke_destroy_sandbox",   # DELETE /v1/sandboxes/{id} (thanaton_destroy_sandbox)
     "ananke_exec_command",      # POST /v1/sandboxes/{id}/exec (thanaton_exec_command)
     "ananke_run_code",          # /v1/execute + /v1/sandboxes/run (eschaton_execute_suite)
@@ -247,19 +249,55 @@ TOOLS = [
     # Core Sandboxes & Universal Compute Dock
     {
         "name": "nephis_create_sandbox",
-        "description": "Create an isolated execution sandbox (microvm or silicon runtime).",
+        "description": "Create an isolated execution sandbox (execution_mode='sandbox' only; legacy MicroVM dropped). Optional isolation_mode ('logical' all tiers, 'process' paid tiers only — free tier returns 402/403).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "runtime": {"type": "string", "enum": ["microvm", "silicon"], "default": "microvm"},
-                "memory_mb": {"type": "integer", "default": 128},
+                "runtime": {"type": "string", "enum": ["silicon", "python", "node"], "default": "silicon"},
+                "execution_mode": {"type": "string", "enum": ["sandbox"], "default": "sandbox", "description": "Execution mode (must be 'sandbox')"},
+                "isolation_mode": {"type": "string", "enum": ["logical", "process"], "description": "Optional DB isolation mode ('logical' for all tiers; 'process' for paid tiers only)"},
+                "databases": {"type": "array", "items": {"type": "string", "enum": ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]}, "description": "Selective database engines to bind"},
+                "memory_mb": {"type": "integer", "default": 256},
                 "vcpus": {"type": "integer", "default": 1}
             }
         }
     },
     {
+        "name": "nephis_create_lab_branch",
+        "description": "Create an isolated lab branch via POST /api/v1/labs/{lab_id}/branches with execution_mode='sandbox', isolation_mode ('logical' or 'process'; free tier restricted to 'logical', 402/403 on 'process'), selective databases, and lab grants ('fork_read' or 'fork_grade').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lab_id": {"type": "string", "description": "Target lab ID"},
+                "name": {"type": "string", "description": "New branch name"},
+                "parent_branch": {"type": "string", "default": "main", "description": "Parent branch name"},
+                "isolation_mode": {"type": "string", "enum": ["logical", "process"], "default": "logical", "description": "Branch DB isolation mode ('logical' on all tiers; 'process' on paid tiers only)"},
+                "execution_mode": {"type": "string", "enum": ["sandbox"], "default": "sandbox", "description": "Execution mode (must be 'sandbox')"},
+                "grants": {"type": "array", "items": {"type": "string", "enum": ["fork_read", "fork_grade"]}, "description": "Lab grant scopes ('fork_read' allows clone/run; 'fork_grade' also allows grading)"},
+                "databases": {"type": "array", "items": {"type": "string", "enum": ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]}, "description": "Selective database engines to branch"}
+            },
+            "required": ["lab_id", "name"]
+        }
+    },
+    {
+        "name": "nephis_grade_lab_branch",
+        "description": "Grade a lab branch via POST /api/v1/labs/{lab_id}/branches/{branch}/grade. Requires 'fork_grade' grant ('fork_read' returns 403 Forbidden).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lab_id": {"type": "string", "description": "Target lab ID"},
+                "branch": {"type": "string", "description": "Branch name to grade (non-owners cannot grade 'main')"},
+                "command": {"type": "string", "description": "Sandboxed test runner command (e.g. 'pytest -q')"},
+                "http_path": {"type": "string", "description": "Optional HTTP path check against the running branch"},
+                "http_assertions": {"type": "array", "items": {"type": "object"}, "description": "HTTP assertion specs"},
+                "sql_assertions": {"type": "array", "items": {"type": "object"}, "description": "Mnemon SQL assertion specs"}
+            },
+            "required": ["lab_id", "branch"]
+        }
+    },
+    {
         "name": "nephis_run_code",
-        "description": "Directly run a standalone code snippet in an ephemeral, hardware-isolated microVM sandbox or language runtime.",
+        "description": "Directly run a standalone code snippet in an ephemeral isolated sandbox or language runtime.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -338,7 +376,7 @@ TOOLS = [
     },
     {
         "name": "nephis_speculate",
-        "description": "Physical-State MCTS: Evaluates candidate code patches in parallel across hardware microVMs and CoW database branches in sub-seconds. Returns winning candidate, test duration, and pruned branches.",
+        "description": "Physical-State MCTS: Evaluates candidate code patches in parallel across sandboxes and copy-on-branch databases. Timing is reported per run; no fixed latency is published. Returns winning candidate, test duration, and pruned branches.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -472,7 +510,7 @@ TOOLS = [
     # -------------------------------------------------------------
     {
         "name": "nephis_ci_accelerator",
-        "description": "Avenue 1 (v2.0): High-speed AST delta syntax slicing (pruning 80% tests in ), Kronos flaky race quarantine, and COW microVM testbed restore.",
+        "description": "Avenue 1 (v2.0): AST delta test slicing, Kronos flaky race quarantine, and copy-on-branch testbed restore.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -496,7 +534,7 @@ TOOLS = [
     },
     {
         "name": "nephis_socket_handover",
-        "description": "Avenue 3 (v2.0): WebSocket session rehydration, dual-generation listener handover via SCM_RIGHTS, and eBPF canary shifter with microsecond rollback.",
+        "description": "Avenue 3 (v2.0): WebSocket session rehydration, dual-generation listener handover via SCM_RIGHTS, and eBPF canary shifter with rollback. Timing reported per run; no fixed latency published.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -507,7 +545,7 @@ TOOLS = [
     },
     {
         "name": "nephis_microvm_runner",
-        "description": "Avenue 4 (v2.0): Serverless MicroVM Runner with SABRE warm-pool superpage restore ( / ), µSlice sub-core pacing (), and NVMe direct-I/O.",
+        "description": "Avenue 4 (v2.0): Serverless sandbox runner with warm-pool restore and NVMe direct-I/O. Timing is reported per run; no fixed latency is published.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -518,7 +556,7 @@ TOOLS = [
     },
     {
         "name": "nephis_finops_audit",
-        "description": "Avenue 5 (v2.0): Cloud Platform FinOps with AntiNAT in-kernel routing (98.8% AWS NAT fee cut), AZAffinity locality mesh ($0 cross-AZ tax), and EBS gp2->gp3 active volume optimization.",
+        "description": "Avenue 5 (v2.0): Cloud Platform FinOps with AntiNAT in-kernel routing, AZAffinity locality mesh, and EBS gp2->gp3 active volume optimization. Savings are measured per workload; no fixed saving is published.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -529,7 +567,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_catalyzer_fork",
-        "description": "Frontier P0 (SOSP '24): Thanaton Catalyzer Physical Frame Sharing. 119x memory deduplication boost across microVM sandboxes.",
+        "description": "Frontier P0 (SOSP '24): Thanaton Catalyzer Physical Frame Sharing across sandboxes. Memory benefit: Not measured.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -540,7 +578,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_ktls_sockmap",
-        "description": "Frontier P0 (NSDI '25): Acheron In-Kernel kTLS + eBPF SockMap Splicing. Sub-microsecond live TLS connection handover with zero dropped packets.",
+        "description": "Frontier P0 (NSDI '25): Acheron In-Kernel kTLS + eBPF SockMap Splicing. Live TLS connection handover; timing and dropped packets are reported by the provider if measured; no fixed figure is published.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -586,7 +624,7 @@ TOOLS = [
     },
     {
         "name": "nephis_frontier_specfuzz_synthesize",
-        "description": "Frontier P2 (OSDI '24 SpecFuzz): Aletheia Evolutionary Micro-Fuzzer with 64KB AFL Bitmap ( in ).",
+        "description": "Frontier P2 (OSDI '24 SpecFuzz): Evolutionary Micro-Fuzzer with 64KB AFL Bitmap ( in ).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -631,7 +669,7 @@ TOOLS = [
     },
     {
         "name": "nephis_ozz_concurrency_fuzz",
-        "description": "Green Paper 11 (SOSP '24 OZZ Best Paper): In-Vivo PMU Permutation Fuzzing for thread data races (<3.2% overhead, detection).",
+        "description": "Green Paper 11 (SOSP '24 OZZ Best Paper): In-Vivo PMU Permutation Fuzzing for thread data races (overhead measured per run; no fixed figure published).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -643,7 +681,7 @@ TOOLS = [
     },
     {
         "name": "nephis_lazylog_append",
-        "description": "Green Paper 12 (SOSP '24 LazyLog Best Paper): Decoupled WAL Ingest Ring with background lazy sequencing (2.84M writes/sec, mean append).",
+        "description": "Green Paper 12 (SOSP '24 LazyLog Best Paper): Decoupled WAL Ingest Ring with background lazy sequencing (mean append; throughput reported per run if measured).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -666,7 +704,7 @@ TOOLS = [
     },
     {
         "name": "nephis_admin_quarantine_tenant",
-        "description": "Emergency Security Killswitch: Immediately revoke all API keys and freeze all active microVMs for a compromised tenant.",
+        "description": "Emergency Security Killswitch: Immediately revoke all API keys and freeze all active sandboxes for a compromised tenant.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -740,7 +778,7 @@ TOOLS = [
     },
     {
         "name": "nephis_speculative_race",
-        "description": "Multi-Candidate Speculative Branch Racing: Races multiple code patches in parallel ephemeral microVM branches; commits fastest passing candidate.",
+        "description": "Multi-Candidate Speculative Branch Racing: Races multiple code patches in parallel ephemeral sandbox branches; commits fastest passing candidate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -775,13 +813,14 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "project_id": {"type": "string", "default": "default"},
-                "branch_name": {"type": "string", "default": "branch-preview-01"}
+                "branch_name": {"type": "string", "default": "branch-preview-01"},
+                "isolation_mode": {"type": "string", "enum": ["logical", "process"], "description": "Branch isolation mode (free tier restricted to logical)"}
             }
         }
     },
     {
         "name": "nephis_pty_connect",
-        "description": "Interactive PTY Session: Allocates a pseudo-terminal WebSocket connection inside a running microVM sandbox for interactive debugging.",
+        "description": "Interactive PTY Session: Allocates a pseudo-terminal WebSocket connection inside a running sandbox for interactive debugging.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -820,7 +859,7 @@ TOOLS = [
     },
     {
         "name": "nephis_reap_prefetch",
-        "description": "ASPLOS '21 REAP Prefetch: Proactively pre-populates hot working-set memory pages into microVM page tables via io_uring, suppressing page fault storms.",
+        "description": "ASPLOS '21 REAP Prefetch: Proactively pre-populates hot working-set memory pages into sandbox page tables via io_uring, suppressing page fault storms.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -862,7 +901,7 @@ TOOLS.extend([
     },
     {
         "name": "nephis_fullstack_preview",
-        "description": "Spin up a synchronized full-stack PR preview environment: provisions an isolated Mnemon DB branch and a dedicated Thanaton MicroVM staging slot in parallel.",
+        "description": "Spin up a synchronized full-stack PR preview environment: provisions an isolated Mnemon DB branch and a dedicated Thanaton staging slot in parallel.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -935,19 +974,68 @@ def handle_request(req):
         client = get_client()
         
         try:
-            # 1. Sandboxes
+            # 1. Sandboxes & Lab Branching
             if tool_name == "ananke_create_sandbox":
-                res = api_call("POST", "/v1/sandboxes", {
-                    "runtime": args.get("runtime", "microvm"),
-                    "memory_mb": args.get("memory_mb", 128),
-                    "vcpus": args.get("vcpus", 1)
-                })
+                exec_mode = args.get("execution_mode", "sandbox")
+                if exec_mode != "sandbox":
+                    raise ValueError(f'execution_mode must be "sandbox"; got {exec_mode!r}.')
+                iso_mode = args.get("isolation_mode")
+                if iso_mode is not None and iso_mode not in ("logical", "process"):
+                    raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+                sbx_payload = {
+                    "runtime": args.get("runtime", "silicon"),
+                    "execution_mode": exec_mode,
+                    "memory_mb": args.get("memory_mb", 256),
+                    "vcpus": args.get("vcpus", 1),
+                }
+                if iso_mode is not None:
+                    sbx_payload["isolation_mode"] = iso_mode
+                if args.get("databases") is not None:
+                    sbx_payload["databases"] = args["databases"]
+                res = api_call("POST", "/v1/sandboxes", sbx_payload)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "content": [{"type": "text", "text": json.dumps(res)}],
                         "sandbox_id": res.get("id"),
+                        "isError": False
+                    }
+                }
+
+            elif tool_name == "ananke_create_lab_branch":
+                res = client.create_lab_branch(
+                    args["lab_id"],
+                    name=args.get("name"),
+                    parent_branch=args.get("parent_branch"),
+                    isolation_mode=args.get("isolation_mode"),
+                    execution_mode=args.get("execution_mode", "sandbox"),
+                    databases=args.get("databases"),
+                    grants=args.get("grants"),
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(res)}],
+                        "isError": False
+                    }
+                }
+
+            elif tool_name == "ananke_grade_lab_branch":
+                res = client.grade_lab_branch(
+                    args["lab_id"],
+                    args["branch"],
+                    command=args.get("command"),
+                    http_path=args.get("http_path"),
+                    http_assertions=args.get("http_assertions"),
+                    sql_assertions=args.get("sql_assertions"),
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(res)}],
                         "isError": False
                     }
                 }
@@ -1695,9 +1783,12 @@ def handle_request(req):
                 project_id = args.get("project_id", "default")
                 branch_name = args.get("branch_name", "branch-preview-01")
                 try:
-                    res = api_call("POST", f"/v1/projects/{project_id}/branches", {
-                        "branch_name": branch_name
-                    })
+                    if args.get("isolation_mode") and args.get("isolation_mode") not in ("logical", "process"):
+                        raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+                    br_payload = {"name": branch_name, "branch_name": branch_name}
+                    if args.get("isolation_mode"):
+                        br_payload["isolation_mode"] = args.get("isolation_mode")
+                    res = api_call("POST", f"/v1/projects/{project_id}/branches", br_payload)
                 except Exception as exc:
                     return _api_error(req_id, "ananke_db_reflink_snapshot", exc)
                 return {

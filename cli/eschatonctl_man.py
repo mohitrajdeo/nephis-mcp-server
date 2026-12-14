@@ -32,15 +32,16 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
     {colorize("eschatonctl", GREEN)} [{colorize("OPTIONS", CYAN)}] {colorize("COMMAND", BOLD)} [{colorize("ARGS...", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    {colorize("Eschaton", BOLD)} is the sovereign high-throughput code evaluation fabric.
-    Features the <4ms Void microkernel, 50-test parallel fan-out (Apex engine in 38ms),
+    {colorize("Eschaton", BOLD)} is the code evaluation system.
+    Features the Void suite, parallel batch evaluation via the Apex engine,
     Valgrind memory leak profiling, empirical Big-O complexity benchmarking,
     and ephemeral in-memory PostgreSQL 16 / MySQL 8.4 database sandboxes.
+    Latency: Not measured / Not published. We measure on your workload and share raw p50/p95.
 
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
     1. Inspect Supported Compilers: {colorize("eschatonctl languages", GREEN)}
     2. Check Tenant Credits:        {colorize("eschatonctl account", GREEN)}
-    3. Run Code File (<4ms):         {colorize("eschatonctl run solution.cpp --input \"10 20\"", GREEN)}
+    3. Run Code File:                {colorize('eschatonctl run solution.cpp --input "10 20"', GREEN)}
     4. 50-Test Parallel Batch:      {colorize("eschatonctl batch solution.cpp --tests-file testcases.json", GREEN)}
     5. Big-O Complexity Benchmark:  {colorize("eschatonctl complexity solution.cpp --input 1000", GREEN)}
     6. Memory Leak Sanitization:    {colorize("eschatonctl sanitize solution.cpp", GREEN)}
@@ -48,8 +49,8 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
     {colorize("run", GREEN)}           Execute local source file (C++, Rust, Python, Go, Java, Zig, TS)
-    {colorize("exec", GREEN)}          Submit inline code string to live cluster in real-time
-    {colorize("batch", GREEN)}         Evaluate up to 50 test cases concurrently in 38ms (Apex fanout)
+    {colorize("exec", GREEN)}          Submit inline code string to live cluster
+    {colorize("batch", GREEN)}         Evaluate up to 50 test cases concurrently (Apex fanout)
     {colorize("complexity", GREEN)}    Deterministic hardware instruction counting & Big-O analyzer
     {colorize("sanitize", GREEN)}      ASan + UBSan memory safety, leak, and buffer overflow profiling
     {colorize("dbms", GREEN)}          Automated SQL database grading with ephemeral schema injection
@@ -74,6 +75,26 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
     {colorize("NEPHIS_API_KEY", YELLOW)}      Primary API authentication key
     {colorize("ESCHATON_API_URL", YELLOW)}    Custom gateway URL (default: https://nephis.theeducode.com)
+
+{colorize("LAB GRADING & GRANT SCOPES (fork_read vs fork_grade)", BOLD)}
+    Eschaton execution/grading is stateless. For full-stack lab grading (HTTP,
+    sandboxed CLI, and Mnemon SQL assertions) use `thanaton lab grade`:
+    • fork_read:  Grantee can fork and read the lab/database; /grade returns HTTP 403.
+    • fork_grade: Grantee can fork, read, and submit their branch for grading.
+
+{colorize("EXIT CODES", BOLD)}
+    0   Execution/grading request succeeded.
+    1   Provider HTTP error or transport failure (raw status and body printed verbatim).
+    2   CLI usage or validation error (e.g. unknown --suite or missing file).
+
+{colorize("ERROR RESPONSES", BOLD)}
+    400  Validation error (unsupported suite, invalid language ID, or >50 batch test cases).
+    401  Missing or invalid NEPHIS_API_KEY.
+    402  Insufficient credits for requested execution suite.
+    403  Forbidden (insufficient grant scope such as fork_read on grade, or unauthorized tenant).
+    404  Submission token or resource not found.
+    429  Rate limit exceeded; back off and retry.
+    500/502  Gateway or Brain compiler worker error; check `eschatonctl status`.
 
 {colorize("MORE INFORMATION", BOLD)}
     Run {colorize("eschatonctl man <command>", GREEN)} for detailed argument documentation,
@@ -114,7 +135,7 @@ COMMAND_MANS = {
 
     {colorize("--suite SUITE", BOLD)}
         Execution suite engine:
-        • Void: <4ms ultra-fast microkernel (default for C/C++)
+        • Void: in-memory microkernel suite (default for C/C++)
         • Apex: High concurrency parallel runner (Judge0 drop-in)
         • Valgrind: Memory leak & buffer overflow instrumenter
         • Complexity: Empirical hardware Big-O asymptotic analyzer
@@ -124,7 +145,7 @@ COMMAND_MANS = {
         Output raw, machine-readable JSON containing time, memory, stdout, and status.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
-    {colorize("# Example 1: Run C++ solution in <4ms with stdin", DIM)}
+    {colorize("# Example 1: Run C++ solution with stdin", DIM)}
     eschatonctl run solution.cpp --input "40 2"
 
     {colorize("# Example 2: Grade Python submission against expected output", DIM)}
@@ -140,7 +161,7 @@ COMMAND_MANS = {
     "exec": f"""{colorize("ESCHATONCTL-EXEC(1)", BOLD)}             {colorize("User Manual", DIM)}            {colorize("ESCHATONCTL-EXEC(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    eschatonctl-exec - Submit inline code string to live cluster in real-time
+    eschatonctl-exec - Submit inline code string to live cluster
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("eschatonctl exec", GREEN)} [{colorize("--lang", CYAN)} {colorize("LANG", YELLOW)}] [{colorize("--code", CYAN)} {colorize("STRING", YELLOW)}] [{colorize("--input", CYAN)} {colorize("STDIN", YELLOW)}] [{colorize("--json", CYAN)}]
@@ -160,7 +181,7 @@ COMMAND_MANS = {
     "batch": f"""{colorize("ESCHATONCTL-BATCH(1)", BOLD)}            {colorize("User Manual", DIM)}            {colorize("ESCHATONCTL-BATCH(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    eschatonctl-batch - Evaluate up to 50 test cases concurrently in 38ms (Apex fanout)
+    eschatonctl-batch - Evaluate up to 50 test cases concurrently (Apex fanout)
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("eschatonctl batch", GREEN)} [{colorize("FILE", YELLOW)}] [{colorize("--code", CYAN)} {colorize("CODE", YELLOW)}] [{colorize("--tests-file", CYAN)} {colorize("JSON_FILE", YELLOW)}]
@@ -168,8 +189,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Evaluates a solution against up to 50 distinct test cases simultaneously.
-    Instead of serial execution (50 x 50ms = 2500ms), Eschaton fans out across
-    dedicated hypervisor worker threads in 38ms total batch wall time.
+    Latency: Not measured / Not published. We measure on your workload and share raw p50/p95.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--tests-file JSON_FILE", BOLD)}
@@ -225,8 +245,8 @@ COMMAND_MANS = {
                          [{colorize("--expected", CYAN)} {colorize("OUTPUT", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Instantiates an ephemeral in-memory PostgreSQL 16, MySQL 8.4, or SQLite database
-    in <80ms. Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
+    Instantiates an ephemeral in-memory PostgreSQL 16, MySQL 8.4, or SQLite database.
+    Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
     and completely tears down the database sandbox upon completion.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}

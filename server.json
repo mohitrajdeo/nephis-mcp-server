@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.mohitrajdeo/nephis-mcp-server",
   "title": "NEPHIS MCP Server",
-  "description": "MCP server & SDKs for Nephis: code execution, copy-deployment sandboxes (design-partner preview), and six-engine branchable databases. 95 enabled MCP tools; unverified capabilities gated fail-closed.",
-  "version": "1.1.1",
+  "description": "MCP access to the physically verified NEPHIS launch surface. Unverified tools are gated and are not advertised.",
+  "version": "1.1.3",
   "repository": {
     "url": "https://github.com/mohitrajdeo/nephis-mcp-server",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "nephis-mcp-server",
-      "version": "1.1.1",
+      "version": "1.1.3",
       "transport": {
         "type": "stdio"
       }

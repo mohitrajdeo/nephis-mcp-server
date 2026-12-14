@@ -26,7 +26,7 @@ import type {
  *
  * @example
  * ```typescript
- * const sbx = await client.sandboxes.create({ runtime: "microvm", memoryMb: 512 });
+ * const sbx = await client.sandboxes.create({ runtime: "silicon", memoryMb: 512 });
  * const res = await sbx.exec("echo 'hello world'");
  * console.log(res.stdout);
  * await sbx.destroy();
@@ -93,7 +93,7 @@ export class Sandbox {
       cwd: options.cwd,
     };
 
-    const res = await this.client.request<any>("POST", `/v1/sandboxes/${this.id}/exec`, payload);
+    const res = await this.client.request<any>("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/exec`, payload);
     if (typeof res?.exit_code !== "number") {
       throw new Error(`Sandbox exec response missing exit_code: ${JSON.stringify(res)}`);
     }
@@ -205,7 +205,7 @@ export class Sandbox {
    * Pauses all guest threads, reducing host CPU consumption.
    */
   async freeze(): Promise<void> {
-    await this.client.request("POST", `/v1/sandboxes/${this.id}/freeze`);
+    await this.client.request("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/freeze`);
     this.state = "frozen";
   }
 
@@ -213,7 +213,7 @@ export class Sandbox {
    * Resume/unfreeze the sandbox via cgroups v2 (`cgroup.freeze = 0`). Latency: Not measured / not published.
    */
   async unfreeze(): Promise<void> {
-    await this.client.request("POST", `/v1/sandboxes/${this.id}/wake`);
+    await this.client.request("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/wake`);
     this.state = "running";
   }
 
@@ -221,7 +221,7 @@ export class Sandbox {
    * Scale the sandbox to zero (stasis is 0 CR per the live rate card). Hibernates guest RAM into an NVMe snapshot.
    */
   async sleep(): Promise<void> {
-    await this.client.request("POST", `/v1/sandboxes/${this.id}/sleep`);
+    await this.client.request("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/sleep`);
     this.state = "sleeping";
   }
 
@@ -230,7 +230,7 @@ export class Sandbox {
    * Restores exact register and RAM state prior to hibernation.
    */
   async wake(): Promise<void> {
-    await this.client.request("POST", `/v1/sandboxes/${this.id}/wake`);
+    await this.client.request("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/wake`);
     this.state = "running";
   }
 
@@ -238,7 +238,7 @@ export class Sandbox {
    * Fetch and synchronize the latest state, IP, and timestamps from the Thanaton daemon.
    */
   async refresh(): Promise<Sandbox> {
-    const meta = await this.client.request<SandboxMetadata>("GET", `/v1/sandboxes/${this.id}`);
+    const meta = await this.client.request<SandboxMetadata>("GET", `/v1/sandboxes/${encodeURIComponent(this.id)}`);
     this.state = meta.state;
     this.lastActiveAt = meta.last_active_at;
     return this;
@@ -248,7 +248,7 @@ export class Sandbox {
    * Retrieve WebSocket PTY gateway connection details for real-time interactive terminal access.
    */
   async ptyInfo(): Promise<PTYInfo> {
-    return this.client.request<PTYInfo>("GET", `/v1/sandboxes/${this.id}/pty`);
+    return this.client.request<PTYInfo>("GET", `/v1/sandboxes/${encodeURIComponent(this.id)}/pty`);
   }
 
   /**
@@ -268,7 +268,7 @@ export class Sandbox {
       protocol,
       service_name: serviceName,
     };
-    return this.client.request<PortForwarding>("POST", `/v1/sandboxes/${this.id}/ports`, payload);
+    return this.client.request<PortForwarding>("POST", `/v1/sandboxes/${encodeURIComponent(this.id)}/ports`, payload);
   }
 
   /**
@@ -277,7 +277,7 @@ export class Sandbox {
   async listPorts(): Promise<PortForwarding[]> {
     const res = await this.client.request<{ ports: PortForwarding[] }>(
       "GET",
-      `/v1/sandboxes/${this.id}/ports`
+      `/v1/sandboxes/${encodeURIComponent(this.id)}/ports`
     );
     return res.ports || [];
   }
@@ -288,7 +288,7 @@ export class Sandbox {
    * @param hostPort - Host port number to release
    */
   async closePort(hostPort: number): Promise<void> {
-    await this.client.request("DELETE", `/v1/sandboxes/${this.id}/ports/${hostPort}`);
+    await this.client.request("DELETE", `/v1/sandboxes/${encodeURIComponent(this.id)}/ports/${encodeURIComponent(String(hostPort))}`);
   }
 
   /**
@@ -374,7 +374,7 @@ export class Sandbox {
    * unmount cgroups, and permanently reclaim sandbox resources. Destructive: the sandbox is removed.
    */
   async destroy(): Promise<void> {
-    await this.client.request("DELETE", `/v1/sandboxes/${this.id}`);
+    await this.client.request("DELETE", `/v1/sandboxes/${encodeURIComponent(this.id)}`);
     this.state = "stopped";
   }
 }

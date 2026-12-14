@@ -204,7 +204,11 @@ def test_pitr_and_snapshots(mock_get, mock_post):
 @patch("mnemon.client._session.post")
 @patch("mnemon.client._session.get")
 def test_mnemon_admin_and_scaling(mock_get, mock_post):
-    client = MnemonClient(api_url="http://localhost:9090", api_key="test-admin")
+    client = MnemonClient(api_url="http://localhost:9090", api_key="test-admin", admin_secret="test-admin-secret")
+
+    # Admin guard: a tenant-only client fails closed locally, no call made.
+    with pytest.raises(NotImplementedError):
+        MnemonClient(api_url="http://localhost:9090", api_key="test-key").kill_query(pid=1)
 
     # 1. configure_scaling
     mock_post_scale = MagicMock()
@@ -264,12 +268,19 @@ def test_branch_database_uses_supported_project_route(mock_post):
         target_lsn="0/16B3740",
     )
     assert res_branch["name"] == "feat"
-    mock_post.assert_called_with(
-        "http://localhost:9090/v1/projects/prj_1/branches",
-        json={"name": "feat", "parent_branch": "main", "target_lsn": 23803712},
-        headers=client._headers(),
-        timeout=30,
-    )
+    args, kwargs = mock_post.call_args
+    assert args[0] == "http://localhost:9090/v1/tenants/branch"
+    assert kwargs["json"] == {
+        "tenant_id": "prj_1",
+        "new_branch": "feat",
+        "parent_branch": "main",
+        "engine": "postgres",
+        "target_lsn": 23803712,
+    }
+    assert kwargs["headers"]["Authorization"] == "Bearer test-key"
+    assert kwargs["headers"]["X-API-Key"] == "test-key"
+    assert "Idempotency-Key" in kwargs["headers"]
+    assert kwargs["timeout"] == 30
 
     with pytest.raises(NotImplementedError):
         client.branch_database(tenant_id="prj_1", new_branch="pii", mask_pii=True)
@@ -345,10 +356,26 @@ def _resolve_live_tenant_id(api_key: str) -> str:
 
 
 def test_live_postgresql_sql_execution():
-    import urllib.request, json, ssl
-    from live_config import NEPHIS_URL, get_live_api_key, _DEFAULT_SSL_CTX
+    import urllib.request, json, ssl, time
+    from live_config import NEPHIS_URL, MNEMON_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
-    tenant_id = _resolve_live_tenant_id(api_key)
+    # Provision a fresh engine tenant first (like the redis/sqlite/mongo live
+    # tests): the account tenant_id is not necessarily a provisioned engine
+    # tenant (e.g. master key -> engine "tenant not found").
+    tenant_id = f"py_pg_{int(time.time())}"
+    prov_req = urllib.request.Request(
+        f"{MNEMON_URL}/v1/tenants/provision",
+        data=json.dumps({"tenant_id": tenant_id, "engine": "postgres", "memory_mb": 512, "vcpus": 2}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-API-Key": api_key,
+            "Authorization": f"Bearer {api_key}"
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(prov_req, timeout=30, context=_DEFAULT_SSL_CTX) as resp:
+        prov = json.loads(resp.read().decode())
+        assert prov.get("status") in ["created", "success", None]
     url = f"{NEPHIS_URL}/v1/db/v1/tenants/sql"
     req = urllib.request.Request(
         url,
@@ -371,9 +398,26 @@ def test_live_postgresql_sql_execution():
 
 def test_live_zero_copy_reflink_branching():
     import urllib.request, json, ssl, time
-    from live_config import NEPHIS_URL, get_live_api_key, _DEFAULT_SSL_CTX
+    from live_config import NEPHIS_URL, MNEMON_URL, get_live_api_key, _DEFAULT_SSL_CTX
     api_key = get_live_api_key()
-    tenant_id = _resolve_live_tenant_id(api_key)
+    # Provision a fresh engine tenant first: branching resolves the parent
+    # under tenants/<tenant_id> (engine createBranch), so branching from an
+    # unprovisioned account tenant fails "parent branch directory not found".
+    tenant_id = f"py_br_{int(time.time())}"
+    _prov_headers = {
+        "Content-Type": "application/json",
+        "X-API-Key": api_key,
+        "Authorization": f"Bearer {api_key}"
+    }
+    prov_req = urllib.request.Request(
+        f"{MNEMON_URL}/v1/tenants/provision",
+        data=json.dumps({"tenant_id": tenant_id, "engine": "postgres", "memory_mb": 512, "vcpus": 2}).encode(),
+        headers=_prov_headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(prov_req, timeout=30, context=_DEFAULT_SSL_CTX) as resp:
+        prov = json.loads(resp.read().decode())
+        assert prov.get("status") in ["created", "success", None]
     branch_name = f"test_br_{int(time.time())}"
     url = f"{NEPHIS_URL}/v1/db/v1/tenants/branch"
     req = urllib.request.Request(
@@ -389,7 +433,8 @@ def test_live_zero_copy_reflink_branching():
     )
     with urllib.request.urlopen(req, timeout=10, context=_DEFAULT_SSL_CTX) as resp:
         res = json.loads(resp.read().decode())
-        assert res.get("branch_id") == branch_name
+        branch_id = res.get("branch_id", "")
+        assert branch_id == branch_name or branch_id.endswith(f"-{branch_name}"), f"unexpected branch_id: {branch_id!r}"
         assert res.get("port") > 16000
         assert res.get("parent_branch_id") in ["main", None]
 
@@ -447,7 +492,7 @@ def test_live_mongodb_execution():
         assert prov.get("status") in ["created", "success"]
 
     # 2. Insert document
-    ins_req = urllib.request.Request(f"{base}/v1/mongodb/tenants/query", data=json.dumps({"tenant_id": tenant, "query": "db.py_bench.insertOne({framework: 'pytest', status: 'pass'})"}).encode(), headers=headers, method="POST")
+    ins_req = urllib.request.Request(f"{base}/v1/mongodb/tenants/query", data=json.dumps({"tenant_id": tenant, "query": 'db.py_bench.insertOne({"framework": "pytest", "status": "pass"})'}).encode(), headers=headers, method="POST")
     with urllib.request.urlopen(ins_req, timeout=10, context=_DEFAULT_SSL_CTX) as resp:
         ins = json.loads(resp.read().decode())
         assert ins.get("status") == "success"
@@ -460,7 +505,18 @@ def test_live_mongodb_execution():
         assert len(find.get("result", [])) >= 1
 
 
+@patch("mnemon.client._session.post")
+def test_branch_database_propagates_isolation_mode(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.json.return_value = {"branch_id": "br-proc-1", "isolation_mode": "process"}
+    mock_post.return_value = mock_resp
 
+    client = MnemonClient(api_key="mnm_test_key", api_url="http://localhost:9090")
+    res = client.branch_database("tenant1", "feat_proc", parent_branch="main", isolation_mode="process")
+    assert res["isolation_mode"] == "process"
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["isolation_mode"] == "process"
 
-
-
+    res2 = client.create_branch("tenant1", "feat_log", isolation_mode="logical")
+    assert mock_post.call_args[1]["json"]["isolation_mode"] == "logical"

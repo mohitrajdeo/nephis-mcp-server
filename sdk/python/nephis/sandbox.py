@@ -1,3 +1,4 @@
+import urllib.parse
 """Sandbox representation and execution methods."""
 
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ class ExecResult:
 
 
 class Sandbox:
-    """An isolated Ananke execution sandbox (Silicon Isolate or MicroVM)."""
+    """An isolated Ananke execution sandbox (Silicon Isolate or copy-deployment runtime)."""
 
     def __init__(self, client: "Client", data: Dict[str, Any]):
         self._client = client
@@ -48,7 +49,7 @@ class Sandbox:
             "command": command,
             "timeout_ms": timeout_ms
         }
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/exec", body=payload)
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/exec", body=payload)
         if "exit_code" not in res or res["exit_code"] is None:
             raise RuntimeError(f"Sandbox exec response missing exit_code: {res}")
         if "duration_ms" not in res or res["duration_ms"] is None:
@@ -62,26 +63,26 @@ class Sandbox:
 
     def freeze(self) -> Dict[str, Any]:
         """Freeze execution via Cgroups v2 (pauses all threads, consumption)."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/freeze")
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/freeze")
         self.state = "frozen"
         return res
 
     def unfreeze(self) -> Dict[str, Any]:
         """Resume execution via wake/unfreeze."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/wake")
         self.state = "running"
         return res
 
     def refresh(self) -> "Sandbox":
         """Refresh current sandbox state from the daemon."""
-        data = self._client._request("GET", f"/v1/sandboxes/{self.id}")
+        data = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}")
         self._update_from_data(data)
         return self
 
     def pty_info(self) -> Dict[str, Any]:
         """Fetch interactive PTY terminal connection metadata and WebSocket endpoint."""
         try:
-            return self._client._request("GET", f"/v1/sandboxes/{self.id}/pty")
+            return self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/pty")
         except Exception as exc:
             raise RuntimeError(
                 "pty_info failed: %s. No PTY session is confirmed." % exc
@@ -92,16 +93,16 @@ class Sandbox:
         payload: Dict[str, Any] = {"guest_port": guest_port, "protocol": protocol}
         if service_name:
             payload["service_name"] = service_name
-        return self._client._request("POST", f"/v1/sandboxes/{self.id}/ports", body=payload)
+        return self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports", body=payload)
 
     def list_ports(self) -> List[Dict[str, Any]]:
         """List all active Layer 4 TCP port mappings for this sandbox."""
-        res = self._client._request("GET", f"/v1/sandboxes/{self.id}/ports")
+        res = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports")
         return res.get("ports", []) if isinstance(res, dict) else []
 
     def close_port(self, host_port: int) -> Dict[str, Any]:
         """Close an active Layer 4 TCP port mapping."""
-        return self._client._request("DELETE", f"/v1/sandboxes/{self.id}/ports/{host_port}")
+        return self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports/{int(host_port)}")
 
     def sql(self, query: str) -> List[Dict[str, Any]]:
         """Execute SQL against the sandbox's attached Mnemon PostgreSQL database."""
@@ -109,7 +110,7 @@ class Sandbox:
 
     def destroy(self) -> Dict[str, Any]:
         """Terminate processes, clean up database, and release sandbox cgroups/ports."""
-        res = self._client._request("DELETE", f"/v1/sandboxes/{self.id}")
+        res = self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}")
         self.state = "stopped"
         return res
 

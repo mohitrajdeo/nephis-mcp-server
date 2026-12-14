@@ -1,15 +1,50 @@
 #!/usr/bin/env python3
-"""Eschaton CLI Launcher"""
-import os
+"""Eschaton CLI Launcher
+
+Routes `eschatonctl man [COMMAND]` to the local manual-page provider and
+delegates all other commands to the SDK CLI (`sdk/python/eschaton/cli.py`).
+"""
 import sys
 from pathlib import Path
 
 current_dir = Path(__file__).resolve().parent
-sdk_python_dir = current_dir.parent / "python"
-if str(sdk_python_dir) not in sys.path:
-    sys.path.insert(0, str(sdk_python_dir))
+if str(current_dir) not in sys.path:
+    sys.path.insert(0, str(current_dir))
+for _candidate in (current_dir.parent / "sdk" / "python", current_dir.parent / "python"):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
 
-from eschaton.cli import main
+from _cli_util import extract_global_flags
+
+
+def dispatch(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    remaining, _flags = extract_global_flags(argv, keep_json=True)
+    first_non_flag = next((a for a in remaining if not a.startswith("-")), None)
+    if first_non_flag == "man" and remaining and remaining[0] == "man":
+        from eschatonctl_man import print_man_page
+
+        cmd = remaining[1] if len(remaining) > 1 else None
+        print_man_page(cmd)
+        return
+
+    try:
+        from eschaton.cli import main
+    except ModuleNotFoundError as exc:
+        print(
+            "eschatonctl: Nephis Python SDK (`eschaton.cli`) is not installed. "
+            "Install sdk/python or run `eschatonctl man` to view the manual.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+    saved_argv = sys.argv
+    sys.argv = [saved_argv[0]] + remaining
+    try:
+        main()
+    finally:
+        sys.argv = saved_argv
+
 
 if __name__ == "__main__":
-    main()
+    dispatch()

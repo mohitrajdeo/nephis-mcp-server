@@ -1,3 +1,4 @@
+import urllib.parse
 """Sandbox representation and execution methods."""
 
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class ExecResult:
-    """Result of a command executed inside a Thanaton MicroVM sandbox."""
+    """Result of a command executed inside a Thanaton sandbox."""
     stdout: str
     stderr: str
     exit_code: int
@@ -21,7 +22,7 @@ class ExecResult:
 
 
 class Sandbox:
-    """An isolated Thanaton execution sandbox (KVM MicroVM or Silicon Isolate)."""
+    """An isolated Thanaton execution sandbox (copy deployment; design-partner preview)."""
 
     def __init__(self, client: "Client", data: Dict[str, Any]):
         self._client = client
@@ -30,7 +31,7 @@ class Sandbox:
     def _update_from_data(self, data: Dict[str, Any]) -> None:
         self.id: str = data.get("id", "")
         self.tenant_id: str = data.get("tenant_id", "")
-        self.runtime: str = data.get("runtime", "microvm")
+        self.runtime: str = data.get("runtime", "")
         self.box_id: int = data.get("box_id", 0)
         self.pid: int = data.get("pid", 0)
         self.has_db: bool = data.get("has_db", False)
@@ -69,7 +70,7 @@ class Sandbox:
         if target_node:
             payload["target_node"] = target_node
 
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/exec", body=payload)
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/exec", body=payload)
         if not isinstance(res, dict) or res.get("exit_code") is None:
             raise RuntimeError(f"Sandbox exec response missing exit_code: {res!r}")
         duration_raw = res.get("duration_ms")
@@ -112,60 +113,60 @@ class Sandbox:
 
     def freeze(self) -> Dict[str, Any]:
         """Freeze execution via Cgroups v2 (pauses all guest vCPU threads, consumption)."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/freeze")
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/freeze")
         self.state = "frozen"
         return res
 
     def unfreeze(self) -> Dict[str, Any]:
         """Resume execution via wake/unfreeze."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/wake")
         self.state = "running"
         return res
 
     def sleep(self) -> Dict[str, Any]:
-        """Scale MicroVM to zero (hibernates to NVMe snapshot, , $0 cost)."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/sleep")
+        """Scale sandbox to zero (hibernates to NVMe snapshot; stasis is 0 CR per the live rate card)."""
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/sleep")
         self.state = "sleeping"
         return res
 
     def wake(self) -> Dict[str, Any]:
-        """Request wake of a MicroVM from its NVMe snapshot."""
-        res = self._client._request("POST", f"/v1/sandboxes/{self.id}/wake")
+        """Request wake of a sandbox from its snapshot (latency reported by the provider, if measured)."""
+        res = self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/wake")
         self.state = "running"
         return res
 
     def refresh(self) -> "Sandbox":
         """Refresh current sandbox state from the daemon."""
-        data = self._client._request("GET", f"/v1/sandboxes/{self.id}")
+        data = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}")
         self._update_from_data(data)
         return self
 
     def pty_info(self) -> Dict[str, Any]:
         """Fetch interactive PTY terminal connection metadata and WebSocket endpoint."""
-        return self._client._request("GET", f"/v1/sandboxes/{self.id}/pty")
+        return self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/pty")
 
     def expose_port(self, guest_port: int, protocol: str = "tcp", service_name: Optional[str] = None) -> Dict[str, Any]:
         """Expose a guest port via Layer 4 raw TCP forwarding (e.g. Postgres port 5432)."""
         payload: Dict[str, Any] = {"guest_port": guest_port, "protocol": protocol}
         if service_name:
             payload["service_name"] = service_name
-        return self._client._request("POST", f"/v1/sandboxes/{self.id}/ports", body=payload)
+        return self._client._request("POST", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports", body=payload)
 
     def list_ports(self) -> List[Dict[str, Any]]:
         """List all active Layer 4 TCP port mappings for this sandbox."""
-        res = self._client._request("GET", f"/v1/sandboxes/{self.id}/ports")
+        res = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports")
         return res.get("ports", []) if isinstance(res, dict) else []
 
     def close_port(self, host_port: int) -> Dict[str, Any]:
         """Close an active Layer 4 TCP port mapping."""
-        return self._client._request("DELETE", f"/v1/sandboxes/{self.id}/ports/{host_port}")
+        return self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}/ports/{int(host_port)}")
 
     def create_ram_snapshot(self, warm_packages: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Capture running guest RAM state directly to high-speed /dev/shm in ."""
+        """Capture running guest RAM state directly to /dev/shm. Latency: Not published."""
         return self._client.create_ram_snapshot(self.id, warm_packages=warm_packages)
 
     def restore_ram_snapshot(self, snapshot_id: str) -> Dict[str, Any]:
-        """Restore this sandbox from a pre-warmed RAM snapshot in ."""
+        """Restore this sandbox from a pre-warmed RAM snapshot."""
         return self._client.restore_ram_snapshot(snapshot_id, sandbox_id=self.id)
 
     def configure_secret_shield(self, action: str = "get") -> Dict[str, Any]:
@@ -178,7 +179,7 @@ class Sandbox:
 
     def destroy(self) -> Dict[str, Any]:
         """Terminate processes, clean up database, and release sandbox resources."""
-        res = self._client._request("DELETE", f"/v1/sandboxes/{self.id}")
+        res = self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(self.id), safe='')}")
         self.state = "stopped"
         return res
 

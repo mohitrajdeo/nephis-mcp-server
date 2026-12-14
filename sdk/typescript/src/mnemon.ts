@@ -1,3 +1,13 @@
+import { randomUUID } from "node:crypto";
+import {
+  attachResponseWarnings,
+  emitDebugEvent,
+  extractResponseWarnings,
+  generateRequestId,
+  getHeaderCI,
+  parseErrorMeta,
+  type DebugHook,
+} from "./obs.js";
 /**
  * Mnemon-DB TypeScript SDK - High-Throughput Serverless PostgreSQL Client
  *
@@ -15,11 +25,14 @@ declare const process: any;
 
 export interface MnemonClientOptions {
   apiUrl?: string;
+  baseUrl?: string;
   apiKey?: string;
   adminSecret?: string;
   proxyHost?: string;
   proxyPort?: number;
   timeoutMs?: number;
+  requestId?: string;
+  debugHook?: DebugHook;
 }
 
 export interface TenantStatus {
@@ -65,27 +78,45 @@ export class MnemonError extends Error {
   public requestId: string;
   public retryAfter?: number;
   public errorCode?: string;
+  public service: string;
   public remediation: string;
+  public warnings: string[];
 
   constructor(
     message: string,
     public statusCode?: number,
     public responseBody?: string,
-    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string } = {}
+    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string; service?: string; warnings?: string[] } = {}
   ) {
     super(message);
     this.name = "MnemonError";
     this.requestId = meta.requestId || "";
     this.retryAfter = meta.retryAfter;
     this.errorCode = meta.errorCode;
-    this.remediation = meta.remediation || (statusCode === 401 || statusCode === 403
-      ? "Check MNEMON_API_KEY or NEPHIS_API_KEY."
-      : statusCode === 402
-        ? "Credits exhausted. Inspect balance via /v1/account/usage."
-        : statusCode === 429
-          ? "Rate limit exceeded. Wait for Retry-After."
-          : "Verify request parameters and check Mnemon service status.");
+    this.service = meta.service || "mnemon";
+    this.warnings = meta.warnings ? [...meta.warnings] : [];
+    this.remediation = meta.remediation || (statusCode === 400
+      ? "Validation error. Verify isolation_mode ('logical'|'process'), execution_mode ('sandbox'), engine, and request payload."
+      : statusCode === 401
+        ? "Invalid or missing API key. Check MNEMON_API_KEY or NEPHIS_API_KEY."
+        : statusCode === 402
+          ? "Credits exhausted or tier upgrade required (isolation_mode='process' requires a paid tier; use 'logical' on free tier or upgrade). Inspect balance via /v1/account/usage."
+          : statusCode === 403
+            ? "Forbidden. Verify tenant permissions, grant scope, or tier limits (isolation_mode='process' requires a paid tier)."
+            : statusCode === 404
+              ? "Project, tenant, or branch not found. Verify IDs and endpoint path."
+              : statusCode === 409
+                ? "Branch or resource already exists. Choose a unique name or delete the existing branch."
+                : statusCode === 429
+                  ? "Rate limit exceeded. Wait for Retry-After."
+                  : statusCode !== undefined && statusCode >= 500
+                    ? "Mnemon backend error. Capture requestId and inspect gateway/daemon health."
+                    : "Verify request parameters and check Mnemon service status.");
   }
+
+  get status_code(): number | undefined { return this.statusCode; }
+  get error_code(): string { return this.errorCode || ""; }
+  get request_id(): string { return this.requestId; }
 }
 
 /**
@@ -104,6 +135,10 @@ export class MnemonClient {
   private proxyHost: string;
   private proxyPort: number;
   private timeoutMs: number;
+  public defaultRequestId?: string;
+  public debugHook?: DebugHook;
+  public lastRequestId: string = "";
+  public lastWarnings: string[] = [];
 
   constructor(options: MnemonClientOptions = {}) {
     const envUrl = typeof process !== "undefined" && process.env ? process.env.MNEMON_API_URL : undefined;
@@ -111,12 +146,14 @@ export class MnemonClient {
       ? (process.env.MNEMON_API_KEY || process.env.NEPHIS_API_KEY)
       : undefined;
 
-    this.apiUrl = (options.apiUrl || envUrl || "https://db.theeducode.com").replace(/\/+$/, "");
+    this.apiUrl = (options.apiUrl || options.baseUrl || envUrl || "https://db.theeducode.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey || envKey;
     this.adminSecret = options.adminSecret;
     this.proxyHost = options.proxyHost || (() => { try { return new URL(this.apiUrl).hostname || "127.0.0.1"; } catch { return "127.0.0.1"; } })();
     this.proxyPort = options.proxyPort || 5432;
     this.timeoutMs = options.timeoutMs || 120000;
+    this.defaultRequestId = options.requestId;
+    this.debugHook = options.debugHook;
   }
 
   private getHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -157,8 +194,15 @@ export class MnemonClient {
     }
 
     const headers = this.getHeaders(options.headers);
+    const sentReqId =
+      getHeaderCI(headers, "X-Request-ID") ||
+      this.defaultRequestId ||
+      generateRequestId("mnemon");
+    headers["X-Request-ID"] = sentReqId;
+    this.lastRequestId = sentReqId;
+    this.lastWarnings = [];
     if (method.toUpperCase() === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
-      headers["Idempotency-Key"] = crypto.randomUUID();
+      headers["Idempotency-Key"] = randomUUID();
     }
     let body: any = undefined;
 
@@ -175,6 +219,15 @@ export class MnemonClient {
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const started = Date.now();
+      emitDebugEvent(this.debugHook, {
+        phase: "request",
+        service: "mnemon",
+        method: method.toUpperCase(),
+        url,
+        requestId: sentReqId,
+        attempt: attempt + 1,
+      });
       try {
         const res = await fetch(url, {
           method,
@@ -182,38 +235,98 @@ export class MnemonClient {
           body,
           signal: controller.signal,
         });
+        const durationMs = Date.now() - started;
 
         if (!res.ok) {
           const errText = await res.text();
-          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
-          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
-          const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : undefined;
-          let errorCode: string | undefined;
-          try {
-            const parsedErr = JSON.parse(errText);
-            errorCode = parsedErr?.error_code || parsedErr?.code;
-          } catch {}
-          const tracePart = reqId ? `, request_id=${reqId}` : "";
+          const meta = parseErrorMeta(res.headers, errText, sentReqId, "mnemon");
+          this.lastRequestId = meta.requestId;
+          this.lastWarnings = meta.warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "error",
+            service: "mnemon",
+            method: method.toUpperCase(),
+            url,
+            requestId: meta.requestId,
+            statusCode: res.status,
+            durationMs,
+            errorCode: meta.errorCode,
+            warnings: meta.warnings,
+          });
+          const tracePart = meta.requestId ? `, request_id=${meta.requestId}` : "";
           throw new MnemonError(
             `Mnemon API error ${res.status}${tracePart}: ${errText}`,
             res.status,
             errText,
-            { requestId: reqId, retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined, errorCode }
+            meta
           );
         }
 
+        const respReqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || sentReqId;
+        this.lastRequestId = respReqId;
+
         if (options.binaryResponse) {
+          const warnings = extractResponseWarnings(res.headers);
+          this.lastWarnings = warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: "mnemon",
+            method: method.toUpperCase(),
+            url,
+            requestId: respReqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
           const ab = await res.arrayBuffer();
           return new Uint8Array(ab) as any;
         }
 
         const text = await res.text();
         if (!text || text.trim() === "") {
-          return {} as T;
+          const warnings = extractResponseWarnings(res.headers);
+          this.lastWarnings = warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: "mnemon",
+            method: method.toUpperCase(),
+            url,
+            requestId: respReqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
+          return (warnings.length ? { _warnings: warnings } : {}) as T;
         }
         try {
-          return JSON.parse(text) as T;
+          const parsed = JSON.parse(text);
+          const warnings = extractResponseWarnings(res.headers, parsed);
+          this.lastWarnings = warnings;
+          attachResponseWarnings(parsed, warnings);
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: "mnemon",
+            method: method.toUpperCase(),
+            url,
+            requestId: respReqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
+          return parsed as T;
         } catch {
+          const warnings = extractResponseWarnings(res.headers);
+          this.lastWarnings = warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: "mnemon",
+            method: method.toUpperCase(),
+            url,
+            requestId: respReqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
           return text as any;
         }
       } catch (err: any) {
@@ -225,7 +338,24 @@ export class MnemonClient {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
-        throw err;
+        const durationMs = Date.now() - started;
+        const errCode = err?.name === "AbortError" ? "REQUEST_TIMEOUT" : "CONNECTION_ERROR";
+        emitDebugEvent(this.debugHook, {
+          phase: "error",
+          service: "mnemon",
+          method: method.toUpperCase(),
+          url,
+          requestId: sentReqId,
+          statusCode: 0,
+          durationMs,
+          errorCode: errCode,
+        });
+        throw new MnemonError(
+          `Mnemon request failed: ${err?.message || String(err)}`,
+          0,
+          undefined,
+          { requestId: sentReqId, errorCode: errCode, service: "mnemon" }
+        );
       } finally {
         clearTimeout(timeout);
       }
@@ -279,12 +409,24 @@ export class MnemonClient {
   async branchDatabase(
     tenantId: string,
     newBranch: string,
-    options: string | { parentBranch?: string; maskPii?: boolean; targetLsn?: string; engine?: import("./types.js").DatabaseEngine } = "main"
+    options: string | { parentBranch?: string; maskPii?: boolean; targetLsn?: string; engine?: import("./types.js").DatabaseEngine; isolationMode?: import("./types.js").IsolationMode; isolation_mode?: import("./types.js").IsolationMode; executionMode?: import("./types.js").ExecutionMode; execution_mode?: import("./types.js").ExecutionMode; databases?: string[]; grants?: import("./types.js").LabGrant[] } = "main"
   ): Promise<any> {
     const parentBranch = typeof options === "string" ? options : (options.parentBranch ?? "main");
     const maskPii = typeof options === "object" ? Boolean(options.maskPii) : false;
     const targetLsn = typeof options === "object" ? options.targetLsn : undefined;
     const engine = typeof options === "object" ? (options.engine || "postgres") : "postgres";
+    const isolationMode = typeof options === "object" ? (options.isolationMode || options.isolation_mode) : undefined;
+    const executionMode = typeof options === "object" ? (options.executionMode || options.execution_mode) : undefined;
+    if (isolationMode !== undefined && isolationMode !== "logical" && isolationMode !== "process") {
+      throw new Error(`invalid isolation_mode; must be "logical" or "process"`);
+    }
+    if (executionMode !== undefined && executionMode !== "sandbox") {
+      throw new Error(`execution_mode must be "sandbox"; got ${JSON.stringify(executionMode)}.`);
+    }
+    if (typeof options === "object" && options.grants !== undefined &&
+        (!Array.isArray(options.grants) || options.grants.some((g) => g !== "fork_read" && g !== "fork_grade"))) {
+      throw new Error(`grants must be a subset of ["fork_read", "fork_grade"]; got ${JSON.stringify(options.grants)}.`);
+    }
 
     const payload: any = {
       tenant_id: tenantId,
@@ -293,6 +435,18 @@ export class MnemonClient {
       mask_pii: maskPii,
       engine,
     };
+    if (isolationMode) {
+      payload.isolation_mode = isolationMode;
+    }
+    if (executionMode) {
+      payload.execution_mode = executionMode;
+    }
+    if (typeof options === "object" && options.databases !== undefined) {
+      payload.databases = options.databases;
+    }
+    if (typeof options === "object" && options.grants !== undefined) {
+      payload.grants = options.grants;
+    }
     if (targetLsn) {
       payload.target_lsn = targetLsn;
     }
@@ -302,6 +456,46 @@ export class MnemonClient {
       res.connection_string = res.uri || res.dsn;
     }
     return res;
+  }
+
+  /**
+   * Create a project branch via POST /v1/projects/{id}/branches on this
+   * client's Mnemon host. `isolationMode` is "logical" or "process"
+   * (free tier: "logical" only, enforced by the backend); `databases`
+   * selectively binds engines for env injection.
+   */
+  async createProjectBranch(
+    projectId: string,
+    options: import("./types.js").CreateBranchOptions = {}
+  ): Promise<import("./types.js").BranchCreateResult> {
+    const isolationMode = options.isolationMode ?? (options as any).isolation_mode;
+    if (isolationMode !== undefined && isolationMode !== "logical" && isolationMode !== "process") {
+      throw new Error(`invalid isolation_mode; must be "logical" or "process"`);
+    }
+    const executionMode = options.executionMode ?? (options as any).execution_mode;
+    if (executionMode !== undefined && executionMode !== "sandbox") {
+      throw new Error(`execution_mode must be "sandbox"; got ${JSON.stringify(executionMode)}.`);
+    }
+    if (options.grants !== undefined &&
+        (!Array.isArray(options.grants) || options.grants.some((g) => g !== "fork_read" && g !== "fork_grade"))) {
+      throw new Error(`grants must be a subset of ["fork_read", "fork_grade"]; got ${JSON.stringify(options.grants)}.`);
+    }
+    const payload: Record<string, any> = {};
+    const name = options.name ?? options.branch;
+    if (name !== undefined) payload.name = name;
+    const parent = options.parentBranch ?? (options as any).parent_branch;
+    if (parent !== undefined) payload.parent_branch = parent;
+    if (isolationMode !== undefined) payload.isolation_mode = isolationMode;
+    if (executionMode !== undefined) payload.execution_mode = executionMode;
+    if (options.databases !== undefined) payload.databases = options.databases;
+    if (options.grants !== undefined) payload.grants = options.grants;
+    const targetLsn = (options as any).targetLsn ?? (options as any).target_lsn;
+    if (targetLsn !== undefined) payload.target_lsn = targetLsn;
+    return this.request<import("./types.js").BranchCreateResult>(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/branches`,
+      { body: payload }
+    );
   }
 
   async mergeBranch(
@@ -383,6 +577,14 @@ export class MnemonClient {
     return this.request<SearchResult>("POST", "/v1/tenants/search", { body: payload });
   }
 
+  private _encodeStorageKey(key: string): string {
+    const segments = String(key).split("/").filter((s) => s.length > 0);
+    if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
+      throw new MnemonError(`Invalid storage key '${key}': path traversal segments are not allowed.`, 400);
+    }
+    return segments.map((s) => encodeURIComponent(s)).join("/");
+  }
+
   async storagePut(
     tenantId: string,
     branch: string,
@@ -390,21 +592,24 @@ export class MnemonClient {
     data: Uint8Array | string,
     contentType: string = "application/octet-stream"
   ): Promise<any> {
-    return this.request("PUT", `/storage/v1/${tenantId}/${branch}/object/${key}`, {
+    const safeKey = this._encodeStorageKey(key);
+    return this.request("PUT", `/storage/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(branch)}/object/${safeKey}`, {
       body: data,
       headers: { "Content-Type": contentType },
     });
   }
 
   async storageGet(tenantId: string, branch: string, key: string): Promise<Uint8Array> {
-    return this.request<Uint8Array>("GET", `/storage/v1/${tenantId}/${branch}/object/${key}`, {
+    const safeKey = this._encodeStorageKey(key);
+    return this.request<Uint8Array>("GET", `/storage/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(branch)}/object/${safeKey}`, {
       binaryResponse: true,
     });
   }
 
   async storageDelete(tenantId: string, branch: string, key: string): Promise<boolean> {
+    const safeKey = this._encodeStorageKey(key);
     try {
-      await this.request("DELETE", `/storage/v1/${tenantId}/${branch}/object/${key}`);
+      await this.request("DELETE", `/storage/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(branch)}/object/${safeKey}`);
       return true;
     } catch (err: any) {
       if (err instanceof MnemonError && err.statusCode === 404) {
@@ -419,11 +624,11 @@ export class MnemonClient {
     table: string,
     params?: Record<string, string>
   ): Promise<any[]> {
-    return this.request<any[]>("GET", `/rest/v1/${tenantId}/${table}`, { params });
+    return this.request<any[]>("GET", `/rest/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(table)}`, { params });
   }
 
   async restInsert(tenantId: string, table: string, payload: any): Promise<any> {
-    return this.request("POST", `/rest/v1/${tenantId}/${table}`, { body: payload });
+    return this.request("POST", `/rest/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(table)}`, { body: payload });
   }
 
   async query(

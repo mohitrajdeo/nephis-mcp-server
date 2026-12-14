@@ -1,6 +1,7 @@
 """Ananke HTTP Client using standard library urllib."""
 
 import json
+import time
 import os
 import urllib.error
 import urllib.parse
@@ -21,6 +22,58 @@ def _build_ssl_context() -> ssl.SSLContext:
 
 _DEFAULT_SSL_CTX = _build_ssl_context()
 
+ISOLATION_MODES = ("logical", "process")
+LAB_GRANTS = ("fork_read", "fork_grade")
+DATABASE_ENGINES = ("postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant")
+
+
+def _assert_isolation_mode(value: Optional[str]) -> None:
+    if value is not None and value not in ISOLATION_MODES:
+        raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+
+
+def _assert_execution_mode(value: Optional[str]) -> None:
+    if value is not None and value != "sandbox":
+        raise ValueError(f'execution_mode must be "sandbox"; got {value!r}.')
+
+
+def _assert_lab_grants(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(g not in LAB_GRANTS for g in value)):
+        raise ValueError(f'grants must be a subset of ["fork_read", "fork_grade"]; got {value!r}.')
+
+
+def _assert_databases(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(str(d).lower() not in DATABASE_ENGINES for d in value)):
+        raise ValueError(f'databases must be a subset of ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]; got {value!r}.')
+
+
+def _branch_payload(
+    name: Optional[str] = None,
+    parent_branch: Optional[str] = None,
+    isolation_mode: Optional[str] = None,
+    execution_mode: Optional[str] = None,
+    databases: Optional[List[str]] = None,
+    grants: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    _assert_isolation_mode(isolation_mode)
+    _assert_execution_mode(execution_mode)
+    _assert_lab_grants(grants)
+    _assert_databases(databases)
+    payload: Dict[str, Any] = {}
+    if name is not None:
+        payload["name"] = name
+    if parent_branch is not None:
+        payload["parent_branch"] = parent_branch
+    if isolation_mode is not None:
+        payload["isolation_mode"] = isolation_mode
+    if execution_mode is not None:
+        payload["execution_mode"] = execution_mode
+    if databases is not None:
+        payload["databases"] = databases
+    if grants is not None:
+        payload["grants"] = grants
+    return payload
+
 from .exceptions import (
     APIError,
     AuthenticationError,
@@ -38,6 +91,15 @@ from .license import LicenseAuthority, LicenseToken
 from .webhooks import WebhookManager
 from .finops import FinOpsManager
 from .diagnostics import DiagnosticsManager
+from ._obs import (
+    DebugHook,
+    attach_warnings,
+    emit_debug_event,
+    extract_error_fields,
+    extract_warnings,
+    generate_request_id,
+    get_header_ci,
+)
 from .bus import SpeculationBus
 from .speculate import SpeculationEngine, SpeculationResult
 
@@ -55,22 +117,33 @@ class SandboxManager:
         with_db: bool = False,
         memory_mb: int = 512,
         cpu_quota_pct: int = 100,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        execution_mode: str = "sandbox",
+        isolation_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
     ) -> Sandbox:
-        """Provision a new isolated sandbox instance."""
-        payload = {
+        """Provision a new isolated sandbox instance. execution_mode is "sandbox" only."""
+        _assert_execution_mode(execution_mode)
+        _assert_isolation_mode(isolation_mode)
+        _assert_databases(databases)
+        payload: Dict[str, Any] = {
             "runtime": runtime,
+            "execution_mode": execution_mode,
             "with_db": with_db,
             "memory_mb": memory_mb,
             "cpu_quota_pct": cpu_quota_pct,
             "tenant_id": tenant_id or "default"
         }
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if databases is not None:
+            payload["databases"] = databases
         data = self._client._request("POST", "/v1/sandboxes", body=payload)
         return Sandbox(self._client, data)
 
     def get(self, sandbox_id: str) -> Sandbox:
         """Retrieve an existing sandbox by ID."""
-        data = self._client._request("GET", f"/v1/sandboxes/{sandbox_id}")
+        data = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(sandbox_id), safe='')}")
         return Sandbox(self._client, data)
 
     def list(self) -> List[Sandbox]:
@@ -87,7 +160,7 @@ class SandboxManager:
 
     def destroy(self, sandbox_id: str) -> Dict[str, Any]:
         """Destroy a sandbox by ID."""
-        return self._client._request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        return self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(sandbox_id), safe='')}")
 
 
 class Client:
@@ -98,19 +171,31 @@ class Client:
         base_url: Optional[str] = None,
         timeout: float = 120.0,
         api_key: Optional[str] = None,
-        license_key: Optional[str] = None
+        license_key: Optional[str] = None,
+        request_id: Optional[str] = None,
+        debug_hook: Optional[DebugHook] = None,
     ):
         from nephis.auth import resolve_base_url, resolve_api_key
         self.base_url = resolve_base_url(base_url)
         self.timeout = timeout
         self.api_key = resolve_api_key(api_key, base_url=self.base_url)
         self.authority = LicenseAuthority(token=license_key or os.environ.get("NEPHIS_LICENSE_KEY", os.environ.get("ANANKE_LICENSE_KEY")))
+        self.default_request_id = request_id
+        self.debug_hook = debug_hook
+        self.last_request_id: str = ""
+        self.last_warnings: List[str] = []
         
         # Core MicroVM Sandboxes
         self.sandboxes = SandboxManager(self)
         try:
             from eschaton.client import EschatonClient
-            self.eschaton = EschatonClient(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
+            self.eschaton = EschatonClient(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=self.timeout,
+                request_id=self.default_request_id,
+                debug_hook=self.debug_hook,
+            )
         except Exception:
             self.eschaton = None
         self.execute = self.eschaton
@@ -240,6 +325,7 @@ class Client:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         extra_headers: Optional[Dict[str, str]] = None,
+        request_id: Optional[str] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = None
@@ -252,6 +338,16 @@ class Client:
         if extra_headers:
             headers.update(extra_headers)
 
+        sent_req_id = (
+            request_id
+            or get_header_ci(headers, "X-Request-ID")
+            or getattr(self, "default_request_id", None)
+            or generate_request_id("nephis")
+        )
+        headers["X-Request-ID"] = sent_req_id
+        self.last_request_id = sent_req_id
+        self.last_warnings = []
+
         if method.upper() == "POST" and "Idempotency-Key" not in headers and "idempotency-key" not in headers:
             import uuid as _uuid
             headers["Idempotency-Key"] = str(_uuid.uuid4())
@@ -260,54 +356,91 @@ class Client:
             headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        started = time.monotonic()
+        emit_debug_event(
+            getattr(self, "debug_hook", None),
+            {"phase": "request", "service": "nephis", "method": method.upper(), "url": url, "request_id": sent_req_id},
+        )
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=_DEFAULT_SSL_CTX) as response:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                resp_req_id = get_header_ci(response.headers, "X-Request-ID") or sent_req_id
+                self.last_request_id = resp_req_id
                 resp_bytes = response.read()
                 if not resp_bytes:
-                    return {}
+                    warnings = extract_warnings(headers=response.headers)
+                    self.last_warnings = warnings
+                    emit_debug_event(
+                        getattr(self, "debug_hook", None),
+                        {"phase": "response", "service": "nephis", "method": method.upper(), "url": url, "status_code": response.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings},
+                    )
+                    return {"_warnings": warnings} if warnings else {}
                 parsed = json.loads(resp_bytes.decode("utf-8"))
-                journal_pending = response.headers.get("X-Journal-Pending") or response.headers.get("x-journal-pending")
-                if isinstance(parsed, dict) and journal_pending == "1":
-                    parsed.setdefault("_warnings", [])
-                    parsed["_warnings"].append("Event journal write pending; command provenance is spooled and not yet persisted.")
+                warnings = extract_warnings(headers=response.headers, body=parsed)
+                self.last_warnings = warnings
+                attach_warnings(parsed, warnings)
+                emit_debug_event(
+                    getattr(self, "debug_hook", None),
+                    {"phase": "response", "service": "nephis", "method": method.upper(), "url": url, "status_code": response.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings},
+                )
                 return parsed
         except urllib.error.HTTPError as e:
+            duration_ms = int((time.monotonic() - started) * 1000)
             err_body = e.read().decode("utf-8", errors="replace")
-            err_msg = err_body
-            err_code = ""
-            try:
-                parsed = json.loads(err_body)
-                if isinstance(parsed, dict):
-                    err_code = str(parsed.get("error_code") or parsed.get("code") or "")
-                    if isinstance(parsed.get("message"), str) and parsed["message"]:
-                        err_msg = parsed["message"]
-                    elif isinstance(parsed.get("error"), str) and parsed["error"]:
-                        err_msg = parsed["error"]
-            except Exception:
-                pass
-            req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
-            retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
-            retry_after = int(retry_raw) if retry_raw.isdigit() else None
+            info = extract_error_fields(e.code, err_body, headers=e.headers, sent_request_id=sent_req_id, service="nephis")
+            err_msg = info["message"] or err_body
+            err_code = info["error_code"]
+            req_id = info["request_id"]
+            retry_after = info["retry_after"]
+            remediation = info["remediation"]
+            warnings = info["warnings"]
+            self.last_request_id = req_id
+            self.last_warnings = warnings
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "error", "service": "nephis", "method": method.upper(), "url": url, "status_code": e.code, "duration_ms": duration_ms, "request_id": req_id, "error_code": err_code, "warnings": warnings},
+            )
 
+            common_kwargs = dict(
+                response_body=err_body,
+                request_id=req_id,
+                error_code=err_code,
+                remediation=remediation,
+                service="nephis",
+                warnings=warnings,
+            )
             if e.code == 404 and "sandbox" in path:
-                raise SandboxNotFoundError(err_msg, status_code=404, response_body=err_body, request_id=req_id, error_code=err_code)
+                raise SandboxNotFoundError(err_msg, status_code=404, **common_kwargs) from e
             elif "sql" in path and e.code != 200:
-                raise SQLError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code)
+                raise SQLError(err_msg, status_code=e.code, **common_kwargs) from e
             elif e.code in (401, 403):
-                raise AuthenticationError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code)
+                raise AuthenticationError(err_msg, status_code=e.code, **common_kwargs) from e
             elif e.code == 402:
-                raise InsufficientCreditsError(err_msg, status_code=402, response_body=err_body, request_id=req_id, error_code=err_code)
+                raise InsufficientCreditsError(err_msg, status_code=402, **common_kwargs) from e
             elif e.code == 429:
-                raise RateLimitError(err_msg, status_code=429, response_body=err_body, request_id=req_id, error_code=err_code, retry_after=retry_after)
+                raise RateLimitError(err_msg, status_code=429, retry_after=retry_after, **common_kwargs) from e
             elif e.code == 503:
-                raise ServiceUnavailableError(err_msg, status_code=503, response_body=err_body, request_id=req_id, error_code=err_code)
+                raise ServiceUnavailableError(err_msg, status_code=503, **common_kwargs) from e
             else:
-                raise APIError(err_msg, status_code=e.code, response_body=err_body, request_id=req_id, error_code=err_code, retry_after=retry_after)
+                raise APIError(err_msg, status_code=e.code, retry_after=retry_after, **common_kwargs) from e
         except urllib.error.URLError as e:
-            if "timed out" in str(e.reason).lower():
-                raise RequestTimeoutError(f"Request timed out after {self.timeout}s: {path}") from e
-            raise AnankeConnectionError(url=url, reason=str(e.reason)) from e
+            duration_ms = int((time.monotonic() - started) * 1000)
+            is_to = "timed out" in str(e.reason).lower()
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "error", "service": "nephis", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "REQUEST_TIMEOUT" if is_to else "CONNECTION_ERROR"},
+            )
+            if is_to:
+                raise RequestTimeoutError(f"Request timed out after {self.timeout}s: {path}", request_id=sent_req_id, service="nephis") from e
+            raise AnankeConnectionError(url=url, reason=str(e.reason), request_id=sent_req_id, service="nephis") from e
+        except TimeoutError as e:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "error", "service": "nephis", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "REQUEST_TIMEOUT"},
+            )
+            raise RequestTimeoutError(f"Request timed out after {self.timeout}s: {path}", request_id=sent_req_id, service="nephis") from e
 
     def run_code(self, code: str, language: str = "python") -> ExecResult:
         """Helper to run code in an ephemeral sandbox and destroy it immediately."""
@@ -733,6 +866,83 @@ class Client:
             f"/v1/github/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/branches",
         )
 
+    def create_project_branch(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /api/v1/projects/{id}/branches."""
+        return self._request(
+            "POST",
+            f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/branches",
+            body=_branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants),
+        )
+
+    def create_project_branch_v1(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /v1/projects/{id}/branches."""
+        return self._request(
+            "POST",
+            f"/v1/projects/{urllib.parse.quote(project_id, safe='')}/branches",
+            body=_branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants),
+        )
+
+    def create_lab_branch(
+        self,
+        lab_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a lab branch via POST /api/v1/labs/{id}/branches. grants may contain "fork_read" and/or "fork_grade"."""
+        return self._request(
+            "POST",
+            f"/api/v1/labs/{urllib.parse.quote(lab_id, safe='')}/branches",
+            body=_branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants),
+        )
+
+    def grade_lab_branch(
+        self,
+        lab_id: str,
+        branch: str,
+        command: Optional[str] = None,
+        http_path: Optional[str] = None,
+        http_assertions: Optional[Any] = None,
+        sql_assertions: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """Grade a lab branch via POST /api/v1/labs/{id}/branches/{branch}/grade."""
+        payload: Dict[str, Any] = dict(extra)
+        if command is not None:
+            payload["command"] = command
+        if http_path is not None:
+            payload["http_path"] = http_path
+        if http_assertions is not None:
+            payload["http_assertions"] = http_assertions
+        if sql_assertions is not None:
+            payload["sql_assertions"] = sql_assertions
+        return self._request(
+            "POST",
+            f"/api/v1/labs/{urllib.parse.quote(lab_id, safe='')}/branches/{urllib.parse.quote(branch, safe='')}/grade",
+            body=payload,
+        )
+
 
 class AgentEnvManager:
     """Composite Speculative Parallel Agent Sandbox (Code + 6-DB + Eschaton Grader)."""
@@ -752,7 +962,14 @@ class AgentEnvManager:
         template: Optional[str] = None,
         databases: Optional[List[str]] = None,
         db_projects: Optional[Dict[str, str]] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        grants: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        _assert_isolation_mode(isolation_mode)
+        _assert_execution_mode(execution_mode)
+        _assert_lab_grants(grants)
+        _assert_databases(databases)
         payload: Dict[str, Any] = {}
         if name:
             payload["name"] = name
@@ -772,6 +989,12 @@ class AgentEnvManager:
             payload["databases"] = databases
         if db_projects is not None:
             payload["db_projects"] = db_projects
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if execution_mode is not None:
+            payload["execution_mode"] = execution_mode
+        if grants is not None:
+            payload["grants"] = grants
         return self.client._request("POST", "/v1/agent-env/up", body=payload)
 
     def checkpoint(self, env_id: str) -> Dict[str, Any]:

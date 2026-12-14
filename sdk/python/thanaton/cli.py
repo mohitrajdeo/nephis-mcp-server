@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Thanaton CLI tool: MicroVM Sandboxes for AI Coding Agents."""
+"""Unified Thanaton CLI tool: copy-deployment sandboxes for AI coding agents (design-partner preview)."""
 
 import argparse
 import io
@@ -9,6 +9,7 @@ import re
 import sys
 import tarfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import ssl
@@ -107,7 +108,7 @@ def cmd_init(args):
     print(f"    - Entrypoint:      {detected['project']['entrypoint']}")
     print(f"    - RAM Allocation:  {detected['resources']['memory_mb']} MB")
     print(f"    - Database CoW:    {'Enabled (PostgreSQL 16)' if detected['database']['enabled'] else 'Disabled'}")
-    print("\nNext step: Run 'thanaton up' to provision a microVM and database through the provider.")
+    print("\nNext step: Run 'thanaton up' to provision a sandbox and database through the provider.")
 
 
 def cmd_up(args):
@@ -130,7 +131,7 @@ def cmd_up(args):
             from thanaton.config import parse_nephis_toml
             cfg = parse_nephis_toml(str(cfg_file))
             print(f"[*] Loaded declarative config from {cfg_file.name}")
-            if args.runtime == "microvm" and cfg["project"]["runtime"]:
+            if args.runtime == "silicon" and cfg["project"]["runtime"]:
                 runtime = cfg["project"]["runtime"]
             if not args.with_db and cfg["database"]["enabled"]:
                 with_db = True
@@ -295,7 +296,7 @@ def cmd_race(args):
         if isinstance(candidates, dict) and "candidates" in candidates:
             candidates = candidates["candidates"]
 
-        print(f"[*] Launching speculative branch race across {len(candidates)} parallel microVMs...")
+        print(f"[*] Launching speculative branch race across {len(candidates)} parallel sandboxes...")
         res = client.race(candidates=candidates, strategy=args.strategy)
         print(f"\n[+] Speculative race completed in {res.get('race_duration_ms', 0):.2f}ms!")
         print(f"    - Winner Candidate: {res.get('winner_id')}")
@@ -375,18 +376,18 @@ def cmd_projects(args):
         elif args.action in ("stop", "sleep"):
             branch = getattr(args, "branch", None)
             if branch:
-                res = client._request("POST", f"/api/v1/projects/{args.project_id}/branches/{branch}/stop")
+                res = client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(args.project_id), safe='')}/branches/{urllib.parse.quote(str(branch), safe='')}/stop")
                 print(f"[+] Branch {res.get('branch_id', branch)} stopped (state: {res.get('state', 'SLEEPING')})")
             else:
-                res = client._request("POST", f"/api/v1/projects/{args.project_id}/stop")
+                res = client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(args.project_id), safe='')}/stop")
                 print(f"[+] Project {res.get('project_id', args.project_id)} stopped (state: {res.get('state', 'SLEEPING')})")
         elif args.action in ("start", "wake"):
             branch = getattr(args, "branch", None)
             if branch:
-                res = client._request("POST", f"/api/v1/projects/{args.project_id}/branches/{branch}/start")
+                res = client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(args.project_id), safe='')}/branches/{urllib.parse.quote(str(branch), safe='')}/start")
                 print(f"[+] Branch {res.get('branch_id', branch)} started (state: {res.get('state', 'READY')})")
             else:
-                res = client._request("POST", f"/api/v1/projects/{args.project_id}/start")
+                res = client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(args.project_id), safe='')}/start")
                 print(f"[+] Project {res.get('project_id', args.project_id)} started (state: {res.get('state', 'READY')})")
     except Exception as e:
         print(f"[!] Projects command failed: {e}", file=sys.stderr)
@@ -397,7 +398,7 @@ def cmd_env(args):
     client = get_client()
     try:
         if args.action == "list":
-            res = client._request("GET", f"/api/v1/projects/env?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/env?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             env_vars = res.get("env_vars", []) if isinstance(res, dict) else res
             headers = ["KEY", "VALUE", "ENVIRONMENT"]
             rows = []
@@ -416,7 +417,7 @@ def cmd_env(args):
             client._request("POST", "/api/v1/projects/env", body=payload)
             print(f"[+] Set environment variable '{args.key}' for project '{args.project_id}' ({args.env}).")
         elif args.action == "rm":
-            client._request("DELETE", f"/api/v1/projects/env?project_id={args.project_id}&key={args.key}")
+            client._request("DELETE", f"/api/v1/projects/env?project_id={urllib.parse.quote(str(args.project_id), safe='')}&key={urllib.parse.quote(str(args.key), safe='')}")
             print(f"[+] Deleted environment variable '{args.key}' from project '{args.project_id}'.")
     except Exception as e:
         print(f"[!] Env command failed: {e}", file=sys.stderr)
@@ -427,7 +428,7 @@ def cmd_domains(args):
     client = get_client()
     try:
         if args.action == "list":
-            res = client._request("GET", f"/api/v1/projects/domains?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/domains?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             domains = res.get("domains", []) if isinstance(res, dict) else res
             headers = ["DOMAIN", "STATUS", "DNS VERIFIED", "SSL ISSUED", "DEFAULT"]
             rows = []
@@ -447,7 +448,7 @@ def cmd_domains(args):
             if "cname_target" in res:
                 print(f" CNAME Target: {res.get('cname_target')}")
         elif args.action == "rm":
-            client._request("DELETE", f"/api/v1/projects/domains?project_id={args.project_id}&domain={args.domain}")
+            client._request("DELETE", f"/api/v1/projects/domains?project_id={urllib.parse.quote(str(args.project_id), safe='')}&domain={urllib.parse.quote(str(args.domain), safe='')}")
             print(f"[+] Removed custom domain '{args.domain}' from project '{args.project_id}'.")
     except Exception as e:
         print(f"[!] Domains command failed: {e}", file=sys.stderr)
@@ -458,7 +459,7 @@ def cmd_crons(args):
     client = get_client()
     try:
         if args.action == "list":
-            res = client._request("GET", f"/api/v1/projects/crons?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/crons?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             crons = res.get("crons", []) if isinstance(res, dict) else res
             headers = ["CRON ID", "PATH", "SCHEDULE", "ENABLED", "NEXT RUN"]
             rows = []
@@ -476,7 +477,7 @@ def cmd_crons(args):
             client._request("POST", "/api/v1/projects/crons", body=payload)
             print(f"[+] Scheduled cron '{args.path}' ({args.schedule}) on project '{args.project_id}'.")
         elif args.action == "rm":
-            client._request("DELETE", f"/api/v1/projects/crons?project_id={args.project_id}&cron_id={args.cron_id}")
+            client._request("DELETE", f"/api/v1/projects/crons?project_id={urllib.parse.quote(str(args.project_id), safe='')}&cron_id={urllib.parse.quote(str(args.cron_id), safe='')}")
             print(f"[+] Removed cron '{args.cron_id}' from project '{args.project_id}'.")
     except Exception as e:
         print(f"[!] Crons command failed: {e}", file=sys.stderr)
@@ -487,7 +488,7 @@ def cmd_deploy_hooks(args):
     client = get_client()
     try:
         if args.action == "list":
-            res = client._request("GET", f"/api/v1/projects/deploy-hooks?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/deploy-hooks?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             hooks = res.get("deploy_hooks", []) if isinstance(res, dict) else res
             headers = ["HOOK ID", "NAME", "BRANCH", "TRIGGER URL", "TRIGGERS"]
             rows = []
@@ -508,7 +509,7 @@ def cmd_deploy_hooks(args):
             print(f" Trigger URL: {res.get('url')}")
             print(f" Token:       {res.get('token')}")
         elif args.action == "rm":
-            client._request("DELETE", f"/api/v1/projects/deploy-hooks?project_id={args.project_id}&hook_id={args.hook_id}")
+            client._request("DELETE", f"/api/v1/projects/deploy-hooks?project_id={urllib.parse.quote(str(args.project_id), safe='')}&hook_id={urllib.parse.quote(str(args.hook_id), safe='')}")
             print(f"[+] Deleted deploy hook '{args.hook_id}' from project '{args.project_id}'.")
     except Exception as e:
         print(f"[!] Deploy-hooks command failed: {e}", file=sys.stderr)
@@ -603,7 +604,7 @@ def cmd_deployment_status(args):
     client = get_client()
     try:
         res = client.projects.deployment_status(args.id)
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps(res, indent=2))
             return
         print(f"\n=== DEPLOYMENT STATUS: {args.id} ===")
@@ -671,7 +672,7 @@ def cmd_telemetry(args):
     try:
         sbx_id = getattr(args, 'sandbox_id', None) or None
         res = client.projects.get_telemetry(sbx_id)
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps(res, indent=2))
             return
         print(f"\n=== SANDBOX TELEMETRY: {res.get('sandbox_id') or sbx_id or '—'} ===")
@@ -818,7 +819,7 @@ def cmd_volume(args):
             print(f" Volume ID:      {v.get('id', 'vol-sparse')}")
             print(f" Mount Path:     {v.get('mount_path', args.path)}")
             print(f" Capacity:       {args.size_gb} GB (ext4-sparse)")
-            print(f" Scale-to-Zero: Preserved on NVMe ($0.00 idle draw)")
+            print(f" Scale-to-Zero: Preserved on NVMe (stasis is 0 CR per the live rate card)")
         elif action == "freeze":
             res = client.volumes.freeze(args.sandbox_id, getattr(args, "volume_id", "vol-sparse-default"))
             print(f"[+] Scale-to-Zero Stasis: Filesystem '{res.get('mount_path')}' frozen via fsfreeze -f:")
@@ -849,8 +850,8 @@ def cmd_secrets(args):
                     print(f"[!] Invalid secret format: '{item}', expected KEY=VALUE", file=sys.stderr)
                     sys.exit(1)
             res = client.secrets.inject(args.sandbox_id, secrets_map)
-            print(f"[+] Streamed {res.get('secrets_count', len(secrets_map))} secrets to Firecracker MMDS in {res.get('injection_time_us', 38)}us:")
-            print(f" Rootfs Rebuild Time: {res.get('rebuild_time_ms', 0.00):.2f}ms (SquashFS )")
+            print(f"[+] Streamed {res.get('secrets_count', len(secrets_map))} secrets to this sandbox (provider-reported injection time: {res.get('injection_time_us', 38)}us:")
+            print(f" Rootfs Rebuild Time: {res.get('rebuild_time_ms', 0.00):.2f}ms (as reported by the provider)")
             print(f" Status:              {res.get('status')}")
             print(f" Message:             {res.get('message')}")
         elif action == "get":
@@ -887,7 +888,7 @@ def cmd_waf(args):
     client = get_client()
     try:
         if args.action in ("status", "get"):
-            res = client._request("GET", f"/api/v1/projects/waf?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/waf?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             headers = ["PROPERTY", "VALUE"]
             rows = [
                 ["Project ID", res.get("project_id", args.project_id)],
@@ -915,7 +916,7 @@ def cmd_log_drains(args):
     client = get_client()
     try:
         if args.action == "list":
-            res = client._request("GET", f"/api/v1/projects/log-drains?project_id={args.project_id}")
+            res = client._request("GET", f"/api/v1/projects/log-drains?project_id={urllib.parse.quote(str(args.project_id), safe='')}")
             drains = res.get("log_drains", []) if isinstance(res, dict) else res
             headers = ["DRAIN ID", "NAME", "TYPE", "URL", "DELIVERY RATE"]
             rows = []
@@ -939,7 +940,7 @@ def cmd_log_drains(args):
             client._request("POST", "/api/v1/projects/log-drains", body=payload)
             print(f"[+] Log drain '{args.name}' ({args.drain_type}) configured for project '{args.project_id}'.")
         elif args.action == "rm":
-            client._request("DELETE", f"/api/v1/projects/log-drains?project_id={args.project_id}&drain_id={args.drain_id}")
+            client._request("DELETE", f"/api/v1/projects/log-drains?project_id={urllib.parse.quote(str(args.project_id), safe='')}&drain_id={urllib.parse.quote(str(args.drain_id), safe='')}")
             print(f"[+] Removed log drain '{args.drain_id}' from project '{args.project_id}'.")
     except Exception as e:
         print(f"[!] Log-drains command failed: {e}", file=sys.stderr)
@@ -962,7 +963,7 @@ def cmd_whoami(args):
         quotas = client._request("GET", "/api/v1/user/quotas")
     except Exception as e:
         req_id = getattr(e, "request_id", "")
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps({
                 "error": str(e),
                 "status_code": getattr(e, "status_code", None),
@@ -975,12 +976,12 @@ def cmd_whoami(args):
                 print(f"[!] Request ID: {req_id}", file=sys.stderr)
         sys.exit(1)
 
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps({"base_url": client.base_url, "active_key": masked or None, "quotas": quotas}, indent=2))
         return
 
     print("=" * 60)
-    print(" THANATON HARDWARE MICROVM CONTROL PLANE IDENTITY")
+    print(" THANATON SANDBOX CONTROL PLANE IDENTITY")
     print("=" * 60)
     print(f"API Endpoint:     {client.base_url}")
     print(f"Active Key:       {masked or '(none - set NEPHIS_API_KEY)'}")
@@ -1005,7 +1006,7 @@ def cmd_doctor(args):
         refresh=bool(getattr(args, "refresh", False)),
         include_endpoints=bool(getattr(args, "include_endpoints", False)),
     )
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(report, indent=2))
     else:
         print(render_doctor_text(report))
@@ -1014,6 +1015,24 @@ def cmd_doctor(args):
         sys.exit(1)
     if verdict == "DEGRADED":
         sys.exit(1 if getattr(args, "strict", False) else 2)
+
+
+def cmd_logs(args):
+    from nephis.diagnostics import fetch_recent_logs
+    from thanaton._obs import render_logs_text
+
+    client = get_client()
+    data = fetch_recent_logs(
+        client.base_url,
+        client.api_key or "",
+        project=getattr(args, "project_opt", None) or getattr(args, "project", None),
+        limit=getattr(args, "limit", None),
+        service="thanaton",
+    )
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
+        print(json.dumps(data, indent=2))
+    else:
+        print(render_logs_text(data))
 
 
 def cmd_admin(args):
@@ -1363,7 +1382,7 @@ def cmd_billing(args):
                         price_str,
                         f"{p.get('max_memory_mb', p.get('ram_gb', 0))} MB",
                         str(p.get("vcpus", 1)),
-                        str(p.get("boots_month", "Unlimited")),
+                        str(p.get("boots_month", "Not published")),
                     ])
                 print_table(headers_tbl, rows)
         except urllib.error.HTTPError as e:
@@ -1502,15 +1521,15 @@ def cmd_live_migrate(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="thanaton",
-        description="Thanaton CLI: MicroVM Sandboxes for AI Coding Agents",
+        description="Thanaton CLI: copy-deployment sandboxes for AI coding agents (design-partner preview)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 AI AGENT QUICKSTART WORKFLOW:
   1. Inspect active identity & credits:
      $ thanaton whoami
 
-  2. Provision a new hardware KVM microVM:
-     $ thanaton up --runtime microvm --memory-mb 512
+  2. Provision a new sandbox:
+     $ thanaton up --runtime silicon --memory-mb 512
 
   3. Execute bash commands inside sandbox:
      $ thanaton exec sbx-kvm-9f82d1 -- npm test
@@ -1527,7 +1546,14 @@ AI AGENT QUICKSTART WORKFLOW:
         from thanaton import __version__ as _CLI_VERSION
     except Exception:
         _CLI_VERSION = "1.1.1"
+    from thanaton._obs import apply_cli_global_flags, format_cli_error
+    cleaned_argv, _gflags = apply_cli_global_flags(sys.argv[1:])
+    sys.argv = [sys.argv[0]] + cleaned_argv
+
     parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
+    parser.add_argument("--verbose", action="store_true", help="Print verbose request/response traces to stderr")
+    parser.add_argument("--debug", action="store_true", help="Print full debug diagnostics to stderr")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON where supported")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # man (Linux manual command)
@@ -1536,7 +1562,7 @@ AI AGENT QUICKSTART WORKFLOW:
     p_man.set_defaults(func=cmd_man)
 
     # live-migrate (Acheron TCP_REPAIR live migration)
-    p_mig = subparsers.add_parser("live-migrate", help="Live-migrate a running microVM or TCP socket via Acheron TCP_REPAIR")
+    p_mig = subparsers.add_parser("live-migrate", help="Live-migrate a running sandbox or TCP socket via Acheron TCP_REPAIR")
     p_mig.add_argument("--target-node", required=True, help="Target node IP or hostname")
     p_mig.add_argument("--source-node", default="localhost", help="Source node IP or hostname")
     p_mig.add_argument("--pid", type=int, required=True, help="Process ID to migrate")
@@ -1554,7 +1580,7 @@ EXAMPLES:
   # Deploy current directory as a production Node.js service on port 3000:
   $ thanaton deploy . --name my-api --runtime nodejs --port 3000
 
-  # Deploy a FastAPI backend with 1-click preview staging URL on port 8000:
+  # Deploy a FastAPI backend with a preview staging URL on port 8000:
   $ thanaton deploy ./backend --name fastapi-svc --runtime python --port 8000 --preview
 
   # Atomic blue/green rollout with machine-readable JSON output:
@@ -1564,13 +1590,13 @@ EXAMPLES:
     p_deploy.add_argument("path", nargs="?", default=None, help="Local project directory to deploy (e.g. ./my-app)")
     p_deploy.add_argument("--name", help="Project slug / name")
     p_deploy.add_argument("--runtime", default="nodejs", choices=["nodejs", "python", "go", "rust", "docker"], help="Runtime environment")
-    p_deploy.add_argument("--mode", default="sandbox", choices=["sandbox", "vm"], help="Execution mode: sandbox (Standard unprivileged) or vm (Firecracker MicroVM)")
+    p_deploy.add_argument("--mode", default="sandbox", choices=["sandbox"], help="Execution mode: sandbox only (OverlayFS + chroot + setpriv; legacy vm/MicroVM mode is dropped)")
     p_deploy.add_argument("--port", type=int, default=3000, help="Application internal HTTP port")
     p_deploy.add_argument("--preview", action="store_true", help="Deploy to Preview / Staging domain instead of Production")
     p_deploy.add_argument("--staging", action="store_true", help="Deploy to Staging preview slot with isolated zero-copy database")
     p_deploy.add_argument("--branch", help="Target branch for zero-copy staging isolation")
     p_deploy.add_argument("--prod", action="store_true", help="Deploy directly to Production root (default)")
-    p_deploy.add_argument("--blue-green", action="store_true", help="Perform atomic zero-502 blue/green rollout with 1-click rollback")
+    p_deploy.add_argument("--blue-green", action="store_true", help="Perform blue/green rollout; rollback on request (destructive: production traffic moves to the new deployment)")
     p_deploy.set_defaults(func=cmd_deploy)
 
     # init
@@ -1582,22 +1608,22 @@ EXAMPLES:
     # up
     p_up = subparsers.add_parser(
         "up",
-        help="Provision and start a new MicroVM sandbox (reads nephis.toml if present)",
+        help="Provision and start a new sandbox (copy deployment; design-partner preview; reads nephis.toml if present)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
-  # Provision a standard hardware KVM microVM with 512MB RAM:
-  $ thanaton up --runtime microvm --memory-mb 512
+  # Provision a standard sandbox with 512MB RAM:
+  $ thanaton up --runtime silicon --memory-mb 512
 
-  # Provision a microVM bundled with an embedded PostgreSQL 16 database:
-  $ thanaton up --runtime microvm --memory-mb 1024 --cpu-quota 200 --db
+  # Provision a sandbox bundled with an embedded PostgreSQL 16 database:
+  $ thanaton up --runtime silicon --memory-mb 1024 --cpu-quota 200 --db
 
   # Provision and output machine-readable JSON for AI agent orchestration:
-  $ thanaton up --runtime microvm --json
+  $ thanaton up --runtime silicon --json
 """,
     )
     p_up.add_argument("--config", "-c", help="Path to declarative nephis.toml (or thanaton.toml) configuration")
-    p_up.add_argument("--runtime", default="microvm", choices=["microvm", "silicon", "node", "python"], help="Runtime environment")
+    p_up.add_argument("--runtime", default="silicon", choices=["microvm", "silicon", "node", "python"], help="Runtime environment")
     p_up.add_argument("--db", dest="with_db", action="store_true", help="Bundle an embedded PostgreSQL instance")
     p_up.add_argument("--memory-mb", type=int, default=256, help="RAM allocation in MiB")
     p_up.add_argument("--cpu-quota", type=int, default=100, help="CPU quota percentage (100 = 1 full core)")
@@ -1611,7 +1637,7 @@ EXAMPLES:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
-  # Run a test suite inside the microVM:
+  # Run a test suite inside the sandbox:
   $ thanaton exec sbx-kvm-9f82d1 -- pytest tests/ -v
 
   # Check kernel and memory allocation inside the isolated guest:
@@ -1636,7 +1662,7 @@ EXAMPLES:
     p_sleep.set_defaults(func=cmd_sleep)
 
     # wake
-    p_wake = subparsers.add_parser("wake", help="Wake a hibernated sandbox from snapshot in ")
+    p_wake = subparsers.add_parser("wake", help="Wake a hibernated sandbox from snapshot")
     p_wake.add_argument("sandbox_id", help="Target sandbox ID")
     p_wake.set_defaults(func=cmd_wake)
 
@@ -1665,7 +1691,7 @@ EXAMPLES:
     p_ports.set_defaults(func=cmd_ports)
 
     # race (Multi-candidate speculative racing)
-    p_race = subparsers.add_parser("race", help="Execute multi-candidate speculative branch race across parallel microVMs")
+    p_race = subparsers.add_parser("race", help="Execute multi-candidate speculative branch race across parallel sandboxes")
     p_race.add_argument("--candidates-file", required=True, help="Path to JSON file containing patch candidates")
     p_race.add_argument("--strategy", default="FASTEST_PASSING", choices=["FASTEST_PASSING", "LOWEST_LATENCY"], help="Winning candidate selection strategy")
     p_race.set_defaults(func=cmd_race)
@@ -1684,7 +1710,7 @@ EXAMPLES:
     p_proj_create.add_argument("name", help="Project name")
     p_proj_create.add_argument("--slug", help="Custom project slug")
     p_proj_create.add_argument("--runtime", default="nodejs", choices=["nodejs", "python", "go", "rust", "docker"], help="Project runtime")
-    p_proj_create.add_argument("--mode", default="sandbox", choices=["sandbox", "vm"], help="Execution mode: sandbox (Standard unprivileged) or vm (Firecracker MicroVM)")
+    p_proj_create.add_argument("--mode", default="sandbox", choices=["sandbox"], help="Execution mode: sandbox only (OverlayFS + chroot + setpriv; legacy vm/MicroVM mode is dropped)")
     p_proj_create.add_argument("--port", type=int, default=3000, help="Application internal HTTP port")
     p_proj_stop = p_projects_sub.add_parser("stop", aliases=["sleep"], help="Stop (sleep) a project or deployment branch workload")
     p_proj_stop.add_argument("project_id", help="Target project ID")
@@ -1836,7 +1862,7 @@ EXAMPLES:
     p_met.set_defaults(func=cmd_metrics)
 
     # telemetry
-    p_telem = subparsers.add_parser("telemetry", help="Fetch real-time microVM hardware telemetry (CPU, RSS, network, disk)")
+    p_telem = subparsers.add_parser("telemetry", help="Fetch real-time sandbox telemetry (CPU, RSS, network, disk)")
     p_telem.add_argument("sandbox_id", nargs="?", default="", help="Target sandbox ID (optional)")
     p_telem.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_telem.set_defaults(func=cmd_telemetry)
@@ -1847,14 +1873,14 @@ EXAMPLES:
 
 
     # snapshot
-    p_snap = subparsers.add_parser("snapshot", help="Manage NVMe CoW volume snapshots for microVM projects")
+    p_snap = subparsers.add_parser("snapshot", help="Manage NVMe CoW volume snapshots for sandbox projects")
     p_snap_sub = p_snap.add_subparsers(dest="action", required=True)
     p_snap_create = p_snap_sub.add_parser("create", help="Create a zero-copy NVMe volume snapshot")
     p_snap_create.add_argument("project_id", help="Target project ID")
     p_snap_create.add_argument("--name", help="Snapshot human-readable name")
     p_snap_list = p_snap_sub.add_parser("list", help="List all volume snapshots for a project")
     p_snap_list.add_argument("project_id", help="Target project ID")
-    p_snap_restore = p_snap_sub.add_parser("restore", help="Restore microVM project to historical volume snapshot")
+    p_snap_restore = p_snap_sub.add_parser("restore", help="Restore sandbox project to historical volume snapshot")
     p_snap_restore.add_argument("project_id", help="Target project ID")
     p_snap_restore.add_argument("snapshot_id", help="Snapshot ID to restore")
     p_snap.set_defaults(func=cmd_snapshot)
@@ -1865,25 +1891,25 @@ EXAMPLES:
     p_vol_list = p_vol_sub.add_parser("list", help="List active persistent volumes")
     p_vol_list.add_argument("--sandbox-id", help="Filter by sandbox ID")
     p_vol_attach = p_vol_sub.add_parser("attach", help="Attach a persistent sparse ext4 volume to /data")
-    p_vol_attach.add_argument("sandbox_id", help="Target microVM sandbox ID")
+    p_vol_attach.add_argument("sandbox_id", help="Target sandbox ID")
     p_vol_attach.add_argument("--path", default="/data", help="Guest mount path (default: /data)")
     p_vol_attach.add_argument("--size-gb", type=int, default=10, help="Volume size in GB (default: 10)")
     p_vol_freeze = p_vol_sub.add_parser("freeze", help="Freeze filesystem via fsfreeze -f before scale-to-zero stasis")
-    p_vol_freeze.add_argument("sandbox_id", help="Target microVM sandbox ID")
+    p_vol_freeze.add_argument("sandbox_id", help="Target sandbox ID")
     p_vol_freeze.add_argument("--volume-id", default="vol-sparse-default", help="Target volume ID")
     p_vol_thaw = p_vol_sub.add_parser("thaw", help="Thaw filesystem via fsfreeze -u upon cold wake")
-    p_vol_thaw.add_argument("sandbox_id", help="Target microVM sandbox ID")
+    p_vol_thaw.add_argument("sandbox_id", help="Target sandbox ID")
     p_vol_thaw.add_argument("--volume-id", default="vol-sparse-default", help="Target volume ID")
     p_vol.set_defaults(func=cmd_volume)
 
-    # secrets ( Firecracker MMDS in )
-    p_sec = subparsers.add_parser("secrets", help=" Firecracker MMDS secret and env variable injection")
+    # secrets (sandbox secret injection)
+    p_sec = subparsers.add_parser("secrets", help="Secret and env variable injection for a sandbox (timing reported only if measured)")
     p_sec_sub = p_sec.add_subparsers(dest="action", required=True)
-    p_sec_inj = p_sec_sub.add_parser("inject", aliases=["set"], help="Stream secrets to Firecracker MMDS in ")
-    p_sec_inj.add_argument("sandbox_id", help="Target microVM sandbox ID")
+    p_sec_inj = p_sec_sub.add_parser("inject", aliases=["set"], help="Stream secrets to a sandbox")
+    p_sec_inj.add_argument("sandbox_id", help="Target sandbox ID")
     p_sec_inj.add_argument("pairs", nargs="+", help="KEY=VALUE pairs to inject")
     p_sec_get = p_sec_sub.add_parser("get", help="Inspect active MMDS metadata secrets")
-    p_sec_get.add_argument("sandbox_id", help="Target microVM sandbox ID")
+    p_sec_get.add_argument("sandbox_id", help="Target sandbox ID")
     p_sec.set_defaults(func=cmd_secrets)
 
     # wake-coalesce (Thundering Herd 2-Phase Wake Admission)
@@ -1937,6 +1963,13 @@ EXAMPLES:
     p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
     p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_logs = subparsers.add_parser("logs", help="Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)")
+    p_logs.add_argument("project", nargs="?", default=None, help="Project slug or ID")
+    p_logs.add_argument("--project", "-p", dest="project_opt", default=None, help="Project slug or ID")
+    p_logs.add_argument("--limit", "-n", type=int, default=50, help="Maximum number of log entries")
+    p_logs.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_logs.set_defaults(func=cmd_logs)
 
     # admin
     p_adm = subparsers.add_parser("admin", help="Administrative fleet and node operations")
@@ -2010,11 +2043,21 @@ EXAMPLES:
     ):
         print(
             "ERROR: this capability is not enabled on the current deployment "
-            "(501/503). Do not rely on it for a purchase decision."
+            "(501/503). Do not rely on it for a purchase decision.",
+            file=sys.stderr,
         )
         raise SystemExit(2)
 
-    args.func(args)
+    as_json = bool(getattr(args, "json", False) or _gflags.get("json", False))
+    try:
+        args.func(args)
+    except (ThanatonError, Exception) as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        if hasattr(exc, "status_code") or hasattr(exc, "request_id") or isinstance(exc, ThanatonError):
+            print(format_cli_error(exc, service="thanaton", as_json=as_json), file=sys.stderr)
+            raise SystemExit(1)
+        raise
 
 
 if __name__ == "__main__":

@@ -8,7 +8,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from thanaton._obs import (
+    attach_warnings,
+    emit_debug_event,
+    extract_error_fields,
+    extract_warnings,
+    generate_request_id,
+    get_header_ci,
+)
 
 def _build_ssl_context() -> ssl.SSLContext:
     """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
@@ -21,6 +29,58 @@ def _build_ssl_context() -> ssl.SSLContext:
 
 
 _DEFAULT_SSL_CTX = _build_ssl_context()
+
+ISOLATION_MODES = ("logical", "process")
+LAB_GRANTS = ("fork_read", "fork_grade")
+DATABASE_ENGINES = ("postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant")
+
+
+def _assert_isolation_mode(value: Optional[str]) -> None:
+    if value is not None and value not in ISOLATION_MODES:
+        raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+
+
+def _assert_execution_mode(value: Optional[str]) -> None:
+    if value is not None and value != "sandbox":
+        raise ValueError(f'execution_mode must be "sandbox"; got {value!r}.')
+
+
+def _assert_lab_grants(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(g not in LAB_GRANTS for g in value)):
+        raise ValueError(f'grants must be a subset of ["fork_read", "fork_grade"]; got {value!r}.')
+
+
+def _assert_databases(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(str(d).lower() not in DATABASE_ENGINES for d in value)):
+        raise ValueError(f'databases must be a subset of ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]; got {value!r}.')
+
+
+def _branch_payload(
+    name: Optional[str] = None,
+    parent_branch: Optional[str] = None,
+    isolation_mode: Optional[str] = None,
+    execution_mode: Optional[str] = None,
+    databases: Optional[List[str]] = None,
+    grants: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    _assert_isolation_mode(isolation_mode)
+    _assert_execution_mode(execution_mode)
+    _assert_lab_grants(grants)
+    _assert_databases(databases)
+    payload: Dict[str, Any] = {}
+    if name is not None:
+        payload["name"] = name
+    if parent_branch is not None:
+        payload["parent_branch"] = parent_branch
+    if isolation_mode is not None:
+        payload["isolation_mode"] = isolation_mode
+    if execution_mode is not None:
+        payload["execution_mode"] = execution_mode
+    if databases is not None:
+        payload["databases"] = databases
+    if grants is not None:
+        payload["grants"] = grants
+    return payload
 
 from .exceptions import (
     APIError,
@@ -48,21 +108,32 @@ class SandboxManager:
 
     def create(
         self,
-        runtime: str = "microvm",
+        runtime: str = "silicon",
         with_db: bool = False,
         memory_mb: int = 256,
         cpu_quota_pct: int = 100,
         tenant_id: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
+        execution_mode: str = "sandbox",
+        isolation_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
     ) -> Sandbox:
-        """Provision a new isolated sandbox instance."""
+        """Provision a new isolated sandbox instance. execution_mode is "sandbox" only."""
+        _assert_execution_mode(execution_mode)
+        _assert_isolation_mode(isolation_mode)
+        _assert_databases(databases)
         payload: Dict[str, Any] = {
             "runtime": runtime,
+            "execution_mode": execution_mode,
             "with_db": with_db,
             "memory_mb": memory_mb,
             "cpu_quota_pct": cpu_quota_pct,
             "tenant_id": tenant_id or "default"
         }
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if databases is not None:
+            payload["databases"] = databases
         if env:
             payload["env"] = env
         data = self._client._request("POST", "/v1/sandboxes", body=payload)
@@ -70,7 +141,7 @@ class SandboxManager:
 
     def get(self, sandbox_id: str) -> Sandbox:
         """Retrieve an existing sandbox by ID."""
-        data = self._client._request("GET", f"/v1/sandboxes/{sandbox_id}")
+        data = self._client._request("GET", f"/v1/sandboxes/{urllib.parse.quote(str(sandbox_id), safe='')}")
         return Sandbox(self._client, data)
 
     def list(self) -> List[Sandbox]:
@@ -87,7 +158,7 @@ class SandboxManager:
 
     def destroy(self, sandbox_id: str) -> Dict[str, Any]:
         """Destroy a sandbox by ID."""
-        return self._client._request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        return self._client._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(str(sandbox_id), safe='')}")
 
     def wake_coalesced(self, tenant_id: str, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
         """Trigger or coalesce a wake request with 2-phase admission to prevent thundering herds."""
@@ -165,6 +236,7 @@ class ProjectManager:
         app_port: int = 3000,
         execution_mode: str = "sandbox",
     ) -> Dict[str, Any]:
+        _assert_execution_mode(execution_mode)
         payload = {
             "name": name,
             "slug": slug or "",
@@ -176,19 +248,61 @@ class ProjectManager:
 
     def stop(self, project_id: str) -> Dict[str, Any]:
         """Stop (sleep) a running project workload and set its state to SLEEPING."""
-        return self._client._request("POST", f"/api/v1/projects/{project_id}/stop")
+        return self._client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(project_id), safe='')}/stop")
 
     def start(self, project_id: str) -> Dict[str, Any]:
         """Start (wake) a stopped project workload and set its state to READY."""
-        return self._client._request("POST", f"/api/v1/projects/{project_id}/start")
+        return self._client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(project_id), safe='')}/start")
 
     def stop_branch(self, project_id: str, branch_id: str) -> Dict[str, Any]:
         """Stop (sleep) a deployment branch workload and set its state to SLEEPING."""
-        return self._client._request("POST", f"/api/v1/projects/{project_id}/branches/{branch_id}/stop")
+        return self._client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(project_id), safe='')}/branches/{urllib.parse.quote(str(branch_id), safe='')}/stop")
 
     def start_branch(self, project_id: str, branch_id: str) -> Dict[str, Any]:
         """Start (wake) a deployment branch workload and set its state to READY."""
-        return self._client._request("POST", f"/api/v1/projects/{project_id}/branches/{branch_id}/start")
+        return self._client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(project_id), safe='')}/branches/{urllib.parse.quote(str(branch_id), safe='')}/start")
+
+    def create_branch(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /api/v1/projects/{id}/branches.
+
+        isolation_mode is "logical" or "process" (free tier: "logical" only,
+        enforced by the backend); execution_mode is "sandbox" only;
+        databases selectively binds engines for env injection; grants may
+        contain "fork_read" and/or "fork_grade".
+        """
+        payload = _branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants)
+        return self._client._request(
+            "POST",
+            f"/api/v1/projects/{urllib.parse.quote(project_id, safe='')}/branches",
+            body=payload,
+        )
+
+    def create_branch_v1(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /v1/projects/{id}/branches."""
+        payload = _branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants)
+        return self._client._request(
+            "POST",
+            f"/v1/projects/{urllib.parse.quote(project_id, safe='')}/branches",
+            body=payload,
+        )
 
     def deploy(
         self,
@@ -200,6 +314,7 @@ class ProjectManager:
         environment: str = "production",
         branch: Optional[str] = None,
     ) -> Dict[str, Any]:
+        _assert_execution_mode(execution_mode)
         payload = {
             "code": code or "",
             "filename": filename or ("server.js" if runtime in ("node", "nodejs") else "app.py"),
@@ -209,15 +324,15 @@ class ProjectManager:
             "branch": branch,
             "demo": not bool(code),
         }
-        return self._client._request("POST", f"/api/v1/projects/{slug}/deploy", body=payload)
+        return self._client._request("POST", f"/api/v1/projects/{urllib.parse.quote(str(slug), safe='')}/deploy", body=payload)
 
     def list_deployments(self, project_id: str) -> Dict[str, Any]:
         """List deployment history for a Thanaton project with staging/production slots."""
-        return self._client._request("GET", f"/api/v1/projects/deployments?project_id={project_id}")
+        return self._client._request("GET", f"/api/v1/projects/deployments?project_id={urllib.parse.quote(str(project_id), safe='')}")
 
     def deployment_status(self, deployment_id: str) -> Dict[str, Any]:
         """Inspect status, build duration, bundle size, and worker node of a specific deployment."""
-        return self._client._request("GET", f"/api/v1/deployments/status?id={deployment_id}")
+        return self._client._request("GET", f"/api/v1/deployments/status?id={urllib.parse.quote(str(deployment_id), safe='')}")
 
     def set_preview(self, project_id: str, deployment_id: str) -> Dict[str, Any]:
         """Pin a deployment snapshot to the Staging Preview slot with synchronized zero-copy Mnemon database branch."""
@@ -225,7 +340,7 @@ class ProjectManager:
 
     def get_metrics(self, project_id: str) -> Dict[str, Any]:
         """Fetch live operational analytics for a Thanaton project (latency, status codes, requests/min)."""
-        return self._client._request("GET", f"/api/v1/analytics/overview?project_id={project_id}")
+        return self._client._request("GET", f"/api/v1/analytics/overview?project_id={urllib.parse.quote(str(project_id), safe='')}")
 
     def get_telemetry(self, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
         """Fetch real-time telemetry for a Thanaton sandbox (CPU, RSS, network rx/tx, disk I/O)."""
@@ -439,7 +554,16 @@ class BillingManager:
 class Client:
     """Thanaton Control Plane Client."""
 
-    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 120.0, admin_secret: Optional[str] = None, api_url: Optional[str] = None):
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout: float = 120.0,
+        admin_secret: Optional[str] = None,
+        api_url: Optional[str] = None,
+        request_id: Optional[str] = None,
+        debug_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
         target_url = (
             api_url
             or base_url
@@ -452,6 +576,10 @@ class Client:
         self.api_key = api_key or os.environ.get("THANATON_API_KEY") or os.environ.get("NEPHIS_API_KEY") or os.environ.get("ANANKE_API_KEY")
         self.admin_secret = admin_secret or os.environ.get("THANATON_ADMIN_SECRET")
         self.timeout = timeout
+        self.default_request_id = request_id
+        self.debug_hook = debug_hook
+        self.last_request_id: str = ""
+        self.last_warnings: List[str] = []
         self.sandboxes = SandboxManager(self)
         self.projects = ProjectManager(self)
         self.volumes = VolumeManager(self)
@@ -463,7 +591,13 @@ class Client:
             from mnemon.client import MnemonClient
             mnemon_url = os.environ.get("MNEMON_API_URL", f"{self.base_url}/v1/db")
             proxy_h = self.base_url.split("://")[-1].split(":")[0]
-            self.mnemon = MnemonClient(api_url=mnemon_url, api_key=self.api_key, proxy_host=proxy_h)
+            self.mnemon = MnemonClient(
+                api_url=mnemon_url,
+                api_key=self.api_key,
+                proxy_host=proxy_h,
+                request_id=self.default_request_id,
+                debug_hook=self.debug_hook,
+            )
             self.db = self.mnemon
         except Exception:
             self.mnemon = None
@@ -472,7 +606,13 @@ class Client:
         # Dedicated Eschaton Execution Substrate Access
         try:
             from eschaton.client import EschatonClient
-            self.eschaton = EschatonClient(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
+            self.eschaton = EschatonClient(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=self.timeout,
+                request_id=self.default_request_id,
+                debug_hook=self.debug_hook,
+            )
         except Exception:
             self.eschaton = None
 
@@ -516,7 +656,8 @@ class Client:
         method: str,
         path: str,
         body: Optional[Dict[str, Any]] = None,
-        headers: Optional[Dict[str, str]] = None
+        headers: Optional[Dict[str, str]] = None,
+        request_id: Optional[str] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -532,6 +673,15 @@ class Client:
             req_headers["X-Admin-Secret"] = self.admin_secret
         if headers:
             req_headers.update(headers)
+        sent_req_id = (
+            request_id
+            or get_header_ci(req_headers, "X-Request-ID")
+            or getattr(self, "default_request_id", None)
+            or generate_request_id("thanaton")
+        )
+        req_headers["X-Request-ID"] = sent_req_id
+        self.last_request_id = sent_req_id
+        self.last_warnings = []
         if method.upper() == "POST" and "Idempotency-Key" not in req_headers:
             req_headers["Idempotency-Key"] = str(uuid.uuid4())
 
@@ -551,29 +701,50 @@ class Client:
         last_error = None
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+            started = time.monotonic()
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "request", "service": "thanaton", "method": method.upper(), "url": url, "request_id": sent_req_id, "attempt": attempt + 1},
+            )
 
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout, context=_DEFAULT_SSL_CTX) as response:
+                    duration_ms = int((time.monotonic() - started) * 1000)
+                    resp_req_id = get_header_ci(response.headers, "X-Request-ID") or sent_req_id
+                    self.last_request_id = resp_req_id
                     resp_bytes = response.read()
                     if not resp_bytes:
-                        return {}
+                        warnings = extract_warnings(headers=response.headers)
+                        self.last_warnings = warnings
+                        emit_debug_event(
+                            getattr(self, "debug_hook", None),
+                            {"phase": "response", "service": "thanaton", "method": method.upper(), "url": url, "status_code": response.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings},
+                        )
+                        return {"_warnings": warnings} if warnings else {}
                     parsed = json.loads(resp_bytes.decode("utf-8"))
-                    journal_pending = response.headers.get("X-Journal-Pending") or response.headers.get("x-journal-pending")
-                    if isinstance(parsed, dict) and journal_pending == "1":
-                        parsed.setdefault("_warnings", [])
-                        parsed["_warnings"].append("Event journal write pending; command provenance is spooled and not yet persisted.")
+                    warnings = extract_warnings(headers=response.headers, body=parsed)
+                    self.last_warnings = warnings
+                    attach_warnings(parsed, warnings)
+                    emit_debug_event(
+                        getattr(self, "debug_hook", None),
+                        {"phase": "response", "service": "thanaton", "method": method.upper(), "url": url, "status_code": response.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings},
+                    )
                     return parsed
             except urllib.error.HTTPError as e:
+                duration_ms = int((time.monotonic() - started) * 1000)
                 err_body = e.read().decode("utf-8", errors="replace")
-                req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
-                retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
-                err_code = ""
-                try:
-                    parsed_err = json.loads(err_body)
-                    if isinstance(parsed_err, dict):
-                        err_code = str(parsed_err.get("error_code") or parsed_err.get("code") or "")
-                except Exception:
-                    pass
+                info = extract_error_fields(e.code, err_body, headers=e.headers, sent_request_id=sent_req_id, service="thanaton")
+                req_id = info["request_id"]
+                err_code = info["error_code"]
+                retry_after = info["retry_after"]
+                remediation = info["remediation"]
+                warnings = info["warnings"]
+                self.last_request_id = req_id
+                self.last_warnings = warnings
+                emit_debug_event(
+                    getattr(self, "debug_hook", None),
+                    {"phase": "error", "service": "thanaton", "method": method.upper(), "url": url, "status_code": e.code, "duration_ms": duration_ms, "request_id": req_id, "error_code": err_code, "warnings": warnings},
+                )
                 # In-Flight Transparent Replay Protocol (X-Nephis-Replay)
                 if e.code == 503 and e.headers and e.headers.get("X-Nephis-Replay"):
                     replay_header = e.headers.get("X-Nephis-Replay")
@@ -592,9 +763,12 @@ class Client:
                                     api_key=self.api_key,
                                     timeout=self.timeout,
                                     admin_secret=self.admin_secret,
+                                    request_id=sent_req_id,
+                                    debug_hook=self.debug_hook,
                                 )
                                 next_headers = dict(headers or {})
                                 next_headers["X-Nephis-Replay-Count"] = str(replay_count + 1)
+                                next_headers["X-Request-ID"] = sent_req_id
                                 return replay_client._request(method, path, body=body, headers=next_headers)
 
                 if e.code in (502, 503, 504) and attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
@@ -602,37 +776,46 @@ class Client:
                     continue
 
                 if e.code == 403 and "SSRF_BLOCKED" in err_body:
-                    raise SSRFSecurityViolationError(message=err_body) from e
+                    raise SSRFSecurityViolationError(message=err_body, request_id=req_id, response_body=err_body, error_code=err_code or "SSRF_BLOCKED", remediation=remediation, service="thanaton") from e
                 elif e.code == 403 and ("EGRESS_BLOCKED" in err_body or "EGRESS_HOST_UNAUTHORIZED" in err_body):
-                    raise EgressPolicyViolationError(message=err_body) from e
+                    raise EgressPolicyViolationError(message=err_body, request_id=req_id, response_body=err_body, error_code=err_code or "EGRESS_BLOCKED", remediation=remediation, service="thanaton") from e
                 elif e.code in (401, 403):
-                    raise AuthenticationError(status_code=e.code, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code) from e
+                    raise AuthenticationError(status_code=e.code, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code, remediation=remediation, service="thanaton", warnings=warnings) from e
                 elif e.code == 402:
-                    raise InsufficientCreditsError(status_code=402, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code) from e
+                    raise InsufficientCreditsError(status_code=402, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code, remediation=remediation, service="thanaton", warnings=warnings) from e
                 elif e.code == 404 and "sandbox" in path:
-                    raise SandboxNotFoundError(f"Sandbox not found ({path}) [request_id={req_id}]: {err_body}") from e
+                    raise SandboxNotFoundError(f"Sandbox not found ({path}) [request_id={req_id}]: {err_body}", request_id=req_id, response_body=err_body, error_code=err_code or "SANDBOX_NOT_FOUND", remediation=remediation, service="thanaton", warnings=warnings) from e
                 elif e.code == 429:
-                    retry_after = int(retry_raw) if retry_raw.isdigit() else 5
-                    raise ThanatonRateLimitError(retry_after=retry_after, message=err_body, request_id=req_id, response_body=err_body) from e
+                    raise ThanatonRateLimitError(retry_after=retry_after if retry_after is not None else 5, message=err_body, request_id=req_id, response_body=err_body, error_code=err_code or "RATE_LIMITED", remediation=remediation, service="thanaton", warnings=warnings) from e
                 elif e.code == 503:
-                    raise ThanatonCapacityError(message=err_body, request_id=req_id, response_body=err_body) from e
+                    raise ThanatonCapacityError(message=err_body, request_id=req_id, response_body=err_body, error_code=err_code or "CAPACITY_SATURATED", remediation=remediation, service="thanaton", warnings=warnings) from e
                 elif e.code == 400 and ("fuel" in err_body.lower() or "budget" in err_body.lower()):
-                    raise EschatonFuelExhaustedError(message=err_body) from e
+                    raise EschatonFuelExhaustedError(message=err_body, request_id=req_id, response_body=err_body, error_code=err_code or "FUEL_EXHAUSTED", remediation=remediation, service="thanaton") from e
                 raise APIError(
                     status_code=e.code,
                     message=err_body,
                     request_id=req_id,
                     response_body=err_body,
                     error_code=err_code,
-                    retry_after=int(retry_raw) if retry_raw.isdigit() else None,
+                    retry_after=retry_after,
+                    remediation=remediation,
+                    service="thanaton",
+                    warnings=warnings,
                 ) from e
-            except urllib.error.URLError as e:
-                if attempt < 2 and "timed out" not in str(e.reason).lower() and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
+            except (urllib.error.URLError, TimeoutError) as e:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                reason = getattr(e, "reason", str(e))
+                is_to = isinstance(e, TimeoutError) or "timed out" in str(reason).lower()
+                emit_debug_event(
+                    getattr(self, "debug_hook", None),
+                    {"phase": "error", "service": "thanaton", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "REQUEST_TIMEOUT" if is_to else "CONNECTION_ERROR"},
+                )
+                if attempt < 2 and not is_to and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
-                if "timed out" in str(e.reason).lower():
-                    raise ThanatonTimeoutError(f"Request timed out after {self.timeout}s: {path}") from e
-                raise ThanatonConnectionError(url=url, reason=str(e.reason)) from e
+                if is_to:
+                    raise ThanatonTimeoutError(f"Request timed out after {self.timeout}s: {path}", request_id=sent_req_id, service="thanaton") from e
+                raise ThanatonConnectionError(url=url, reason=str(reason), request_id=sent_req_id, service="thanaton") from e
 
     def get_logs(self, project_slug: str) -> Dict[str, Any]:
         """Fetch project logs by slug (mirrors MCP thanaton_get_logs)."""
@@ -695,8 +878,94 @@ class Client:
 
     def run_code(self, code: str, language: str = "python") -> ExecResult:
         """Helper to run code in an ephemeral sandbox and destroy it immediately."""
-        with self.sandboxes.create(runtime="microvm", memory_mb=256) as sbx:
+        with self.sandboxes.create(runtime="silicon", memory_mb=256) as sbx:
             return sbx.run_code(code, language=language)
+
+    def create_project_branch(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /api/v1/projects/{id}/branches."""
+        return self.projects.create_branch(
+            project_id, name=name, parent_branch=parent_branch,
+            isolation_mode=isolation_mode, execution_mode=execution_mode,
+            databases=databases, grants=grants,
+        )
+
+    def create_project_branch_v1(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /v1/projects/{id}/branches."""
+        return self.projects.create_branch_v1(
+            project_id, name=name, parent_branch=parent_branch,
+            isolation_mode=isolation_mode, execution_mode=execution_mode,
+            databases=databases, grants=grants,
+        )
+
+    def create_lab_branch(
+        self,
+        lab_id: str,
+        name: Optional[str] = None,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a lab branch via POST /api/v1/labs/{id}/branches.
+
+        grants may contain "fork_read" and/or "fork_grade".
+        """
+        payload = _branch_payload(name, parent_branch, isolation_mode, execution_mode, databases, grants)
+        return self._request(
+            "POST",
+            f"/api/v1/labs/{urllib.parse.quote(lab_id, safe='')}/branches",
+            body=payload,
+        )
+
+    def grade_lab_branch(
+        self,
+        lab_id: str,
+        branch: str,
+        command: Optional[str] = None,
+        http_path: Optional[str] = None,
+        http_assertions: Optional[Any] = None,
+        sql_assertions: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """Grade a lab branch via POST /api/v1/labs/{id}/branches/{branch}/grade.
+
+        Provide at least one of command, http_path, http_assertions or
+        sql_assertions; the backend validates the allowed test-runner set
+        for command.
+        """
+        payload: Dict[str, Any] = dict(extra)
+        if command is not None:
+            payload["command"] = command
+        if http_path is not None:
+            payload["http_path"] = http_path
+        if http_assertions is not None:
+            payload["http_assertions"] = http_assertions
+        if sql_assertions is not None:
+            payload["sql_assertions"] = sql_assertions
+        return self._request(
+            "POST",
+            f"/api/v1/labs/{urllib.parse.quote(lab_id, safe='')}/branches/{urllib.parse.quote(branch, safe='')}/grade",
+            body=payload,
+        )
 
     def race(
         self,
@@ -732,7 +1001,7 @@ class Client:
     def upgrade_to_thanaton(
         self,
         session_or_state: Optional[Any] = None,
-        runtime: str = "microvm",
+        runtime: str = "silicon",
         memory_mb: int = 512,
         with_db: bool = False,
         **kwargs

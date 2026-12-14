@@ -32,15 +32,16 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
     {colorize("eschatonctl", GREEN)} [{colorize("OPTIONS", CYAN)}] {colorize("COMMAND", BOLD)} [{colorize("ARGS...", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    {colorize("Eschaton", BOLD)} is the sovereign high-throughput code evaluation fabric.
-    Features the Void microkernel, 50-test parallel fan-out (Apex engine in ),
+    {colorize("Eschaton", BOLD)} is the code evaluation system.
+    Features the Void suite, parallel batch evaluation via the Apex engine,
     Valgrind memory leak profiling, empirical Big-O complexity benchmarking,
     and ephemeral in-memory PostgreSQL 16 / MySQL 8.4 database sandboxes.
+    Latency: Not measured / Not published. We measure on your workload and share raw p50/p95.
 
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
     1. Inspect Supported Compilers: {colorize("eschatonctl languages", GREEN)}
     2. Check Tenant Credits:        {colorize("eschatonctl account", GREEN)}
-    3. Run Code File ():         {colorize("eschatonctl run solution.cpp --input \"10 20\"", GREEN)}
+    3. Run Code File:                {colorize('eschatonctl run solution.cpp --input "10 20"', GREEN)}
     4. 50-Test Parallel Batch:      {colorize("eschatonctl batch solution.cpp --tests-file testcases.json", GREEN)}
     5. Big-O Complexity Benchmark:  {colorize("eschatonctl complexity solution.cpp --input 1000", GREEN)}
     6. Memory Leak Sanitization:    {colorize("eschatonctl sanitize solution.cpp", GREEN)}
@@ -48,8 +49,8 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
     {colorize("run", GREEN)} Execute local source file (C++, Rust, Python, Go, Java, Zig, TS)
-    {colorize("exec", GREEN)} Submit inline code string to live cluster in real-time
-    {colorize("batch", GREEN)} Evaluate up to 50 test cases concurrently in (Apex fanout)
+    {colorize("exec", GREEN)} Submit inline code string to live cluster
+    {colorize("batch", GREEN)} Evaluate up to 50 test cases concurrently (Apex fanout)
     {colorize("complexity", GREEN)} Deterministic hardware instruction counting & Big-O analyzer
     {colorize("sanitize", GREEN)} ASan + UBSan memory safety, leak, and buffer overflow profiling
     {colorize("dbms", GREEN)} Automated SQL database grading with ephemeral schema injection
@@ -67,6 +68,10 @@ GENERAL_MAN = f"""{colorize("ESCHATONCTL(1)", BOLD)}                  {colorize(
     {colorize("-h, --help", CYAN)} Show summary CLI help and options
     {colorize("--json", CYAN)} Output deterministic machine-readable JSON for AI parsers
 
+{colorize("CREDITS & BILLING", BOLD)}
+    Execution is metered by the provider. Current balance and prices are
+    account-specific; query the authenticated account and rate-card endpoints.
+    This CLI does not grant free credits or invent a local balance.
 {colorize("ENVIRONMENT VARIABLES", BOLD)}
     {colorize("NEPHIS_API_KEY", YELLOW)} Primary API authentication key
     {colorize("ESCHATON_API_URL", YELLOW)} Custom gateway URL (default: https://nephis.theeducode.com)
@@ -110,7 +115,7 @@ COMMAND_MANS = {
 
     {colorize("--suite SUITE", BOLD)}
         Execution suite engine:
-        • Void: ultra-fast microkernel (default for C/C++)
+        • Void: in-memory microkernel suite (default for C/C++)
         • Apex: High concurrency parallel runner (Judge0 drop-in)
         • Valgrind: Memory leak & buffer overflow instrumenter
         • Complexity: Empirical hardware Big-O asymptotic analyzer
@@ -120,7 +125,7 @@ COMMAND_MANS = {
         Output raw, machine-readable JSON containing time, memory, stdout, and status.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
-    {colorize("# Example 1: Run C++ solution in with stdin", DIM)}
+    {colorize("# Example 1: Run C++ solution with stdin", DIM)}
     eschatonctl run solution.cpp --input "40 2"
 
     {colorize("# Example 2: Grade Python submission against expected output", DIM)}
@@ -136,7 +141,7 @@ COMMAND_MANS = {
     "exec": f"""{colorize("ESCHATONCTL-EXEC(1)", BOLD)}             {colorize("User Manual", DIM)}            {colorize("ESCHATONCTL-EXEC(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    eschatonctl-exec - Submit inline code string to live cluster in real-time
+    eschatonctl-exec - Submit inline code string to live cluster
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("eschatonctl exec", GREEN)} [{colorize("--lang", CYAN)} {colorize("LANG", YELLOW)}] [{colorize("--code", CYAN)} {colorize("STRING", YELLOW)}] [{colorize("--input", CYAN)} {colorize("STDIN", YELLOW)}] [{colorize("--json", CYAN)}]
@@ -156,7 +161,7 @@ COMMAND_MANS = {
     "batch": f"""{colorize("ESCHATONCTL-BATCH(1)", BOLD)}            {colorize("User Manual", DIM)}            {colorize("ESCHATONCTL-BATCH(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    eschatonctl-batch - Evaluate up to 50 test cases concurrently in (Apex fanout)
+    eschatonctl-batch - Evaluate up to 50 test cases concurrently (Apex fanout)
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("eschatonctl batch", GREEN)} [{colorize("FILE", YELLOW)}] [{colorize("--code", CYAN)} {colorize("CODE", YELLOW)}] [{colorize("--tests-file", CYAN)} {colorize("JSON_FILE", YELLOW)}]
@@ -164,8 +169,7 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Evaluates a solution against up to 50 distinct test cases simultaneously.
-    Instead of serial execution (50 x  = ), Eschaton fans out across
-    dedicated hypervisor worker threads in total batch wall time.
+    Latency: Not measured / Not published. We measure on your workload and share raw p50/p95.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--tests-file JSON_FILE", BOLD)}
@@ -221,8 +225,8 @@ COMMAND_MANS = {
                          [{colorize("--expected", CYAN)} {colorize("OUTPUT", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Instantiates an ephemeral in-memory PostgreSQL 16, MySQL 8.4, or SQLite database
-    in . Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
+    Instantiates an ephemeral in-memory PostgreSQL 16, MySQL 8.4, or SQLite database.
+    Injects seed DDL/DML, executes the user's SQL query solution, verifies results,
     and completely tears down the database sandbox upon completion.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
@@ -292,7 +296,38 @@ COMMAND_MANS = {
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     eschatonctl languages
-"""
+""",
+
+    "grade": f"""{colorize("ESCHATONCTL-GRADE(1)", BOLD)}           {colorize("User Manual", DIM)}          {colorize("ESCHATONCTL-GRADE(1)", BOLD)}
+
+{colorize("LAB GRADING & GRANT MODES", BOLD)}
+    Lab branches run in execution_mode="sandbox" with selective Mnemon DB bindings.
+    Grant scopes (database_grants.scope):
+      - "fork_read"   Grantee may clone and run code/SQL; grading is REJECTED with 403 Forbidden.
+      - "fork_grade"  Grantee may clone, run, AND submit for grading.
+
+{colorize("HTTP ENDPOINT", BOLD)}
+    POST /api/v1/labs/{{lab_id}}/branches/{{branch}}/grade
+      Headers: Authorization: Bearer <API_KEY>
+      Body:    {{ "command": "pytest -q", "http_path": "/health",
+                 "http_assertions": [...], "sql_assertions": [...] }}
+      Note:    Non-owners cannot grade the "main" branch (403 Forbidden).
+""",
+
+    "errors": f"""{colorize("ESCHATONCTL-ERRORS(1)", BOLD)}          {colorize("User Manual", DIM)}         {colorize("ESCHATONCTL-ERRORS(1)", BOLD)}
+
+{colorize("HTTP ERROR CONTRACT & REMEDIATION", BOLD)}
+    400 Bad Request       Invalid language_id, unsupported suite parameter, or malformed payload.
+    401 Unauthorized      Invalid or missing ESCHATON_API_KEY / NEPHIS_API_KEY.
+    402 Payment Required  Credits exhausted. Check balance via GET /v1/account/usage.
+    403 Forbidden         Grant scope insufficient ("fork_read" cannot grade; requires "fork_grade").
+    404 Not Found         Endpoint, submission, or lab branch not found.
+    429 Too Many Requests Rate limit exceeded. Wait for Retry-After.
+    500/502/503           Execution fabric error. Capture X-Request-Id and check gateway /readyz.
+
+{colorize("EXIT CODES", BOLD)}
+    0  Success   |   1  API/validation/execution error   |   2  CLI argument error
+""",
 }
 
 

@@ -26,18 +26,21 @@ class WebhookManager:
             return local_bin
         return bin_name
 
-    def send(self, url: str, payload: str, secret: str = "webhook_secret", retries: int = 3) -> Dict[str, Any]:
+    def send(self, url: str, payload: str, secret: Optional[str] = None, retries: int = 3, timeout: float = 30.0) -> Dict[str, Any]:
         """Dispatch a single outbound webhook through anti-SSRF firewall with HMAC signature."""
         self._authority.assert_feature("webhooks_basic")
+        resolved_secret = secret if secret is not None else os.environ.get("NEPHIS_WEBHOOK_SECRET", "")
+        if not resolved_secret:
+            raise ValueError("webhook secret is required (pass secret= or set NEPHIS_WEBHOOK_SECRET)")
         bin_path = self._get_bin_path()
         cmd = [
             bin_path, "send",
             "--url", url,
             "--payload", payload,
-            "--secret", secret,
+            "--secret", resolved_secret,
             "--retries", str(retries)
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return {
             "exit_code": res.returncode,
             "stdout": res.stdout.strip(),

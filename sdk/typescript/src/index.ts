@@ -1,6 +1,6 @@
 /**
  * @nephis/sdk & nephis - Official TypeScript & Node.js SDK
- * KVM MicroVM Sandboxes, Zero-Copy Database Branching, and Execution Fabric for AI Coding Agents.
+ * Copy-deployment sandboxes, database branching, and execution fabric for AI coding agents (design-partner preview).
  */
 
 export {
@@ -55,6 +55,7 @@ export {
 
 export {
   EschatonClient,
+  EschatonClient as NephisExecuteClient,
   EschatonError,
 } from "./eschaton.js";
 
@@ -73,9 +74,25 @@ export type {
   TimeTravelResult,
 } from "./mnemon.js";
 
+export {
+  DATABASE_ENV_VAR_BY_ENGINE,
+  databaseEnvVarName,
+  buildDatabaseEnv,
+} from "./types.js";
+
 export type {
   ClientOptions,
   CreateSandboxOptions,
+  ExecutionMode,
+  IsolationMode,
+  LabGrant,
+  DatabaseEnvVarName,
+  DatabaseBinding,
+  CreateBranchOptions,
+  CreateLabBranchOptions,
+  BranchCreateResult,
+  LabGradeOptions,
+  LabGradeResult,
   ExecOptions,
   ExecResult,
   RunCodeOptions,
@@ -161,3 +178,5 @@ export type {
 } from "./types.js";
 
 export { ThanatonClient as default } from "./client.js";
+
+export type { DebugEvent, DebugHook } from "./obs.js";

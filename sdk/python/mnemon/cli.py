@@ -65,49 +65,72 @@ def get_client():
 
 
 def request(method: str, path: str, body: Optional[Dict[str, Any]] = None, exit_on_error: bool = True) -> Any:
-    url = f"{get_base_url()}{path}"
-    data = None
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "Mnemon-CLI/2.0.0 (Windows NT 10.0; Win64; x64) Nephis/Unified-Ingress"
-    }
-    token = get_auth_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["X-API-Key"] = token
+    import time as _time
+    from nephis._obs import (
+        attach_warnings,
+        emit_debug_event,
+        extract_error_fields,
+        extract_warnings,
+        generate_request_id,
+        get_header_ci,
+    )
 
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+    base_url = get_base_url().rstrip("/")
+    api_key = get_auth_token()
+    url = f"{base_url}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    sent_req_id = generate_request_id("mnemon")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mnemon-CLI/2.0 (Nephis/Unified)",
+        "X-Request-ID": sent_req_id,
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+    if method.upper() == "POST":
+        headers["Idempotency-Key"] = str(uuid.uuid4())
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    started = _time.monotonic()
+    emit_debug_event(None, {"phase": "request", "service": "mnemon", "method": method.upper(), "url": url, "request_id": sent_req_id})
     try:
         with urllib.request.urlopen(req, timeout=15.0) as response:
+            duration_ms = int((_time.monotonic() - started) * 1000)
+            resp_req_id = get_header_ci(response.headers, "X-Request-ID") or sent_req_id
             resp_bytes = response.read()
-            if not resp_bytes:
-                return {}
-            return json.loads(resp_bytes.decode("utf-8"))
+            parsed = json.loads(resp_bytes.decode("utf-8")) if resp_bytes else {}
+            warnings = extract_warnings(headers=response.headers, body=parsed)
+            attach_warnings(parsed, warnings)
+            emit_debug_event(None, {"phase": "response", "service": "mnemon", "method": method.upper(), "url": url, "status_code": response.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings})
+            for w in warnings:
+                print(f"[warn] {w}", file=sys.stderr)
+            return parsed
     except urllib.error.HTTPError as e:
+        duration_ms = int((_time.monotonic() - started) * 1000)
         if not exit_on_error:
             raise
-        err_msg = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(err_msg)
-            if "error" in parsed:
-                err_msg = parsed["error"]
-            elif "message" in parsed:
-                err_msg = parsed["message"]
-        except Exception:
-            pass
-        print(f"[!] HTTP Error {e.code}: {err_msg}", file=sys.stderr)
+        raw_body = e.read().decode("utf-8", errors="replace")
+        info = extract_error_fields(e.code, raw_body, headers=e.headers, sent_request_id=sent_req_id, service="mnemon")
+        emit_debug_event(None, {"phase": "error", "service": "mnemon", "method": method.upper(), "url": url, "status_code": e.code, "duration_ms": duration_ms, "request_id": info["request_id"], "error_code": info["error_code"], "warnings": info["warnings"]})
+        print(f"[!] HTTP Error {e.code}: {info['message'] or raw_body}", file=sys.stderr)
+        if info["request_id"]:
+            print(f"    request_id: {info['request_id']}", file=sys.stderr)
+        if info["error_code"]:
+            print(f"    error_code: {info['error_code']}", file=sys.stderr)
+        if info["remediation"]:
+            print(f"    remediation: {info['remediation']}", file=sys.stderr)
         sys.exit(1)
     except urllib.error.URLError as e:
+        duration_ms = int((_time.monotonic() - started) * 1000)
         if not exit_on_error:
             raise
+        emit_debug_event(None, {"phase": "error", "service": "mnemon", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "NETWORK_ERROR"})
         print(f"[!] Cannot connect to Mnemon-DB daemon at {url}: {e.reason}", file=sys.stderr)
-        print(" Ensure 'mnemon-daemon' or 'nephis-gateway' is running.", file=sys.stderr)
+        print(f"    request_id: {sent_req_id}", file=sys.stderr)
+        print("    remediation: Ensure 'mnemon-daemon' or 'nephis-gateway' is running and check MNEMON_API_URL.", file=sys.stderr)
         sys.exit(1)
-
 
 def normalize_list(data: Any, *candidate_keys: str) -> List[Dict[str, Any]]:
     """Extract a list of dictionaries from either a raw list or wrapped dictionary."""
@@ -280,7 +303,7 @@ def cmd_resume(args):
 # ---------------------------------------------------------------------------
 
 def cmd_reset(args):
-    """Reset a branch back to its parent branch state (one-click branch reset)."""
+    """Reset a branch back to its parent branch state. Warning: destructive — unmerged modifications are discarded; billable (credit-metered). Reset latency: Not measured; no fixed figure published."""
     payload = {"tenant_id": args.tenant_id, "branch_id": args.branch}
     res = api_post("/v1/tenants/branch/reset", payload)
     dur = res.get("duration_ms", 0.0)
@@ -312,12 +335,16 @@ def cmd_search(args):
 
 def cmd_branch(args):
     engine = (getattr(args, "engine", "postgres") or "postgres").lower()
+    iso_mode = getattr(args, "isolation_mode", None)
     print(f"[*] Creating {engine.upper()} CoW reflink branch '{args.new_branch}' from '{args.parent}'...")
     if engine in ("sqlite", "redis", "mongodb", "qdrant"):
-        res = request("POST", f"/v1/{engine}/tenants/branch", body={
+        body = {
             "parent_tenant": args.tenant_id,
             "new_branch": args.new_branch,
-        })
+        }
+        if iso_mode:
+            body["isolation_mode"] = iso_mode
+        res = request("POST", f"/v1/{engine}/tenants/branch", body=body)
     else:
         payload = {
             "tenant_id": args.tenant_id,
@@ -326,6 +353,8 @@ def cmd_branch(args):
             "target_lsn": args.lsn,
             "engine": engine,
         }
+        if iso_mode:
+            payload["isolation_mode"] = iso_mode
         res = request("POST", "/v1/tenants/branch", body=payload)
     print(f"[+] Branch '{res.get('branch_id')}' ({engine}) created at timeline {res.get('timeline_id', '-')}.")
 
@@ -379,9 +408,12 @@ def cmd_psql(args):
     cmd = ["psql", "-h", host, "-p", str(port), "-U", user, "-d", args.tenant_id]
     print(f"[*] Connecting to tenant '{args.tenant_id}' via L4 Proxy on {host}:{port}...")
     try:
-        subprocess.run(cmd)
+        res = subprocess.run(cmd)
     except FileNotFoundError:
         print("[!] 'psql' client utility not found in PATH.", file=sys.stderr)
+        sys.exit(1)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
 
 
 def cmd_stats(args):
@@ -438,7 +470,7 @@ def cmd_stats(args):
                 elif raw_state in ("ACTIVE", "RUNNING"):
                     freeze_state = "RUNNING"
 
-            if getattr(args, "json", False):
+            if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
                 print(json.dumps({
                     "tenant_id": tid,
                     "state": raw_state,
@@ -616,7 +648,7 @@ def cmd_sdk(args):
 
 
 def cmd_promote(args):
-    """Promote a preview/ephemeral branch to primary root with zero downtime."""
+    """Promote a preview/ephemeral branch to primary root with zero downtime. Warning: destructive — supersedes the previous primary; billable (credit-metered)."""
     payload = {"tenant_id": args.tenant_id, "branch_id": args.branch}
     res = request("POST", "/v1/tenants/branch/promote", body=payload)
     print(f"[OK] Branch '{args.branch}' promoted to primary root (superseding previous main) with zero downtime.")
@@ -755,7 +787,7 @@ def cmd_quantize(args):
 
 
 def cmd_pooler(args):
-    """Inspect or configure PgBouncer connection pooler."""
+    """Inspect PgBouncer connection pooler. Warning: POST pooler update returns 501 (operator reload)."""
     if args.mode or args.max_size:
         payload = {
             "tenant_id": args.tenant_id,
@@ -828,10 +860,10 @@ def cmd_admin(args):
             for p in projs:
                 print(f"      - {p.get('project_id')} ({p.get('name')}): State={p.get('state')}, Branches={p.get('branch_count')}")
     elif action == "quarantine":
-        res = request("POST", f"/v1/admin/tenants/{args.target_id}/quarantine")
+        res = request("POST", f"/v1/admin/tenants/{urllib.parse.quote(str(args.target_id), safe='')}/quarantine")
         print(f"[!] {res.get('message', 'Quarantined')}")
     elif action == "unquarantine":
-        res = request("POST", f"/v1/admin/tenants/{args.target_id}/unquarantine")
+        res = request("POST", f"/v1/admin/tenants/{urllib.parse.quote(str(args.target_id), safe='')}/unquarantine")
         print(f"[+] {res.get('message', 'Unquarantined')}")
     elif action == "kill-query":
         res = request("POST", "/v1/admin/queries/kill", body={"project_id": args.project_id, "pid": args.pid})
@@ -1101,7 +1133,7 @@ def cmd_rls(args):
 def cmd_redis(args):
     client = get_client()
     res = client.redis_command(args.tenant_id, args.command.upper(), *args.args)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(res, indent=2))
     else:
         print(f"[+] Redis command '{args.command.upper()}' executed on '{args.tenant_id}':")
@@ -1118,7 +1150,7 @@ def cmd_mongo(args):
             sys.exit(1)
     client = get_client()
     res = client.mongo_query(args.tenant_id, args.collection, action=args.action, filter=flt)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(res, indent=2))
     else:
         print(f"[+] MongoDB {args.action} on '{args.collection}' (tenant '{args.tenant_id}'):")
@@ -1135,7 +1167,7 @@ def cmd_vector(args):
             print(f"[!] Invalid JSON for vector: {e}", file=sys.stderr)
             sys.exit(1)
         res = client.vector_search(args.tenant_id, args.collection, vector=vec, limit=args.limit, with_payload=True)
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps(res, indent=2))
         else:
             print(f"[+] Qdrant vector search on '{args.collection}' (tenant '{args.tenant_id}'):")
@@ -1156,7 +1188,7 @@ def cmd_vector(args):
 def cmd_sqlite(args):
     client = get_client()
     res = client.sqlite_query(args.tenant_id, args.sql)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(res, indent=2))
     else:
         print(f"[+] SQLite query on '{args.tenant_id}':")
@@ -1230,7 +1262,7 @@ def cmd_db_studio(args) -> None:
 
 
 def cmd_doctor(args) -> None:
-    from nephis.auth import resolve_base_url
+    from nephis.auth import resolve_api_key, resolve_base_url
     from nephis.diagnostics import render_doctor_text, run_doctor
 
     base_url = resolve_base_url()
@@ -1241,7 +1273,7 @@ def cmd_doctor(args) -> None:
         refresh=bool(getattr(args, "refresh", False)),
         include_endpoints=bool(getattr(args, "include_endpoints", False)),
     )
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(report, indent=2))
     else:
         print(render_doctor_text(report))
@@ -1250,6 +1282,26 @@ def cmd_doctor(args) -> None:
         sys.exit(1)
     if verdict == "DEGRADED":
         sys.exit(1 if getattr(args, "strict", False) else 2)
+
+
+def cmd_logs(args) -> None:
+    from nephis.auth import resolve_api_key, resolve_base_url
+    from nephis.diagnostics import fetch_recent_logs
+    from nephis._obs import render_logs_text
+
+    base_url = resolve_base_url()
+    api_key = resolve_api_key() or ""
+    data = fetch_recent_logs(
+        base_url,
+        api_key,
+        project=getattr(args, "project_opt", None) or getattr(args, "project", None),
+        limit=getattr(args, "limit", None),
+        service="mnemon",
+    )
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
+        print(json.dumps(data, indent=2))
+    else:
+        print(render_logs_text(data))
 
 
 def main():
@@ -1279,9 +1331,17 @@ AI AGENT QUICKSTART WORKFLOW:
     except Exception:
         _CLI_VERSION = "1.1.1"
     parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
+    from nephis._obs import apply_cli_global_flags, format_cli_error
+    cleaned_argv, _gflags = apply_cli_global_flags(sys.argv[1:])
+    sys.argv = [sys.argv[0]] + cleaned_argv
+
+    parser.add_argument("--verbose", action="store_true", help="Print verbose request/response traces to stderr")
+    parser.add_argument("--debug", action="store_true", help="Print full debug diagnostics to stderr")
     parser.add_argument("--json", action="store_true", help="Output raw JSON where supported")
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON where supported")
+    json_parent.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Verbose debug trace")
+    json_parent.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="Full debug trace")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # mnemon man
@@ -1330,7 +1390,7 @@ EXAMPLES:
     p_freeze.set_defaults(func=cmd_freeze)
 
     # mnemon resume <tenant_id>
-    p_resume = subparsers.add_parser("resume", help="Wake tenant in ")
+    p_resume = subparsers.add_parser("resume", help="Wake tenant from scale-to-zero stasis (wakeup latency: Not measured, no fixed figure published)")
     p_resume.add_argument("tenant_id", help="Tenant identifier")
     p_resume.set_defaults(func=cmd_resume)
 
@@ -1341,7 +1401,7 @@ EXAMPLES:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
-  # Fork a staging branch from main in (0 initial disk allocated):
+  # Fork a staging branch from main (0 initial disk allocated; branch-creation latency: Not measured, no fixed figure published):
   $ mnemon branch prod-db staging --parent main
 
   # Fork a branch for an autonomous PR test:
@@ -1356,6 +1416,7 @@ EXAMPLES:
     p_branch.add_argument("--parent", default="main", help="Parent branch (default: main)")
     p_branch.add_argument("--engine", default="postgres", choices=["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant"], help="Database engine (default: postgres)")
     p_branch.add_argument("--lsn", type=lambda x: int(x, 0), default=0, help="Target LSN")
+    p_branch.add_argument("--isolation-mode", choices=["logical", "process"], default=None, help="Branch isolation mode (logical or process; free tier restricted to logical)")
     p_branch.set_defaults(func=cmd_branch)
 
     # mnemon redis <tenant_id> <command> [args...]
@@ -1395,13 +1456,13 @@ EXAMPLES:
     p_sqlite.set_defaults(func=cmd_sqlite)
 
     # mnemon promote <tenant_id> <branch>
-    p_promote = subparsers.add_parser("promote", help="Promote a preview branch to primary root ()")
+    p_promote = subparsers.add_parser("promote", help="Promote a preview branch to primary root (destructive: supersedes previous primary; billable)")
     p_promote.add_argument("tenant_id", help="Tenant identifier")
     p_promote.add_argument("branch", help="Branch identifier to promote")
     p_promote.set_defaults(func=cmd_promote)
 
     # mnemon pooler <tenant_id> [--mode transaction|session] [--max-size N]
-    p_pooler = subparsers.add_parser("pooler", help="Inspect or dynamically tune PgBouncer connection pooler")
+    p_pooler = subparsers.add_parser("pooler", help="Inspect PgBouncer connection pooler (POST update returns 501; operator reload)")
     p_pooler.add_argument("tenant_id", help="Tenant identifier")
     p_pooler.add_argument("--mode", choices=["transaction", "session"], help="Pooling mode")
     p_pooler.add_argument("--max-size", type=int, help="Maximum pool connections")
@@ -1579,7 +1640,7 @@ EXAMPLES:
     p_adv.set_defaults(func=cmd_advisor)
 
     # mnemon import <project_id> {start,status,cutover}
-    p_imp = subparsers.add_parser("import", help=" database importer from Neon/Supabase")
+    p_imp = subparsers.add_parser("import", help="Zero-downtime database importer from Neon/Supabase (billable: credit-metered)")
     p_imp_sub = p_imp.add_subparsers(dest="action", required=True)
     p_imp_start = p_imp_sub.add_parser("start", help="Start continuous live replication from external database")
     p_imp_start.add_argument("project_id", help="Target project identifier")
@@ -1624,6 +1685,12 @@ EXAMPLES:
     p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_doctor.set_defaults(func=cmd_doctor)
 
+    p_logs = subparsers.add_parser("logs", parents=[json_parent], help="Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)")
+    p_logs.add_argument("project", nargs="?", default=None, help="Project slug or ID")
+    p_logs.add_argument("--project", "-p", dest="project_opt", default=None, help="Project slug or ID")
+    p_logs.add_argument("--limit", "-n", type=int, default=50, help="Maximum number of log entries")
+    p_logs.set_defaults(func=cmd_logs)
+
 
     args = parser.parse_args()
 
@@ -1636,11 +1703,21 @@ EXAMPLES:
     if getattr(args.func, "__name__", "") in disabled_funcs:
         print(
             "ERROR: this capability is not enabled on the current deployment "
-            "(501/503 or unimplemented). Do not rely on it for a purchase decision."
+            "(501/503 or unimplemented). Do not rely on it for a purchase decision.",
+            file=sys.stderr,
         )
         raise SystemExit(2)
 
-    args.func(args)
+    as_json = bool(getattr(args, "json", False) or _gflags.get("json", False))
+    try:
+        args.func(args)
+    except Exception as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        if hasattr(exc, "status_code") or hasattr(exc, "request_id"):
+            print(format_cli_error(exc, service="mnemon", as_json=as_json), file=sys.stderr)
+            raise SystemExit(1)
+        raise
 
 
 if __name__ == "__main__":

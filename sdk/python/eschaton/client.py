@@ -10,7 +10,16 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
+from nephis._obs import (
+    attach_warnings,
+    emit_debug_event,
+    extract_error_fields,
+    extract_warnings,
+    generate_request_id,
+    get_header_ci,
+    remediation_for_status,
+)
 
 def _build_ssl_context() -> ssl.SSLContext:
     """Verified TLS by default. Private-CA nodes are trusted via NEPHIS_CA_BUNDLE."""
@@ -36,6 +45,8 @@ class EschatonError(Exception):
         error_code: str = "",
         retry_after: Optional[int] = None,
         remediation: str = "",
+        service: str = "eschaton",
+        warnings: Optional[List[str]] = None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -43,12 +54,9 @@ class EschatonError(Exception):
         self.request_id = request_id or ""
         self.error_code = error_code or ""
         self.retry_after = retry_after
-        self.remediation = remediation or (
-            "Check ESCHATON_API_KEY or NEPHIS_API_KEY." if status_code in (401, 403)
-            else "Credits exhausted. Inspect balance via `nephisctl balance`." if status_code == 402
-            else "Rate limit exceeded. Wait for Retry-After." if status_code == 429
-            else "Verify request parameters and check gateway health."
-        )
+        self.service = service or "eschaton"
+        self.remediation = remediation or remediation_for_status(status_code, response_body or "", service="eschaton")
+        self.warnings = list(warnings) if warnings else []
 
 
 _LANGUAGE_ALIASES: Dict[str, int] = {
@@ -110,7 +118,7 @@ def _resolve_language_id(language_id: Union[int, str]) -> int:
 
 
 class EschatonClient:
-    """Dedicated high-throughput code execution and assessment client.
+    """Dedicated code execution and assessment client.
     
     Provides direct access to:
       - synchronous code execution through the provider's available compilers
@@ -124,6 +132,8 @@ class EschatonClient:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         timeout: float = 120.0,
+        request_id: Optional[str] = None,
+        debug_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         env_url = os.environ.get("ESCHATON_GATEWAY_URL") or os.environ.get("NEPHIS_BASE_URL") or "https://nephis.theeducode.com"
         self.base_url = (base_url or env_url).rstrip("/")
@@ -133,6 +143,10 @@ class EschatonClient:
             or os.environ.get("NEPHIS_API_KEY")
         )
         self.timeout = timeout
+        self.default_request_id = request_id
+        self.debug_hook = debug_hook
+        self.last_request_id: str = ""
+        self.last_warnings: List[str] = []
 
     def _request(
         self,
@@ -140,9 +154,16 @@ class EschatonClient:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         idempotency_key: Optional[str] = None,
+        request_id: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Any:
         if not self.api_key:
-            raise EschatonError("Set ESCHATON_API_KEY or pass api_key when creating EschatonClient.")
+            raise EschatonError(
+                "Set ESCHATON_API_KEY or pass api_key when creating EschatonClient.",
+                status_code=401,
+                error_code="MISSING_API_KEY",
+                service="eschaton",
+            )
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {
@@ -152,44 +173,87 @@ class EschatonClient:
             "Authorization": f"Bearer {self.api_key}",
             "X-API-Key": self.api_key,
         }
+        if extra_headers:
+            headers.update(extra_headers)
+        sent_req_id = (
+            request_id
+            or get_header_ci(headers, "X-Request-ID")
+            or getattr(self, "default_request_id", None)
+            or generate_request_id("eschaton")
+        )
+        headers["X-Request-ID"] = sent_req_id
+        self.last_request_id = sent_req_id
+        self.last_warnings = []
         if method.upper() == "POST":
             headers["Idempotency-Key"] = idempotency_key or str(uuid.uuid4())
 
         last_error = None
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            started = time.monotonic()
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "request", "service": "eschaton", "method": method.upper(), "url": url, "request_id": sent_req_id, "attempt": attempt + 1},
+            )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout, context=_DEFAULT_SSL_CTX) as resp:
+                    duration_ms = int((time.monotonic() - started) * 1000)
+                    resp_req_id = get_header_ci(resp.headers, "X-Request-ID") or sent_req_id
+                    self.last_request_id = resp_req_id
                     resp_bytes = resp.read()
-                    return json.loads(resp_bytes.decode("utf-8")) if resp_bytes else {}
+                    parsed = json.loads(resp_bytes.decode("utf-8")) if resp_bytes else {}
+                    warnings = extract_warnings(headers=resp.headers, body=parsed)
+                    self.last_warnings = warnings
+                    attach_warnings(parsed, warnings)
+                    emit_debug_event(
+                        getattr(self, "debug_hook", None),
+                        {"phase": "response", "service": "eschaton", "method": method.upper(), "url": url, "status_code": resp.status, "duration_ms": duration_ms, "request_id": resp_req_id, "warnings": warnings},
+                    )
+                    return parsed
             except urllib.error.HTTPError as e:
+                duration_ms = int((time.monotonic() - started) * 1000)
                 err_body = e.read().decode("utf-8", errors="replace")
-                req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
-                retry_raw = (e.headers.get("Retry-After") or e.headers.get("retry-after") or "") if e.headers else ""
-                retry_after = int(retry_raw) if retry_raw.isdigit() else None
-                err_code = ""
-                try:
-                    parsed_err = json.loads(err_body)
-                    if isinstance(parsed_err, dict):
-                        err_code = str(parsed_err.get("error_code") or parsed_err.get("code") or "")
-                except Exception:
-                    pass
+                info = extract_error_fields(e.code, err_body, headers=e.headers, sent_request_id=sent_req_id, service="eschaton")
+                req_id = info["request_id"]
+                self.last_request_id = req_id
+                self.last_warnings = info["warnings"]
+                emit_debug_event(
+                    getattr(self, "debug_hook", None),
+                    {"phase": "error", "service": "eschaton", "method": method.upper(), "url": url, "status_code": e.code, "duration_ms": duration_ms, "request_id": req_id, "error_code": info["error_code"], "warnings": info["warnings"]},
+                )
                 trace_part = f" [request_id={req_id}]" if req_id else ""
                 last_error = EschatonError(
                     f"Eschaton API error [{e.code}]{trace_part}: {err_body}",
                     status_code=e.code,
                     response_body=err_body,
                     request_id=req_id,
-                    error_code=err_code,
-                    retry_after=retry_after,
+                    error_code=info["error_code"],
+                    retry_after=info["retry_after"],
+                    remediation=info["remediation"],
+                    service="eschaton",
+                    warnings=info["warnings"],
                 )
                 if e.code in (502, 503, 504) and attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from e
-            except urllib.error.URLError as e:
-                last_error = EschatonError(f"Failed to connect to Eschaton engine at {url}: {e.reason}")
-                if attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
+            except (urllib.error.URLError, TimeoutError) as e:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                reason = getattr(e, "reason", str(e))
+                is_to = isinstance(e, TimeoutError) or "timed out" in str(reason).lower()
+                err_code = "REQUEST_TIMEOUT" if is_to else "CONNECTION_ERROR"
+                emit_debug_event(
+                    getattr(self, "debug_hook", None),
+                    {"phase": "error", "service": "eschaton", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": err_code},
+                )
+                last_error = EschatonError(
+                    f"Failed to connect to Eschaton engine at {url}: {reason}",
+                    status_code=0,
+                    request_id=sent_req_id,
+                    error_code=err_code,
+                    service="eschaton",
+                )
+                if not is_to and attempt < 2 and method.upper() in ("GET", "HEAD", "DELETE", "POST"):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from e
@@ -260,7 +324,7 @@ class EschatonClient:
         language_id: int = 54,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """High-throughput parallel testcase matrix execution."""
+        """Parallel testcase matrix execution."""
         return self.execute_suite(
             source_code=source_code,
             language_id=language_id,
@@ -392,7 +456,7 @@ class EschatonClient:
         return self._request("POST", "/v1/execute", body=payload)
 
     def list_languages(self) -> List[Dict[str, Any]]:
-        """Retrieve 60+ supported compiler runtimes and version manifests."""
+        """Retrieve supported compiler runtimes and version manifests."""
         try:
             return self._request("GET", "/v1/languages")
         except Exception:
@@ -438,7 +502,7 @@ class EschatonClient:
         """Execute with the Eschaton/Thanaton/Mnemon routing contract.
 
         Safe source stays in Eschaton. OS-level source rejected by preflight is
-        sent to an ephemeral Thanaton microVM. DBMS work with db_backend="mnemon"
+        sent to an ephemeral Thanaton sandbox. DBMS work with db_backend="mnemon"
         is sent to a real Mnemon tenant database.
         """
         resolved_lang_id = _resolve_language_id(language_id)

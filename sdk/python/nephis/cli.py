@@ -102,7 +102,7 @@ def cmd_whoami(args):
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps(data, indent=2))
             return
         print("=" * 66)
@@ -150,7 +150,7 @@ def cmd_balance(args):
         credits = data.get("credits", 0)
         days = data.get("days_remaining", 0)
         tier = str(data.get("tier", "free")).upper()
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps({
                 "credits": credits,
                 "days_remaining": days,
@@ -232,7 +232,7 @@ def cmd_status(args):
         })
         rows.append([name, full_url, status_str, req_id])
 
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps({"base_url": base_url, "healthy": not any_failed, "checks": results}, indent=2))
     else:
         print_table(["ENGINE", "ENDPOINT", "STATUS", "REQUEST_ID"], rows)
@@ -248,7 +248,7 @@ def cmd_usage(args):
     except Exception as e:
         print(f"[!] Usage check failed: {e}", file=sys.stderr)
         sys.exit(1)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(data, indent=2))
         return
     print(f"Balance Credits : {data.get('balance_credits', '—')}")
@@ -264,7 +264,7 @@ def cmd_metrics(args):
     except Exception as e:
         print(f"[!] User metrics check failed: {e}", file=sys.stderr)
         sys.exit(1)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(data, indent=2))
         return
     print(json.dumps(data, indent=2))
@@ -277,7 +277,7 @@ def cmd_endpoints(args):
     except Exception as e:
         print(f"[!] Endpoints lookup failed: {e}", file=sys.stderr)
         sys.exit(1)
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(data, indent=2))
         return
     print(json.dumps(data, indent=2))
@@ -294,7 +294,7 @@ def cmd_doctor(args):
         refresh=bool(getattr(args, "refresh", False)),
         include_endpoints=bool(getattr(args, "include_endpoints", False)),
     )
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(report, indent=2))
     else:
         print(render_doctor_text(report))
@@ -306,6 +306,25 @@ def cmd_doctor(args):
         sys.exit(1 if getattr(args, "strict", False) else 2)
 
 
+def cmd_logs(args):
+    from .diagnostics import fetch_recent_logs
+    from ._obs import render_logs_text
+
+    base_url = resolve_base_url()
+    api_key = resolve_api_key(base_url=base_url) or ""
+    data = fetch_recent_logs(
+        base_url,
+        api_key,
+        project=getattr(args, "project", None),
+        limit=getattr(args, "limit", None),
+        service="nephis",
+    )
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
+        print(json.dumps(data, indent=2))
+    else:
+        print(render_logs_text(data))
+
+
 def cmd_reliability(args):
     client = get_client()
     try:
@@ -314,7 +333,7 @@ def cmd_reliability(args):
         print(f"[!] Reliability check failed: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(data, indent=2))
         return
 
@@ -597,7 +616,7 @@ def cmd_ps(args):
     client = get_client()
     try:
         items = client.sandboxes.list()
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             data = [
                 {
                     "id": s.id,
@@ -683,7 +702,7 @@ def cmd_race(args):
         if isinstance(candidates, dict) and "candidates" in candidates:
             candidates = candidates["candidates"]
 
-        print(f"[*] Launching speculative branch race across {len(candidates)} parallel microVMs...")
+        print(f"[*] Launching speculative branch race across {len(candidates)} parallel sandboxes...")
         res = client.race(candidates=candidates, strategy=args.strategy)
         print(f"\n[+] Speculative race completed in {res.get('race_duration_ms', 0):.2f}ms!")
         print(f"    - Winner Candidate: {res.get('winner_id')}")
@@ -914,16 +933,16 @@ def cmd_fast_batch(args):
 
 PRODUCT_SUITES = {
     "thanaton": {
-        "title": "THANATON * Hardware KVM MicroVMs & Compute Sandboxes",
-        "description": "Hardware-Isolated Linux MicroVM Sandboxes for AI Coding Agents",
+        "title": "THANATON * Single-Process Copy Deployments & Compute Sandboxes",
+        "description": "Single-process copy-deployment sandboxes (design-partner preview) for AI coding agents",
         "portal": "https://thanaton.theeducode.com",
         "commands": [
-            ("up", "Boot an isolated KVM microVM sandbox (--runtime silicon|microvm, --memory-mb)"),
-            ("exec", "Execute commands securely inside a running microVM sandbox"),
-            ("ps", "List active microVM sandboxes, memory ceilings, and status"),
-            ("freeze", "Freeze sandbox execution instantly via cgroups v2 / vCPU halt"),
-            ("resume", "Resume frozen sandbox execution with zero state loss"),
-            ("rm", "Destroy sandbox and reclaim host memory and hardware extents"),
+            ("up", "Provision an isolated sandbox (execution_mode=sandbox, --runtime silicon, --memory-mb)"),
+            ("exec", "Execute commands securely inside a running sandbox"),
+            ("ps", "List active sandboxes, memory ceilings, and status"),
+            ("freeze", "Freeze/sleep a sandbox (provider-defined state; check the live response)"),
+            ("resume", "Wake a frozen sandbox (state preserved where the provider reports it)"),
+            ("rm", "Release/destroy a sandbox (a release response is not proof of guest deletion)"),
             ("attach", "Connect interactive streaming PTY terminal session to sandbox"),
             ("pty", "Allocate interactive PTY terminal WebSocket session"),
             ("ports", "Manage Layer 4 raw TCP port forwarding (expose | list | close)"),
@@ -931,22 +950,22 @@ PRODUCT_SUITES = {
         ],
     },
     "eschaton": {
-        "title": "ESCHATON * Autonomous Polyglot Code Execution & High-Throughput Judging",
-        "description": "In-Memory Code Execution & Compiler Pipeline (Judge0 Drop-In)",
+        "title": "ESCHATON * Autonomous Polyglot Code Execution & Judging",
+        "description": "In-Memory Code Execution & Compiler Pipeline (Judge0-compatible API)",
         "portal": "https://eschaton.theeducode.com",
         "commands": [
             ("run", "Run standalone code snippet or script (C++, Python, Go, Rust, Java, etc.)"),
             ("fast-batch", "Dispatch up to 50 testcases concurrently in in-memory micro-batch"),
-            ("race", "Execute multi-candidate speculative branch race across parallel microVMs"),
+            ("race", "Execute multi-candidate speculative branch race across parallel sandboxes"),
             ("shmparse", "Compiler header pre-parsing (/dev/shm warm cache for compiles)"),
         ],
     },
     "mnemon": {
         "title": "MNEMON-DB * Zero-Copy Isolated Database Engine & Branching",
-        "description": "Zero-Copy PostgreSQL 16 Branching & Vector Engine",
+        "description": "Six-engine copy-on-branch databases & vector engine",
         "portal": "https://mnemon.theeducode.com",
         "commands": [
-            ("sql", "Run SQL queries against embedded isolated PostgreSQL database"),
+            ("sql", "Run SQL queries against an isolated database branch"),
             ("rewind", "Fork an isolated database branch from historical WAL LSN ( CoW)"),
             ("pitr", "Point-in-Time Recovery and WAL timeline rewind"),
             ("cdc", "Zero-JVM Postgres WAL-to-Parquet columnar change-data capture (Walquet)"),
@@ -961,7 +980,7 @@ PRODUCT_SUITES = {
         "commands": [
             ("license", "Ananke cryptographic license authority & tier status"),
             ("admin", "Cluster administrative operations, node draining, and quarantine killswitch"),
-            ("dns", "Sub-microsecond ephemeral wildcard DNS (Xdpdns)"),
+            ("dns", "Ephemeral wildcard DNS (Xdpdns); timing reported per run"),
             ("rootfs", "Zero-download lazy rootfs block streamer (Nbdstream)"),
             ("chaos", "Deterministic discrete pseudo-time chaos hypervisor (Chronofault)"),
             ("finops", "Cloud zombie resource scanner and EBS/EIP/NAT pruner (ZombiePrune)"),
@@ -995,7 +1014,7 @@ def get_nephis_categorized_help():
         " Step 2: Check Quota nephisctl whoami (or: nephisctl balance)",
         " Step 3: Run Task:",
         '          - Run Code: nephisctl run "print(1+1)" --language python',
-        "          - Boot MicroVM: nephisctl up --runtime microvm --memory-mb 512",
+        "          - Provision sandbox: nephisctl up --runtime silicon --memory-mb 512",
         '          - Run SQL: nephisctl sql <sandbox_id> "SELECT 1"',
         '          - Deploy App: thanaton deploy ./my-app --name "my-app" --port 5000',
         "",
@@ -1022,9 +1041,9 @@ def get_nephis_categorized_help():
         "  -h, --help Show this categorized help message and exit",
         "",
         "Product Suites:",
-        " nephisctl thanaton Commands for Thanaton Hardware MicroVM Sandboxes",
+        " nephisctl thanaton Commands for Thanaton Copy-Deployment Sandboxes",
         " nephisctl eschaton Commands for Eschaton In-Memory Polyglot Code Execution",
-        " nephisctl mnemon Commands for Mnemon-DB Zero-Copy PostgreSQL Branching",
+        " nephisctl mnemon Commands for Mnemon-DB Six-Engine Branching",
         " nephisctl fabric Commands for Sovereign Fabric Kernel Infrastructure",
         "",
         "Run 'nephisctl <command> --help' for detailed options and flags of any tool.",
@@ -1061,10 +1080,10 @@ def get_product_suite_help(suite_key):
 
 
 # ------------------------------------------------------------------------------
-# Full-Stack PR Preview Command (Thanaton MicroVM + Mnemon CoW Database)
+# Full-Stack PR Preview Command (Thanaton sandbox + Mnemon CoW Database)
 # ------------------------------------------------------------------------------
 def cmd_preview(args):
-    """Spin up an ephemeral PostgreSQL 16 database branch and a MicroVM staging slot in parallel."""
+    """Spin up an ephemeral database branch and a Thanaton staging slot in parallel."""
     import urllib.request
     import json
     import time
@@ -1098,22 +1117,25 @@ def cmd_preview(args):
         "tenant_id": project_id,
         "branch_id": branch_id,
         "parent_branch": parent_branch,
-        "ttl_minutes": ttl_minutes,
+        "ttl_seconds": int(ttl_minutes) * 60,
         "mask_pii": mask_pii
     }).encode("utf-8")
     
     req_db = urllib.request.Request(f"{base_url}/v1/tenants/branch/ephemeral", data=db_payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req_db, timeout=15) as resp:
+        with urllib.request.urlopen(req_db, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
             db_res = json.loads(resp.read().decode())
     except Exception as e:
         print(f"[-] Failed to provision ephemeral database branch: {e}", file=sys.stderr)
         sys.exit(1)
         
     conn_str = db_res.get("connection_string", "")
+    if not conn_str:
+        print("[-] Ephemeral branch response did not include connection_string", file=sys.stderr)
+        sys.exit(1)
     expires_at = db_res.get("expires_at", "")
     
-    # 2. Staging MicroVM Deployment Slot
+    # 2. Staging Deployment Slot
     deploy_payload = json.dumps({
         "project_id": project_id,
         "branch": branch_id,
@@ -1130,14 +1152,17 @@ def cmd_preview(args):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req_deploy, timeout=15) as resp:
+        with urllib.request.urlopen(req_deploy, timeout=15, context=_DEFAULT_SSL_CTX) as resp:
             deploy_res = json.loads(resp.read().decode())
     except Exception as e:
-        print(f"[-] Failed to provision staging MicroVM slot: {e}", file=sys.stderr)
+        print(f"[-] Failed to provision staging slot: {e}", file=sys.stderr)
         sys.exit(1)
         
     total_ms = (time.time() - t0) * 1000
-    preview_url = deploy_res.get("preview_url", f"https://{project_id}-staging-thanaton.theeducode.com")
+    preview_url = deploy_res.get("preview_url") or deploy_res.get("url")
+    if not preview_url:
+        print("[-] Staging deploy response did not include preview_url or url", file=sys.stderr)
+        sys.exit(1)
     
     print(f"[+] Full-Stack Preview ready in {total_ms:.1f}ms!")
     print(f" Preview URL:   {preview_url}")
@@ -1150,10 +1175,20 @@ def cmd_rls_policy(args):
     """Configure PostgreSQL Row-Level Security (RLS) tenant isolation policies."""
     base_url = resolve_base_url()
     api_key = resolve_api_key(base_url=base_url)
-    table = args.table
-    policy_name = args.policy_name or f"tenant_isolation_{table}"
+    import re as _re
+    table = (args.table or "").strip()
+    if not _re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table):
+        print("[-] Invalid table identifier: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", file=sys.stderr)
+        sys.exit(1)
+    policy_name = (args.policy_name or f"tenant_isolation_{table}").strip()
+    if not _re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", policy_name):
+        print("[-] Invalid policy_name identifier: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", file=sys.stderr)
+        sys.exit(1)
     expr = args.expression or "tenant_id = current_setting('app.current_tenant', true)"
-    action = args.action.upper()
+    action = (args.action or "ALL").strip().upper()
+    if action not in ("ALL", "SELECT", "INSERT", "UPDATE", "DELETE"):
+        print(f"[-] Invalid RLS action {action!r}: must be ALL, SELECT, INSERT, UPDATE, or DELETE", file=sys.stderr)
+        sys.exit(1)
     sql = (
         f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY;\n'
         f'DROP POLICY IF EXISTS "{policy_name}" ON "{table}";\n'
@@ -1213,8 +1248,15 @@ def main():
         # Strip product namespace and forward to subparser: e.g. ['nephisctl', 'thanaton', 'up'] -> ['nephisctl', 'up']
         sys.argv.pop(1)
 
+    from ._obs import apply_cli_global_flags, format_cli_error
+    cleaned_argv, _gflags = apply_cli_global_flags(sys.argv[1:])
+    sys.argv = [sys.argv[0]] + cleaned_argv
+
     parser = argparse.ArgumentParser(prog="nephisctl", description="Unified Ananke Control Plane & Infrastructure CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {_NEPHIS_VERSION}")
+    parser.add_argument("--verbose", action="store_true", help="Print verbose request/response traces to stderr")
+    parser.add_argument("--debug", action="store_true", help="Print full debug diagnostics to stderr")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON where supported")
     parser.format_help = get_nephis_categorized_help
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -1258,6 +1300,13 @@ def main():
     p_doctor.add_argument("--strict", action="store_true", help="Exit 1 on DEGRADED as well as FAIL")
     p_doctor.add_argument("--json", action="store_true", help="Print the response as JSON")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_logs = subparsers.add_parser("logs", help="Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)")
+    p_logs.add_argument("project", nargs="?", default=None, help="Project slug or ID (optional positional)")
+    p_logs.add_argument("--project", "-p", dest="project_opt", default=None, help="Project slug or ID")
+    p_logs.add_argument("--limit", "-n", type=int, default=50, help="Maximum number of log entries")
+    p_logs.add_argument("--json", action="store_true", help="Print the response as JSON")
+    p_logs.set_defaults(func=lambda a: (setattr(a, "project", a.project_opt or a.project), cmd_logs(a)))
 
     # 0d-2. Tenant-scoped reliability & request traceability
     p_rel = subparsers.add_parser("reliability", help="Inspect tenant reliability, Tier 1 engine readiness, and recent request_id traces")
@@ -1344,7 +1393,7 @@ def main():
     p_pts.set_defaults(func=cmd_ports)
 
     # 7d. ananke race (Multi-candidate speculative racing)
-    p_rce = subparsers.add_parser("race", help="Execute multi-candidate speculative branch race across parallel microVMs")
+    p_rce = subparsers.add_parser("race", help="Execute multi-candidate speculative branch race across parallel sandboxes")
     p_rce.add_argument("--candidates-file", required=True, help="Path to JSON file containing patch candidates")
     p_rce.add_argument("--strategy", default="FASTEST_PASSING", choices=["FASTEST_PASSING", "LOWEST_LATENCY"], help="Winning candidate selection strategy")
     p_rce.set_defaults(func=cmd_race)
@@ -1428,7 +1477,7 @@ def main():
     # Parse and dispatch
     
     # nephis preview <project_id>
-    p_preview = subparsers.add_parser("preview", help="Spin up synchronized Mnemon DB branch + Thanaton MicroVM staging slot")
+    p_preview = subparsers.add_parser("preview", help="Spin up synchronized Mnemon DB branch + Thanaton staging slot")
     p_preview.add_argument("project_id", help="Target Thanaton project ID or slug")
     p_preview.add_argument("--parent-branch", default="main", help="Parent DB branch to clone (default: main)")
     p_preview.add_argument("--branch-id", help="Custom ephemeral branch name")
@@ -1446,7 +1495,7 @@ def main():
     p_rls.set_defaults(func=cmd_rls_policy)
 
     # nephis proxy --sandbox <id> --port <port> [--local-port <local_port>]
-    p_proxy = subparsers.add_parser("proxy", help="Tunnel local TCP port to sandbox microVM over WebSocket port 443")
+    p_proxy = subparsers.add_parser("proxy", help="Tunnel local TCP port to a sandbox over WebSocket port 443")
     p_proxy.add_argument("--sandbox", "-s", required=True, help="Target sandbox ID")
     p_proxy.add_argument("--port", "-p", type=int, default=5432, help="Target guest port (default: 5432)")
     p_proxy.add_argument("--local-port", "-l", type=int, help="Local listening port (default: matches target port)")
@@ -1712,7 +1761,32 @@ def main():
         )
         raise SystemExit(2)
 
-    args.func(args)
+    as_json = bool(getattr(args, "json", False) or _gflags.get("json", False))
+    try:
+        args.func(args)
+    except AnankeError as exc:
+        print(format_cli_error(exc, service="nephis", as_json=as_json), file=sys.stderr)
+        raise SystemExit(1)
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        from ._obs import extract_error_fields
+        info = extract_error_fields(exc.code, body, headers=exc.headers, service="nephis")
+        err_obj = APIError(
+            info["message"] or f"{exc.reason}",
+            status_code=exc.code,
+            response_body=body,
+            request_id=info["request_id"],
+            error_code=info["error_code"],
+            remediation=info["remediation"],
+            service="nephis",
+            warnings=info["warnings"],
+        )
+        print(format_cli_error(err_obj, service="nephis", as_json=as_json), file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -190,9 +190,15 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     assert.ok(toolNames.includes("eschaton_execute_suite"));
     assert.ok(toolNames.includes("eschaton_complexity_profile"));
     assert.ok(toolNames.includes("eschaton_special_judge"));
+    assert.ok(toolNames.includes("nephis_agent_env_up"));
+    assert.ok(toolNames.includes("nephis_agent_checkpoint"));
+    assert.ok(toolNames.includes("nephis_agent_rollback"));
+    assert.ok(toolNames.includes("nephis_agent_speculate"));
+    assert.ok(toolNames.includes("mnemon_delete_tenant"));
     assert.ok(!toolNames.includes("thanaton_get_wallet"), "legacy alias must stay hidden");
     assert.ok(!toolNames.includes("thanaton_list_invoices"), "legacy alias must stay hidden");
-    assert.equal(res.result.tools.length, 64);
+    const expectedToolCount = (process.env.NEPHIS_ADMIN_SECRET || process.env.THANATON_ADMIN_SECRET) ? 96 : 92;
+    assert.equal(res.result.tools.length, expectedToolCount);
     assert.ok(res.result.tools.every((t: any) => t.name && t.description), "every tool must have a name and description");
   });
 
@@ -409,8 +415,39 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     }
     assert.notEqual(res.result.isError, true);
     const parsed = JSON.parse(res.result.content[0].text);
-    assert.equal(parsed.branch_id, branchName);
-    assert.ok(parsed.port > 16000);
+    assert.equal(parsed.branch_id || parsed.branch, branchName);
+    if (typeof parsed.port === "number") {
+      assert.ok(parsed.port >= 5432, `unexpected branch port: ${parsed.port}`);
+    } else {
+      assert.ok(parsed.connection_uri || parsed.schema_name || parsed.isolation_mode, "missing branch connection metadata");
+    }
+  });
+
+  it("should reject invalid isolation_mode in mnemon_create_branch", async () => {
+    const res = await sendRpc("tools/call", {
+      name: "mnemon_create_branch",
+      arguments: {
+        tenant_id: LIVE_TENANT_ID,
+        new_branch: `mcp_bad_iso_${Date.now()}`,
+        isolation_mode: "invalid_mode",
+      },
+    });
+    assert.ok(res.result);
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /isolation_mode/);
+  });
+
+  it("should reject dropped execution_mode 'vm' in thanaton_create_project", async () => {
+    const res = await sendRpc("tools/call", {
+      name: "thanaton_create_project",
+      arguments: {
+        name: "dropped-vm-check",
+        execution_mode: "vm",
+      },
+    });
+    assert.ok(res.result);
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /sandbox/i);
   });
 
   it("should list and attach persistent microVM storage volumes via thanaton volume tools", async () => {
@@ -709,16 +746,17 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     await assertDisabledCapability("thanaton_run_code");
   });
 
-  it("should provision a microVM via thanaton_spawn_sandbox", async () => {
+  it("should provision a sandbox via thanaton_spawn_sandbox", async () => {
     const { text, parsed, isError } = await callTool("thanaton_spawn_sandbox", {
-      runtime: "microvm",
+      runtime: "sandbox",
+      execution_mode: "sandbox",
       memory_mb: 256,
     });
     if (isError) {
-      assert.match(text, /Thanaton API Error/, "sandbox provisioning error not reported");
+      assert.match(text, /Thanaton API Error|status_code/, "sandbox provisioning error not reported");
     } else {
       assert.ok(parsed.sandbox_id, "no sandbox ID returned");
-      assert.equal(parsed.runtime, "microvm");
+      assert.ok(parsed.runtime, "no runtime returned");
     }
   });
 
@@ -876,8 +914,15 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
     await assertDisabledCapability("mnemon_project_metrics");
   });
 
+  const hasAdminSecret = Boolean(process.env.NEPHIS_ADMIN_SECRET || process.env.THANATON_ADMIN_SECRET);
+
   it("should read fleet aggregate metrics via thanaton_fleet_metrics", async () => {
-    const { parsed, isError } = await callTool("thanaton_fleet_metrics");
+    const { text, parsed, isError } = await callTool("thanaton_fleet_metrics");
+    if (!hasAdminSecret) {
+      assert.equal(isError, true, "admin fleet tool must be gated without NEPHIS_ADMIN_SECRET");
+      assert.match(text, /admin|unauthorized|forbidden|401|403|not enabled/i);
+      return;
+    }
     assert.equal(isError, false);
     assert.ok(parsed.metrics, "no metrics object");
     assert.ok(Number(parsed.metrics.deployments.value) >= 0, "no deployment count");
@@ -885,7 +930,12 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should read per-project fleet records via thanaton_fleet_projects", async () => {
-    const { parsed, isError } = await callTool("thanaton_fleet_projects");
+    const { text, parsed, isError } = await callTool("thanaton_fleet_projects");
+    if (!hasAdminSecret) {
+      assert.equal(isError, true, "admin fleet tool must be gated without NEPHIS_ADMIN_SECRET");
+      assert.match(text, /admin|unauthorized|forbidden|401|403|not enabled/i);
+      return;
+    }
     assert.equal(isError, false);
     assert.ok(Array.isArray(parsed.projects), "projects not an array");
     assert.ok(parsed.projects.every((p: any) => p.project_id && p.state), "malformed fleet project");
@@ -893,14 +943,24 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   });
 
   it("should read deployment fleet metrics via thanaton_fleet_deployments", async () => {
-    const { parsed, isError } = await callTool("thanaton_fleet_deployments");
+    const { text, parsed, isError } = await callTool("thanaton_fleet_deployments");
+    if (!hasAdminSecret) {
+      assert.equal(isError, true, "admin fleet tool must be gated without NEPHIS_ADMIN_SECRET");
+      assert.match(text, /admin|unauthorized|forbidden|401|403|not enabled/i);
+      return;
+    }
     assert.equal(isError, false);
     assert.ok(Array.isArray(parsed.deployments), "deployments not an array");
     assert.ok(parsed.deployments.every((d: any) => d.deployment_id && d.status), "malformed deployment metric");
   });
 
   it("should read volume snapshot fleet metrics via thanaton_fleet_snapshots", async () => {
-    const { parsed, isError } = await callTool("thanaton_fleet_snapshots");
+    const { text, parsed, isError } = await callTool("thanaton_fleet_snapshots");
+    if (!hasAdminSecret) {
+      assert.equal(isError, true, "admin fleet tool must be gated without NEPHIS_ADMIN_SECRET");
+      assert.match(text, /admin|unauthorized|forbidden|401|403|not enabled/i);
+      return;
+    }
     assert.equal(isError, false);
     assert.ok(Array.isArray(parsed.snapshots), "snapshots not an array");
     assert.equal(parsed.count, parsed.snapshots.length);

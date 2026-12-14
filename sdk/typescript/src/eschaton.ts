@@ -1,11 +1,22 @@
+import { randomUUID } from "node:crypto";
+import {
+  attachResponseWarnings,
+  emitDebugEvent,
+  extractResponseWarnings,
+  generateRequestId,
+  getHeaderCI,
+  parseErrorMeta,
+  type DebugHook,
+} from "./obs.js";
 /**
- * Eschaton TypeScript SDK - High-Throughput Stateless Code Execution & Assessment Client
+ * Eschaton TypeScript SDK - Stateless Code Execution & Assessment Client
  *
  * Provides native bindings for:
- *  - synchronous untrusted code execution across 60+ compilers
- *  - 10 architectural evaluation suites (Apex, Void, Complexity, Sanitizer, etc.)
- *  - AST preflight safety checks ()
+ *  - synchronous untrusted code execution across supported compilers
+ *  - evaluation suites (Apex, Void, Complexity, Sanitizer, etc.)
+ *  - preflight safety checks via POST /v1/execute/preflight
  *  - Parallel batch testing matrices and custom competitive programming checkers
+ *  - Latency: Not measured / Not published. We measure on your workload and share raw p50/p95.
  */
 
 import type {
@@ -32,6 +43,8 @@ export interface EschatonClientOptions {
   baseUrl?: string;
   apiKey?: string;
   timeoutMs?: number;
+  requestId?: string;
+  debugHook?: DebugHook;
 }
 
 export interface RoutedExecutionOptions {
@@ -56,33 +69,53 @@ export class EschatonError extends Error {
   public requestId: string;
   public retryAfter?: number;
   public errorCode?: string;
+  public service: string;
   public remediation: string;
+  public warnings: string[];
 
   constructor(
     message: string,
     public statusCode?: number,
     public responseBody?: string,
-    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string } = {}
+    meta: { requestId?: string; retryAfter?: number; errorCode?: string; remediation?: string; service?: string; warnings?: string[] } = {}
   ) {
     super(message);
     this.name = "EschatonError";
     this.requestId = meta.requestId || "";
     this.retryAfter = meta.retryAfter;
     this.errorCode = meta.errorCode;
-    this.remediation = meta.remediation || (statusCode === 401 || statusCode === 403
-      ? "Check ESCHATON_API_KEY or NEPHIS_API_KEY."
-      : statusCode === 402
-        ? "Credits exhausted. Inspect balance via /v1/account/usage."
-        : statusCode === 429
-          ? "Rate limit exceeded. Wait for Retry-After."
-          : "Verify request parameters and check gateway health.");
+    this.service = meta.service || "eschaton";
+    this.warnings = meta.warnings ? [...meta.warnings] : [];
+    this.remediation = meta.remediation || (statusCode === 400
+      ? "Validation error. Verify language_id, suite parameters, and execution payload."
+      : statusCode === 401
+        ? "Invalid or missing API key. Check ESCHATON_API_KEY or NEPHIS_API_KEY."
+        : statusCode === 403
+          ? "Forbidden. Verify tenant permissions or grant scope (grading requires 'fork_grade', not 'fork_read')."
+          : statusCode === 402
+            ? "Credits exhausted or tier upgrade required. Inspect balance via /v1/account/usage."
+            : statusCode === 404
+              ? "Endpoint or grading target not found. Verify IDs and path."
+              : statusCode === 429
+                ? "Rate limit exceeded. Wait for Retry-After."
+                : statusCode !== undefined && statusCode >= 500
+                  ? "Eschaton backend error. Capture requestId and inspect gateway health."
+                  : "Verify request parameters and check gateway health.");
   }
+
+  get status_code(): number | undefined { return this.statusCode; }
+  get error_code(): string { return this.errorCode || ""; }
+  get request_id(): string { return this.requestId; }
 }
 
 export class EschatonClient {
   public baseUrl: string;
   public apiKey: string;
   public timeoutMs: number;
+  public defaultRequestId?: string;
+  public debugHook?: DebugHook;
+  public lastRequestId: string = "";
+  public lastWarnings: string[] = [];
 
   constructor(options: EschatonClientOptions = {}) {
     const envUrl = typeof process !== "undefined" && process.env
@@ -95,11 +128,18 @@ export class EschatonClient {
     this.baseUrl = (options.baseUrl || envUrl || "https://nephis.theeducode.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey || envKey || "";
     this.timeoutMs = options.timeoutMs || 120000;
+    this.defaultRequestId = options.requestId;
+    this.debugHook = options.debugHook;
   }
 
   private async request<T = any>(method: string, path: string, body?: any, extraHeaders: Record<string, string> = {}): Promise<T> {
     if (!this.apiKey) {
-      throw new EschatonError("Set ESCHATON_API_KEY or pass apiKey when creating EschatonClient.");
+      throw new EschatonError(
+        "Set ESCHATON_API_KEY or pass apiKey when creating EschatonClient.",
+        401,
+        undefined,
+        { errorCode: "MISSING_API_KEY", service: "eschaton" }
+      );
     }
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -113,14 +153,30 @@ export class EschatonClient {
       headers["X-API-Key"] = this.apiKey;
     }
     if (method.toUpperCase() === "POST" && !extraHeaders["Idempotency-Key"] && !extraHeaders["idempotency-key"]) {
-      extraHeaders = { ...extraHeaders, "Idempotency-Key": crypto.randomUUID() };
+      extraHeaders = { ...extraHeaders, "Idempotency-Key": randomUUID() };
     }
     Object.assign(headers, extraHeaders);
+    const sentReqId =
+      getHeaderCI(headers, "X-Request-ID") ||
+      this.defaultRequestId ||
+      generateRequestId("eschaton");
+    headers["X-Request-ID"] = sentReqId;
+    this.lastRequestId = sentReqId;
+    this.lastWarnings = [];
 
     let lastError: any = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const started = Date.now();
+      emitDebugEvent(this.debugHook, {
+        phase: "request",
+        service: "eschaton",
+        method: method.toUpperCase(),
+        url,
+        requestId: sentReqId,
+        attempt: attempt + 1,
+      });
 
       try {
         const res = await fetch(url, {
@@ -129,6 +185,7 @@ export class EschatonClient {
           body: body ? JSON.stringify(body) : undefined,
           signal: controller.signal,
         });
+        const durationMs = Date.now() - started;
 
         if (!res.ok) {
           // Fallback from /v1/execute to /execute if 404/405
@@ -137,29 +194,51 @@ export class EschatonClient {
             return this.request<T>(method, "/execute", body, extraHeaders);
           }
           const errText = await res.text();
-          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
-          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
-          const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : undefined;
-          let errorCode: string | undefined;
-          try {
-            const parsedErr = JSON.parse(errText);
-            errorCode = parsedErr?.error_code || parsedErr?.code;
-          } catch {}
+          const meta = parseErrorMeta(res.headers, errText, sentReqId, "eschaton");
+          this.lastRequestId = meta.requestId;
+          this.lastWarnings = meta.warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "error",
+            service: "eschaton",
+            method: method.toUpperCase(),
+            url,
+            requestId: meta.requestId,
+            statusCode: res.status,
+            durationMs,
+            errorCode: meta.errorCode,
+            warnings: meta.warnings,
+          });
           if ([502, 503, 504].includes(res.status) && attempt < 2) {
             clearTimeout(timeout);
             await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
             continue;
           }
-          const tracePart = reqId ? `, request_id=${reqId}` : "";
+          const tracePart = meta.requestId ? `, request_id=${meta.requestId}` : "";
           throw new EschatonError(
             `Eschaton API error [HTTP ${res.status}${tracePart}]: ${errText}`,
             res.status,
             errText,
-            { requestId: reqId, retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined, errorCode }
+            meta
           );
         }
 
-        return await res.json();
+        const respReqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || sentReqId;
+        this.lastRequestId = respReqId;
+        const parsed = await res.json();
+        const warnings = extractResponseWarnings(res.headers, parsed);
+        this.lastWarnings = warnings;
+        attachResponseWarnings(parsed, warnings);
+        emitDebugEvent(this.debugHook, {
+          phase: "response",
+          service: "eschaton",
+          method: method.toUpperCase(),
+          url,
+          requestId: respReqId,
+          statusCode: res.status,
+          durationMs,
+          warnings,
+        });
+        return parsed;
       } catch (err: any) {
         lastError = err;
         if (err instanceof EschatonError) {
@@ -169,7 +248,24 @@ export class EschatonClient {
           await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
           continue;
         }
-        throw err;
+        const durationMs = Date.now() - started;
+        const errCode = err?.name === "AbortError" ? "REQUEST_TIMEOUT" : "CONNECTION_ERROR";
+        emitDebugEvent(this.debugHook, {
+          phase: "error",
+          service: "eschaton",
+          method: method.toUpperCase(),
+          url,
+          requestId: sentReqId,
+          statusCode: 0,
+          durationMs,
+          errorCode: errCode,
+        });
+        throw new EschatonError(
+          `Eschaton request failed: ${err?.message || String(err)}`,
+          0,
+          undefined,
+          { requestId: sentReqId, errorCode: errCode, service: "eschaton" }
+        );
       } finally {
         clearTimeout(timeout);
       }
@@ -178,7 +274,7 @@ export class EschatonClient {
   }
 
   /**
-   * Run a single code execution synchronously in .
+   * Run a single code execution synchronously.
    */
   async execute(params: {
     sourceCode?: string;
@@ -210,7 +306,7 @@ export class EschatonClient {
 
   /**
    * Dispatch against any of Eschaton's assessment suites:
-   * Apex (hard-isolated multi-core, default), Void ( in-memory microkernel),
+   * Apex (multi-core, default), Void (in-memory microkernel suite),
    */
   async executeSuite(params: ExecuteSuiteOptions & { source_code?: string; language_id?: number; test_cases?: TestCaseSpec[] }): Promise<ExecuteSuiteResult> {
     const resolvedCode = params.sourceCode || params.source_code || "";
@@ -237,7 +333,7 @@ export class EschatonClient {
   }
 
   /**
-   * High-throughput parallel testcase matrix execution.
+   * Parallel testcase matrix execution.
    */
   async batchExecute(params: BatchExecuteOptions & { source_code?: string; language_id?: number; test_cases?: any[] }): Promise<BatchExecuteResult> {
     const resolvedCode = params.sourceCode || params.source_code || "";
@@ -380,7 +476,7 @@ for row in conn.execute(query):
   }
 
   /**
-   * Execute in-memory AST syntax safety verification.
+   * Request a preflight verdict via POST /v1/execute/preflight.
    */
   async preflightCheck(sourceCode: string, languageId: number = 71, suite?: string): Promise<any> {
     const payload: Record<string, any> = { source_code: sourceCode, language_id: languageId };
@@ -392,7 +488,7 @@ for row in conn.execute(query):
 
   /**
    * Execute with the Eschaton/Thanaton/Mnemon routing contract:
-   * safe source stays in-process, OS-level source goes to a Thanaton microVM,
+   * safe source stays in-process, OS-level source is routed to Thanaton,
    * and DBMS work with dbBackend="mnemon" goes to a real Mnemon database.
    */
   async executeRouted(params: RoutedExecutionOptions): Promise<RoutedExecutionResult> {

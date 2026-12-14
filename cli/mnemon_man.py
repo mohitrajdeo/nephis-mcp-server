@@ -33,7 +33,7 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
 
 {colorize("DESCRIPTION", BOLD)}
     {colorize("Mnemon", BOLD)} provides dedicated PostgreSQL 16 sovereign cluster instances,
-    instant 31ms zero-copy database branching via Linux XFS FICLONE block reflinks,
+    zero-copy database branching via Linux XFS FICLONE block reflinks (branch-creation latency: Not measured (measured per request on your workload); no fixed figure published; one selected engine per project: postgres, mysql, mongodb, redis, sqlite, qdrant),
     Point-in-Time Recovery (PITR) WAL rewinds, pgvector HNSW-PQ vector quantization,
     Mnemon Real-time Change Data Capture (CDC) streaming, 3-way schema reconciliation,
     and automated database migration from Neon/Supabase.
@@ -41,15 +41,15 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
 {colorize("CORE WORKFLOW FOR AI AGENTS", BOLD)}
     1. List Databases:           {colorize("mnemon list", GREEN)}
     2. Fork Zero-Copy Branch:     {colorize("mnemon branch <db> feat-pr-42 --parent main", GREEN)}
-    3. Run SQL against Branch:   {colorize("mnemon sql <db> \"SELECT count(*) FROM users;\" --branch feat-pr-42", GREEN)}
-    4. Check Schema Diff:        {colorize("mnemon diff <db> --branch feat-pr-42", GREEN)}
+    3. Run SQL against Branch:   {colorize('mnemon sql <db> "SELECT count(*) FROM users;" --branch feat-pr-42', GREEN)}
+    4. Check Schema Diff (501/not implemented): {colorize("mnemon diff <db> --branch feat-pr-42", GREEN)}
     5. Reconcile 3-Way Schema:   {colorize("mnemon reconcile <db> feat-pr-42 --target main", GREEN)}
     6. Promote Branch to Root:   {colorize("mnemon promote <db> feat-pr-42", GREEN)}
     7. Quantize Vectors:         {colorize("mnemon quantize set <db> --table docs --dimensions 1536", GREEN)}
 
 {colorize("ALL AVAILABLE COMMANDS", BOLD)}
-    {colorize("branch", GREEN)}       Create instant 31ms CoW reflink branch (supports --mask-pii)
-    {colorize("merge", GREEN)}        Fast-forward merge schema migrations from a branch back to parent in <200ms
+    {colorize("branch", GREEN)}       Create a database branch (--isolation-mode logical|process; branch-creation latency: Not measured, no fixed figure published)
+    {colorize("merge", GREEN)}        Fast-forward merge schema migrations from a branch back to parent (merge latency: Not measured)
     {colorize("quantize", GREEN)}     pgvector + HNSW-PQ vector quantization & disk-spill memory indexing
     {colorize("import", GREEN)}       Zero-downtime database importer from Neon / Supabase with live cutover
     {colorize("reconcile", GREEN)}    3-way schema reconciliation and migration conflict resolution
@@ -59,7 +59,7 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     {colorize("scale", GREEN)}        Configure Aurora Serverless v2 ACU capacity scaling & stasis
     {colorize("pooler", GREEN)}       Inspect or dynamically tune PgBouncer connection pooler
     {colorize("cdc", GREEN)}          Mnemon Real-time Change Data Capture (CDC) streaming and inspection
-    {colorize("diff", GREEN)}         Show structural schema DDL diff between branch and parent
+    {colorize("diff", GREEN)}         Show structural schema DDL diff between branch and parent (501/not implemented)
     {colorize("reset", GREEN)}        One-click branch rollback / reset to parent state
     {colorize("search", GREEN)}       ParadeDB BM25 / tsvector hybrid full-text search
     {colorize("ext", GREEN)}          Manage extensions (pgvector, ParadeDB, PostGIS)
@@ -70,12 +70,12 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     {colorize("promote", GREEN)}      Promote preview branch to primary production root zero-downtime
     {colorize("metrics", GREEN)}      Provider metrics with value, unit, timestamp and source
     {colorize("freeze", GREEN)}       Freeze database into 0.0% CPU scale-to-zero stasis
-    {colorize("resume", GREEN)}       Wake database cluster from stasis in <200µs
+    {colorize("resume", GREEN)}       Wake database cluster from stasis (wakeup latency: Not measured, no fixed figure published)
     {colorize("man", GREEN)}          Display Linux-style manual pages for any command
 
 {colorize("CREDIT ECONOMICS RATE CARD", BOLD)}
     • 1 Credit = $0.00020 USD ($1.00 USD = 5,000 Credits)
-    • Branch Creation (CoW):   5.0 Credits ($0.0010 one-time)
+    • Branch Creation (CoW):   1.0 Credit ($0.00020 per mutating branch POST; live rate card authoritative)
     • Active Branch Storage:   1.0 Credit / 100MB / hour ($0.00020)
     • Stasis Branch Storage:   0.1 Credits / 100MB / hour (90% discount)
     • Cached Read Queries:     0.1 Credits / 10,000 queries ($0.00002)
@@ -87,6 +87,21 @@ GENERAL_MAN = f"""{colorize("MNEMON(1)", BOLD)}                       {colorize(
     {colorize("NEPHIS_API_KEY", YELLOW)}     Primary API authentication key
     {colorize("MNEMON_API_URL", YELLOW)}     Custom database control-plane gateway URL
 
+{colorize("EXIT CODES", BOLD)}
+    0   Command succeeded.
+    1   Provider HTTP error or transport failure (raw status and body printed verbatim).
+    2   CLI usage or validation error (e.g. invalid --isolation-mode).
+
+{colorize("ERROR RESPONSES", BOLD)}
+    400  Validation error (invalid branch name, unsupported engine, or invalid isolation_mode).
+    401  Missing or invalid NEPHIS_API_KEY / MNEMON_API_KEY.
+    402  UPGRADE_REQUIRED: isolation_mode="process" on free tier (control plane) or low credits.
+    403  Forbidden: isolation_mode="process" blocked for free/guest tier at gateway, or unauthorized tenant.
+    404  Project or branch not found.
+    409  Branch already exists or cannot be deleted while child branches depend on it.
+    429  Rate limit exceeded; back off and retry.
+    500/502  Control-plane or mnemon-daemon error; retry or inspect /v1/status.
+
 {colorize("MORE INFORMATION", BOLD)}
     Run {colorize("mnemon man <command>", GREEN)} for detailed argument documentation,
     schemas, and real copy-pasteable examples for any subcommand.
@@ -96,18 +111,26 @@ COMMAND_MANS = {
     "branch": f"""{colorize("MNEMON-BRANCH(1)", BOLD)}              {colorize("User Manual", DIM)}             {colorize("MNEMON-BRANCH(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    mnemon-branch - Create instant zero-copy database branch via XFS FICLONE reflinks
+    mnemon-branch - Create an isolated database branch
 
 {colorize("SYNOPSIS", BOLD)}
-    {colorize("mnemon branch", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("NEW_BRANCH", YELLOW)} [{colorize("--parent", CYAN)} {colorize("PARENT", YELLOW)}] [{colorize("--lsn", CYAN)} {colorize("LSN", YELLOW)}] [{colorize("--mask-pii", CYAN)}] [{colorize("--json", CYAN)}]
+    {colorize("mnemon branch", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("NEW_BRANCH", YELLOW)} [{colorize("--parent", CYAN)} {colorize("PARENT", YELLOW)}] [{colorize("--lsn", CYAN)} {colorize("LSN", YELLOW)}]
+                       [{colorize("--engine", CYAN)} {colorize("ENGINE", YELLOW)}] [{colorize("--isolation-mode", CYAN)} {colorize("{logical,process}", YELLOW)}] [{colorize("--json", CYAN)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Creates a new isolated branch of a PostgreSQL 16 database cluster in under
-    31 milliseconds. Leverages Linux kernel filesystem block reflinks (ioctl FICLONE).
-    Zero physical disk space is initially allocated; reads hit the shared parent extents,
-    and writes append copy-on-write delta extents.
-    When --mask-pii is specified, sensitive personal data (emails, names, phones) is
-    automatically pseudonymized with deterministic hashes on the child branch extents.
+    Creates a new isolated branch of a database cluster.
+    Branch-creation latency: Not measured (measured per request on your workload); no fixed figure published.
+
+    Two isolation modes are supported by the current control plane:
+    - logical (default): the branch shares the parent PostgreSQL instance and
+      receives its own ROLE + SCHEMA + search_path. Required for the free tier
+      and for student copy-deployments / labs; near-zero extra RAM.
+    - process: physical copy-on-write clone of PGDATA (Linux FICLONE reflinks)
+      with a dedicated database process, port and cgroup. Paid tiers only;
+      the free tier is rejected (HTTP 403 at nephis-gateway / HTTP 402 UPGRADE_REQUIRED
+      at mnemon-control-plane). X-User-Tier and isolation_mode propagate from
+      nephis-gateway -> mnemon-control-plane -> mnemon-daemon and are recorded in
+      mnemon_branches.isolation_mode.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("TENANT_ID", BOLD)}
@@ -122,25 +145,35 @@ COMMAND_MANS = {
     {colorize("--lsn LSN", BOLD)}
         Target Log Sequence Number (LSN) for historical point-in-time branch forks. Default: 0.
 
-    {colorize("--mask-pii", BOLD)}
-        Automatically detect and mask sensitive PII (emails, names, phones) in child branch.
+    {colorize("--engine ENGINE", BOLD)}
+        Database engine: postgres (default), mysql, mariadb, mongodb, redis, sqlite, qdrant.
+
+    {colorize("--isolation-mode {logical,process}", BOLD)}
+        Branch isolation: logical (default; all tiers) or process (paid tiers).
+        Forwarded as isolation_mode in the branch POST payload.
 
     {colorize("--json", BOLD)}
-        Outputs raw JSON containing connection string, branch ID, and creation latency.
+        Outputs raw JSON for the provider response.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
-    {colorize("# Example 1: Fork a staging branch from main in 31ms", DIM)}
+    {colorize("# Example 1: Fork a staging branch from main (logical, the default)", DIM)}
     mnemon branch prod-db staging --parent main
 
-    {colorize("# Example 2: Fork a sanitized branch with PII masking for safe LLM evaluation", DIM)}
-    mnemon branch prod-db safe-eval --parent main --mask-pii
+    {colorize("# Example 2: Request physical process isolation on a paid tier", DIM)}
+    mnemon branch prod-db perf-eval --parent main --isolation-mode process
 
     {colorize("# Example 3: Fork from historical LSN to isolate a corrupt transaction", DIM)}
     mnemon branch prod-db audit-recovery --parent main --lsn 0/16B38D8 --json
 
+{colorize("HTTP CONTRACT", BOLD)}
+    POST /v1/tenants/branch (or POST /v1/projects/{{id}}/branches)
+    Headers: Authorization: Bearer <key>, X-API-Key: <key>, Idempotency-Key: <uuid>
+    Body: {{"tenant_id": "<db>", "parent_branch": "main", "new_branch": "<name>", "isolation_mode": "logical"}}
+    Response (201): {{"branch_id": "br_...", "isolation_mode": "logical", "endpoint_url": "..."}}
+
 {colorize("CREDIT COST", BOLD)}
-    • 2.0 Credits ($0.0004 USD) standard zero-copy branch.
-    • 3.0 Credits ($0.0006 USD) with automated PII masking.
+    • 1.0 Credit ($0.00020 USD) standard branch creation.
+    • 2.0 Credits ($0.00040 USD) branch promotion.
 """,
 
     "quantize": f"""{colorize("MNEMON-QUANTIZE(1)", BOLD)}            {colorize("User Manual", DIM)}            {colorize("MNEMON-QUANTIZE(1)", BOLD)}
@@ -201,7 +234,7 @@ COMMAND_MANS = {
     Migrates external PostgreSQL databases (Neon, Supabase, AWS RDS, self-hosted)
     into Mnemon sovereign clusters with zero downtime. Initial table heaps are synchronized
     via logical dump, and live ongoing transactions are streamed via CDC logical replication.
-    Once replication lag hits <10ms, issuing cutover promotes Mnemon to primary.
+    Once replication lag is acceptable to the operator (lag measured per request; no fixed latency figure published), issuing cutover promotes Mnemon to primary.
 
 {colorize("ARGUMENTS & OPTIONS", BOLD)}
     {colorize("--source POSTGRES_URI", BOLD)}
@@ -315,8 +348,9 @@ COMMAND_MANS = {
     {colorize("mnemon pooler", GREEN)} {colorize("TENANT_ID", YELLOW)} [{colorize("--mode", CYAN)} {colorize("{transaction,session}", YELLOW)}] [{colorize("--max-size", CYAN)} {colorize("N", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Configures PgBouncer connection multiplexing. Transaction mode enables thousands
-    of serverless microVMs and AI agents to share pool connections without backend exhaustion.
+    Configures PgBouncer connection multiplexing. Transaction mode enables
+    serverless workloads/clients and AI agents to share pool connections without backend exhaustion.
+    Note: POST pooler update returns 501 (operator reload); inspection (GET) remains available.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon pooler prod-db --mode transaction --max-size 100
@@ -333,6 +367,7 @@ COMMAND_MANS = {
 {colorize("DESCRIPTION", BOLD)}
     Generates exact SQL DDL migration statements (CREATE TABLE, ALTER COLUMN, DROP INDEX)
     representing the structural delta between the target branch and parent.
+    Note: this endpoint returns 501/not implemented per API_REFERENCE.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon diff prod-db --branch staging --parent main
@@ -347,8 +382,10 @@ COMMAND_MANS = {
     {colorize("mnemon reset", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("BRANCH", YELLOW)}
 
 {colorize("DESCRIPTION", BOLD)}
-    Instantly wipes all unmerged modifications on the specified branch and resets
-    its storage pointers to match the current HEAD of its parent in under 35ms.
+    Wipes all unmerged modifications on the specified branch and resets
+    its storage pointers to match the current HEAD of its parent.
+    Reset latency: Not measured (measured per request on your workload); no fixed figure published.
+    Warning: destructive — unmerged modifications on the branch are discarded. Billable: credit-metered per request.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon reset prod-db test-branch
@@ -363,7 +400,8 @@ COMMAND_MANS = {
     {colorize("mnemon search", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("TABLE", YELLOW)} {colorize("QUERY", YELLOW)} [{colorize("--columns", CYAN)} {colorize("COLS", YELLOW)}]
 
 {colorize("DESCRIPTION", BOLD)}
-    Executes BM25 full-text rank search on table text columns with sub-10ms latency.
+    Executes BM25 full-text rank search on table text columns.
+    Search latency: Not measured (measured per request on your workload); no fixed figure published. Billable: credit-metered per request.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon search prod-db articles "vector database" --columns id,title,snippet
@@ -395,8 +433,9 @@ COMMAND_MANS = {
 
 {colorize("DESCRIPTION", BOLD)}
     Calculates structural schema DDL diffs between child branch and parent trunk,
-    verifying non-divergence, and applies fast-forward schema merge in <200ms
+    verifying non-divergence, and applies fast-forward schema merge
     without requiring manual dump/restore or database locking.
+    Merge latency: Not measured; no fixed figure published. Billable: see CREDIT COST below; destructive to parent schema when applied.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon merge prod-db feat-add-users --parent main
@@ -408,15 +447,15 @@ COMMAND_MANS = {
     "sql": f"""{colorize("MNEMON-SQL(1)", BOLD)}                 {colorize("User Manual", DIM)}                {colorize("MNEMON-SQL(1)", BOLD)}
 
 {colorize("NAME", BOLD)}
-    mnemon-sql - Execute raw SQL query against database cluster or branch (supports inline time-travel)
+    mnemon-sql - Execute raw SQL query against database cluster or branch
 
 {colorize("SYNOPSIS", BOLD)}
     {colorize("mnemon sql", GREEN)} {colorize("TENANT_ID", YELLOW)} {colorize("QUERY", YELLOW)} [{colorize("--branch", CYAN)} {colorize("BRANCH", YELLOW)}] [{colorize("--as-of-lsn", CYAN)} {colorize("LSN", YELLOW)}] [{colorize("--json", CYAN)}]
 
 {colorize("DESCRIPTION", BOLD)}
     Executes an arbitrary SQL query (SELECT, INSERT, UPDATE, DDL) against the
-    specified database cluster. Supports inline point-in-time time-travel queries
-    using --as-of-lsn without requiring a separate branch allocation.
+    specified database cluster. Billable: see CREDIT COST below.
+    Warning: --as-of-lsn inline time-travel is not implemented (501) on this endpoint; restore a PITR branch first (see mnemon pitr).
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon sql prod-db "SELECT count(*), status FROM orders GROUP BY status;"
@@ -486,6 +525,7 @@ COMMAND_MANS = {
 {colorize("DESCRIPTION", BOLD)}
     Atomically swaps the LSN write stream and promotes a verified staging branch
     to become the primary production cluster without downtime or dropped client connections.
+    Warning: destructive — supersedes the previous primary branch. Billable: credit-metered per request.
 
 {colorize("EXAMPLES FOR AI AGENTS", BOLD)}
     mnemon promote prod-db staging --target main

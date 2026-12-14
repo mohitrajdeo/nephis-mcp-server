@@ -2,6 +2,8 @@
 
 from .client import EschatonClient, EschatonError
 
-__all__ = ["EschatonClient", "EschatonError", "__version__"]
+NephisExecuteClient = EschatonClient
+
+__all__ = ["EschatonClient", "NephisExecuteClient", "EschatonError", "__version__"]
 
 __version__ = "1.1.1"

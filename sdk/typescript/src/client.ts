@@ -8,6 +8,16 @@
 import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  attachResponseWarnings,
+  emitDebugEvent,
+  extractResponseWarnings,
+  generateRequestId,
+  getHeaderCI,
+  parseErrorMeta,
+  type DebugHook,
+} from "./obs.js";
 import { Sandbox } from "./sandbox.js";
 import { MnemonClient } from "./mnemon.js";
 import { EschatonClient } from "./eschaton.js";
@@ -41,6 +51,58 @@ import type {
 
 declare const process: any;
 
+const ISOLATION_MODES = ["logical", "process"];
+const LAB_GRANTS = ["fork_read", "fork_grade"];
+const DATABASE_ENGINES = ["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant"];
+
+/** execution_mode is "sandbox" only; fail locally instead of sending an unsupported value. */
+function assertExecutionMode(value: unknown): void {
+  if (value !== undefined && value !== "sandbox") {
+    throw new ThanatonError(`execution_mode must be "sandbox"; got ${JSON.stringify(value)}.`);
+  }
+}
+
+function assertIsolationMode(value: unknown): void {
+  if (value !== undefined && !ISOLATION_MODES.includes(value as string)) {
+    throw new ThanatonError(`invalid isolation_mode; must be "logical" or "process"`);
+  }
+}
+
+function assertLabGrants(value: unknown): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some((g) => !LAB_GRANTS.includes(g as string))) {
+    throw new ThanatonError(`grants must be a subset of ["fork_read", "fork_grade"]; got ${JSON.stringify(value)}.`);
+  }
+}
+
+function assertDatabases(value: unknown): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some((d) => !DATABASE_ENGINES.includes(String(d).toLowerCase()))) {
+    throw new ThanatonError(`databases must be a subset of ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]; got ${JSON.stringify(value)}.`);
+  }
+}
+
+function buildBranchPayload(options: import("./types.js").CreateBranchOptions = {}): Record<string, any> {
+  assertIsolationMode(options.isolationMode ?? (options as any).isolation_mode);
+  assertExecutionMode(options.executionMode ?? (options as any).execution_mode);
+  assertLabGrants(options.grants);
+  assertDatabases(options.databases);
+  const payload: Record<string, any> = {};
+  const name = options.name ?? options.branch;
+  if (name !== undefined) payload.name = name;
+  const parent = options.parentBranch ?? (options as any).parent_branch;
+  if (parent !== undefined) payload.parent_branch = parent;
+  const isolationMode = options.isolationMode ?? (options as any).isolation_mode;
+  if (isolationMode !== undefined) payload.isolation_mode = isolationMode;
+  const executionMode = options.executionMode ?? (options as any).execution_mode;
+  if (executionMode !== undefined) payload.execution_mode = executionMode;
+  if (options.databases !== undefined) payload.databases = options.databases;
+  if (options.grants !== undefined) payload.grants = options.grants;
+  if ((options as any).targetLsn !== undefined) payload.target_lsn = (options as any).targetLsn;
+  if ((options as any).target_lsn !== undefined) payload.target_lsn = (options as any).target_lsn;
+  return payload;
+}
+
 /**
  * Manages the allocation, inspection, and destruction of Thanaton Sandboxes.
  */
@@ -52,15 +114,24 @@ export class SandboxManager {
   }
 
   async create(options: CreateSandboxOptions = {}): Promise<Sandbox> {
+    const execMode = options.executionMode ?? (options as any).execution_mode;
+    const isoMode = options.isolationMode ?? (options as any).isolation_mode;
+    assertExecutionMode(execMode);
+    assertIsolationMode(isoMode);
+    assertDatabases(options.databases);
     const payload: Record<string, any> = {
-      runtime: options.runtime ?? "microvm",
+      runtime: options.runtime ?? "silicon",
+      execution_mode: execMode ?? "sandbox",
       with_db: options.withDb ?? false,
       memory_mb: options.memoryMb ?? 256,
       cpu_quota_pct: options.cpuQuotaPct ?? 100,
       tenant_id: options.tenantId ?? this.client.getTenantContext() ?? "default",
     };
-    if (options.executionMode) {
-      payload.execution_mode = options.executionMode;
+    if (isoMode) {
+      payload.isolation_mode = isoMode;
+    }
+    if (options.databases) {
+      payload.databases = options.databases;
     }
 
     const data = await this.client.request<SandboxMetadata>("POST", "/v1/sandboxes", payload);
@@ -68,7 +139,7 @@ export class SandboxManager {
   }
 
   async get(id: string): Promise<Sandbox> {
-    const data = await this.client.request<SandboxMetadata>("GET", `/v1/sandboxes/${id}`);
+    const data = await this.client.request<SandboxMetadata>("GET", `/v1/sandboxes/${encodeURIComponent(id)}`);
     return new Sandbox(this.client, data);
   }
 
@@ -81,7 +152,7 @@ export class SandboxManager {
   }
 
   async destroy(id: string): Promise<void> {
-    await this.client.request("DELETE", `/v1/sandboxes/${id}`);
+    await this.client.request("DELETE", `/v1/sandboxes/${encodeURIComponent(id)}`);
   }
 }
 
@@ -260,6 +331,11 @@ export class ThanatonClient {
   public eschaton: EschatonClient;
   public execute: EschatonClient;
   public agentEnv: AgentEnvManager;
+  public defaultRequestId?: string;
+  public debugHook?: DebugHook;
+  public service: string;
+  public lastRequestId: string = "";
+  public lastWarnings: string[] = [];
 
   constructor(options: ClientOptions & { tenantId?: string } = {}) {
     this.baseUrl = (options.baseUrl || (typeof process !== "undefined" ? (process.env?.NEPHIS_BASE_URL || process.env?.NEPHIS_API_URL || process.env?.CIEL_BASE_URL || process.env?.THANATON_API_URL) : "") || "https://nephis.theeducode.com").replace(/\/$/, "");
@@ -291,6 +367,9 @@ export class ThanatonClient {
       } catch {}
     }
     this.timeoutMs = options.timeoutMs || 120000;
+    this.defaultRequestId = options.requestId;
+    this.debugHook = options.debugHook;
+    this.service = options.service || "thanaton";
 
     this.sandboxes = new SandboxManager(this);
     this.cdc = new CDCManager(this);
@@ -306,9 +385,20 @@ export class ThanatonClient {
     const mnemonUrl = typeof process !== "undefined" && process.env?.MNEMON_API_URL
       ? process.env.MNEMON_API_URL
       : `${this.baseUrl}/v1/db`;
-    this.mnemon = new MnemonClient({ apiUrl: mnemonUrl, apiKey: this.apiKey });
+    this.mnemon = new MnemonClient({
+      apiUrl: mnemonUrl,
+      apiKey: this.apiKey,
+      requestId: this.defaultRequestId,
+      debugHook: this.debugHook,
+    });
     this.db = this.mnemon;
-    this.eschaton = new EschatonClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, timeoutMs: this.timeoutMs });
+    this.eschaton = new EschatonClient({
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      timeoutMs: this.timeoutMs,
+      requestId: this.defaultRequestId,
+      debugHook: this.debugHook,
+    });
     this.execute = this.eschaton;
     this.agentEnv = new AgentEnvManager(this);
   }
@@ -367,17 +457,34 @@ export class ThanatonClient {
       headers["X-API-Key"] = this.apiKey;
     }
     if (method.toUpperCase() === "POST" && !headers["Idempotency-Key"] && !headers["idempotency-key"]) {
-      headers["Idempotency-Key"] = crypto.randomUUID();
+      headers["Idempotency-Key"] = randomUUID();
     }
     if (this.tenantId && !headers["X-Tenant-ID"]) {
       headers["X-Tenant-ID"] = this.tenantId;
     }
     delete headers["X-User-Tier"];
 
+    const sentReqId =
+      getHeaderCI(headers, "X-Request-ID") ||
+      this.defaultRequestId ||
+      generateRequestId(this.service);
+    headers["X-Request-ID"] = sentReqId;
+    this.lastRequestId = sentReqId;
+    this.lastWarnings = [];
+
     let lastErr: any;
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const started = Date.now();
+      emitDebugEvent(this.debugHook, {
+        phase: "request",
+        service: this.service,
+        method: method.toUpperCase(),
+        url,
+        requestId: sentReqId,
+        attempt: attempt + 1,
+      });
 
       try {
         const res = await fetch(url, {
@@ -387,22 +494,24 @@ export class ThanatonClient {
           signal: controller.signal,
         });
         clearTimeout(timeout);
+        const durationMs = Date.now() - started;
 
         if (!res.ok) {
           const errText = await res.text();
-          const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
-          const retryAfterRaw = res.headers.get("retry-after") || res.headers.get("Retry-After");
-          const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : undefined;
-          let errorCode: string | undefined;
-          try {
-            const parsedErr = JSON.parse(errText);
-            errorCode = parsedErr?.error_code || parsedErr?.code;
-          } catch {}
-          const meta = {
-            requestId: reqId,
-            errorCode,
-            retryAfter: retryAfterNum && Number.isFinite(retryAfterNum) ? retryAfterNum : undefined,
-          };
+          const meta = parseErrorMeta(res.headers, errText, sentReqId, this.service);
+          this.lastRequestId = meta.requestId;
+          this.lastWarnings = meta.warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "error",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: meta.requestId,
+            statusCode: res.status,
+            durationMs,
+            errorCode: meta.errorCode,
+            warnings: meta.warnings,
+          });
           if (res.status === 401 || res.status === 403) {
             throw new AuthenticationError(res.status, errText, meta);
           } else if (res.status === 402) {
@@ -413,29 +522,63 @@ export class ThanatonClient {
           } else if (res.status === 503) {
             throw new ServiceUnavailableError(errText, meta);
           } else if (res.status === 400 && (errText.toLowerCase().includes("fuel") || errText.toLowerCase().includes("budget"))) {
-            throw new EschatonFuelExhaustedError(errText);
+            throw new EschatonFuelExhaustedError(errText, meta);
           }
           throw new ThanatonAPIError(res.status, errText, meta);
         }
 
-        const journalPending = res.headers.get("x-journal-pending") || res.headers.get("X-Journal-Pending") || "";
-        const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+        const reqId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || sentReqId;
+        this.lastRequestId = reqId;
         const text = await res.text();
         if (!text || !text.trim()) {
-          return {} as T;
+          const warnings = extractResponseWarnings(res.headers);
+          this.lastWarnings = warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: reqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
+          return (warnings.length ? { _warnings: warnings } : {}) as T;
         }
         try {
           const parsed = JSON.parse(text);
+          const warnings = extractResponseWarnings(res.headers, parsed);
+          this.lastWarnings = warnings;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            if (journalPending === "1") {
-              parsed._warnings = [...(parsed._warnings || []), "Event journal write pending; command provenance is spooled and not yet persisted."];
-            }
+            attachResponseWarnings(parsed, warnings);
             if (reqId && !parsed.request_id && !parsed._request_id) {
               Object.defineProperty(parsed, "_request_id", { value: reqId, enumerable: false, configurable: true });
             }
           }
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: reqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
           return parsed as T;
         } catch {
+          const warnings = extractResponseWarnings(res.headers);
+          this.lastWarnings = warnings;
+          emitDebugEvent(this.debugHook, {
+            phase: "response",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: reqId,
+            statusCode: res.status,
+            durationMs,
+            warnings,
+          });
           return text as unknown as T;
         }
       } catch (err: any) {
@@ -449,14 +592,35 @@ export class ThanatonClient {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
+        const durationMs = Date.now() - started;
         if (err.name === "AbortError") {
-          throw new ThanatonTimeoutError(this.timeoutMs, `${method} ${path}`);
+          emitDebugEvent(this.debugHook, {
+            phase: "error",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: sentReqId,
+            statusCode: 0,
+            durationMs,
+            errorCode: "REQUEST_TIMEOUT",
+          });
+          throw new ThanatonTimeoutError(this.timeoutMs, `${method} ${path}`, { requestId: sentReqId, service: this.service });
         }
         if (err instanceof ThanatonError) {
           throw err;
         }
         if (err.code === "ECONNREFUSED" || err.message?.includes("fetch failed") || err.message?.includes("connect")) {
-          throw new ThanatonConnectionError(url, err.message || "Connection refused");
+          emitDebugEvent(this.debugHook, {
+            phase: "error",
+            service: this.service,
+            method: method.toUpperCase(),
+            url,
+            requestId: sentReqId,
+            statusCode: 0,
+            durationMs,
+            errorCode: "CONNECTION_ERROR",
+          });
+          throw new ThanatonConnectionError(url, err.message || "Connection refused", { requestId: sentReqId, service: this.service });
         }
         throw err;
       }
@@ -470,11 +634,13 @@ export class ThanatonClient {
   }
 
   async createProject(options: import("./types.js").CreateProjectOptions): Promise<import("./types.js").ProjectMetadata> {
+    const execMode = options.executionMode ?? (options as any).execution_mode;
+    assertExecutionMode(execMode);
     return this.request<import("./types.js").ProjectMetadata>("POST", "/api/v1/projects", {
       name: options.name,
       slug: options.slug || "",
       runtime: options.runtime || "nodejs",
-      execution_mode: options.executionMode || "sandbox",
+      execution_mode: execMode || "sandbox",
       app_port: options.appPort || 3000,
     });
   }
@@ -495,6 +661,69 @@ export class ThanatonClient {
     return this.request("POST", `/api/v1/projects/${encodeURIComponent(projectId)}/branches/${encodeURIComponent(branchId)}/start`);
   }
 
+  /**
+   * Create a project branch via POST /api/v1/projects/{id}/branches.
+   * `isolationMode` is "logical" or "process" (free tier: "logical" only,
+   * enforced by the backend). `databases` selectively binds the six
+   * supported engines; env vars are injected only for selected engines.
+   */
+  async createProjectBranch(projectId: string, options: import("./types.js").CreateBranchOptions = {}): Promise<import("./types.js").BranchCreateResult> {
+    return this.request<import("./types.js").BranchCreateResult>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/branches`,
+      buildBranchPayload(options)
+    );
+  }
+
+  /**
+   * Create a project branch via POST /v1/projects/{id}/branches (Mnemon-host
+   * route, also routed by the gateway for mn_prj_-prefixed IDs).
+   */
+  async createProjectBranchV1(projectId: string, options: import("./types.js").CreateBranchOptions = {}): Promise<import("./types.js").BranchCreateResult> {
+    return this.request<import("./types.js").BranchCreateResult>(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/branches`,
+      buildBranchPayload(options)
+    );
+  }
+
+  /**
+   * Create a lab branch via POST /api/v1/labs/{id}/branches.
+   * `grants` may contain "fork_read" and/or "fork_grade".
+   */
+  async createLabBranch(labId: string, options: import("./types.js").CreateLabBranchOptions = {}): Promise<import("./types.js").BranchCreateResult> {
+    return this.request<import("./types.js").BranchCreateResult>(
+      "POST",
+      `/api/v1/labs/${encodeURIComponent(labId)}/branches`,
+      buildBranchPayload(options)
+    );
+  }
+
+  /**
+   * Grade a lab branch via POST /api/v1/labs/{id}/branches/{branch}/grade.
+   * Provide at least one of command, http_path, http_assertions or
+   * sql_assertions in `options`; the backend validates the allowed
+   * test-runner set for `command`.
+   */
+  async gradeLabBranch(labId: string, branch: string, options: import("./types.js").LabGradeOptions = {}): Promise<import("./types.js").LabGradeResult> {
+    const payload: Record<string, any> = { ...options };
+    if (options.command !== undefined) payload.command = options.command;
+    const httpPath = options.httpPath ?? options.http_path;
+    if (httpPath !== undefined) payload.http_path = httpPath;
+    const httpAssertions = options.httpAssertions ?? options.http_assertions;
+    if (httpAssertions !== undefined) payload.http_assertions = httpAssertions;
+    const sqlAssertions = options.sqlAssertions ?? options.sql_assertions;
+    if (sqlAssertions !== undefined) payload.sql_assertions = sqlAssertions;
+    delete payload.httpPath;
+    delete payload.httpAssertions;
+    delete payload.sqlAssertions;
+    return this.request<import("./types.js").LabGradeResult>(
+      "POST",
+      `/api/v1/labs/${encodeURIComponent(labId)}/branches/${encodeURIComponent(branch)}/grade`,
+      payload
+    );
+  }
+
   async deployCode(options: import("./types.js").DeployCodeOptions): Promise<import("./types.js").DeployResult> {
     // Accepted slug aliases: slug ?? projectSlug ?? projectId (project_id also tolerated).
     const slugInput = options?.slug || options?.projectSlug || options?.projectId || (options as any)?.project_id;
@@ -504,12 +733,14 @@ export class ThanatonClient {
     if (!options.code || typeof options.code !== "string") {
       throw new ThanatonError("deployCode requires non-empty source code in field 'code' (options.code).");
     }
+    const execMode = options.executionMode ?? (options as any).execution_mode;
+    assertExecutionMode(execMode);
     const slug = encodeURIComponent(String(slugInput));
-    return this.request<import("./types.js").DeployResult>("POST", `/api/v1/projects/${slug}/deploy`, {
+    return this.request<import("./types.js").DeployResult>("POST", `/api/v1/projects/${encodeURIComponent(slug)}/deploy`, {
       code: options.code,
       filename: options.filename || (options.runtime === "nodejs" ? "server.js" : "app.py"),
       runtime: options.runtime || "python",
-      execution_mode: options.executionMode || "sandbox",
+      execution_mode: execMode || "sandbox",
       environment: options.environment || "production",
       branch: options.branch,
     });
@@ -523,7 +754,7 @@ export class ThanatonClient {
       ...options,
       language: typeof options.language === "string" && options.language ? options.language : "python",
     };
-    const sbx = await this.sandboxes.create({ runtime: "microvm", memoryMb: 256 });
+    const sbx = await this.sandboxes.create({ runtime: "silicon", memoryMb: 256 });
     try {
       return await sbx.runCode(normalized);
     } finally {
@@ -565,7 +796,9 @@ export class ThanatonClient {
     options: CreateSandboxOptions = {}
   ): Promise<Sandbox> {
     const sbx = await this.sandboxes.create({
-      runtime: options.runtime ?? "microvm",
+      runtime: options.runtime ?? "silicon",
+      executionMode: options.executionMode ?? "sandbox",
+      isolationMode: options.isolationMode,
       memoryMb: options.memoryMb ?? 512,
       withDb: options.withDb ?? false,
       cpuQuotaPct: options.cpuQuotaPct ?? 100,
@@ -1263,9 +1496,11 @@ for row in conn.execute(query):
     networkError?: string;
   }> {
     const url = `${this.baseUrl}${path}`;
+    const sentReqId = this.defaultRequestId || generateRequestId(this.service);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
+      "X-Request-ID": sentReqId,
     };
     if (options.withAuth !== false && this.apiKey) {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
@@ -1274,6 +1509,14 @@ for row in conn.execute(query):
     const started = Date.now();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 15000));
+    emitDebugEvent(this.debugHook, {
+      phase: "request",
+      service: this.service,
+      method: options.method || "GET",
+      url,
+      requestId: sentReqId,
+      headers,
+    });
     try {
       const res = await fetch(url, {
         method: options.method || "GET",
@@ -1282,7 +1525,7 @@ for row in conn.execute(query):
         signal: controller.signal,
       });
       const latencyMs = Date.now() - started;
-      const requestId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || "";
+      const requestId = res.headers.get("x-request-id") || res.headers.get("X-Request-ID") || sentReqId;
       const rawBody = await res.text().catch(() => "");
       let data: any = null;
       try {
@@ -1290,6 +1533,19 @@ for row in conn.execute(query):
       } catch {
         data = null;
       }
+      const warnings = extractResponseWarnings(res.headers, data);
+      this.lastRequestId = requestId;
+      this.lastWarnings = warnings;
+      emitDebugEvent(this.debugHook, {
+        phase: "response",
+        service: this.service,
+        method: options.method || "GET",
+        url,
+        requestId,
+        statusCode: res.status,
+        durationMs: latencyMs,
+        warnings,
+      });
       return { ok: res.ok, httpStatus: res.status, latencyMs, requestId, rawBody, data };
     } catch (err: any) {
       return {
@@ -1940,8 +2196,14 @@ export interface AgentEnvUpOptions {
   branch_name?: string;
   runtime?: string;
   template?: string;
-  databases?: Array<"postgres" | "mysql" | "sqlite" | "mongodb" | "redis" | "qdrant">;
+  /** Selective engines (subset of the six); env vars are injected only for these. */
+  databases?: Array<"postgres" | "mysql" | "mariadb" | "sqlite" | "mongodb" | "redis" | "qdrant">;
   db_projects?: Record<string, string>;
+  isolationMode?: import("./types.js").IsolationMode;
+  isolation_mode?: import("./types.js").IsolationMode;
+  executionMode?: import("./types.js").ExecutionMode;
+  execution_mode?: import("./types.js").ExecutionMode;
+  grants?: import("./types.js").LabGrant[];
 }
 
 export interface AgentEnvUpResult {
@@ -2026,7 +2288,18 @@ export class AgentEnvManager {
   constructor(private readonly client: ThanatonClient) {}
 
   async up(options: AgentEnvUpOptions = {}): Promise<AgentEnvUpResult> {
-    return this.client.request<AgentEnvUpResult>("POST", "/v1/agent-env/up", options);
+    const isoMode = options.isolationMode ?? options.isolation_mode;
+    const execMode = options.executionMode ?? options.execution_mode;
+    assertIsolationMode(isoMode);
+    assertExecutionMode(execMode);
+    assertLabGrants(options.grants);
+    assertDatabases(options.databases);
+    const payload: Record<string, any> = { ...options };
+    delete payload.isolationMode;
+    delete payload.executionMode;
+    if (isoMode !== undefined) payload.isolation_mode = isoMode;
+    if (execMode !== undefined) payload.execution_mode = execMode;
+    return this.client.request<AgentEnvUpResult>("POST", "/v1/agent-env/up", payload);
   }
 
   async checkpoint(envId: string): Promise<AgentEnvCheckpointResult> {

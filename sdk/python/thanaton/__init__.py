@@ -1,4 +1,4 @@
-"""Thanaton: MicroVM Sandboxes and Execution Fabric for AI Coding Agents."""
+"""Thanaton: copy-deployment sandboxes and execution fabric for AI coding agents (design-partner preview)."""
 
 from .client import Client, SandboxManager, ThanatonClient
 

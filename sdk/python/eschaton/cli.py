@@ -842,16 +842,18 @@ def cmd_run(args):
     execute_code_payload(lang_id, code, stdin_input, expected, suite, key, getattr(args, 'json', False))
 
 def cmd_doctor(args):
+    from nephis.auth import resolve_api_key, resolve_base_url
     from nephis.diagnostics import render_doctor_text, run_doctor
 
-    key = getattr(args, "key", "") or DEFAULT_API_KEY or ""
+    base_url = os.environ.get("ESCHATON_GATEWAY_URL") or os.environ.get("NEPHIS_BASE_URL") or GATEWAY_URL or resolve_base_url()
+    key = getattr(args, "key", "") or os.environ.get("ESCHATON_API_KEY") or os.environ.get("NEPHIS_API_KEY") or DEFAULT_API_KEY or resolve_api_key(base_url=base_url) or ""
     report = run_doctor(
-        GATEWAY_URL,
+        base_url,
         key,
         refresh=bool(getattr(args, "refresh", False)),
         include_endpoints=bool(getattr(args, "include_endpoints", False)),
     )
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(report, indent=2))
     else:
         print(render_doctor_text(report))
@@ -860,6 +862,26 @@ def cmd_doctor(args):
         sys.exit(1)
     if verdict == "DEGRADED":
         sys.exit(1 if getattr(args, "strict", False) else 2)
+
+
+def cmd_logs(args):
+    from nephis.auth import resolve_api_key, resolve_base_url
+    from nephis.diagnostics import fetch_recent_logs
+    from nephis._obs import render_logs_text
+
+    base_url = os.environ.get("ESCHATON_GATEWAY_URL") or os.environ.get("NEPHIS_BASE_URL") or GATEWAY_URL or resolve_base_url()
+    key = getattr(args, "key", "") or os.environ.get("ESCHATON_API_KEY") or os.environ.get("NEPHIS_API_KEY") or DEFAULT_API_KEY or resolve_api_key(base_url=base_url) or ""
+    data = fetch_recent_logs(
+        base_url,
+        key,
+        project=getattr(args, "project_opt", None) or getattr(args, "project", None),
+        limit=getattr(args, "limit", None),
+        service="eschaton",
+    )
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
+        print(json.dumps(data, indent=2))
+    else:
+        print(render_logs_text(data))
 
 
 def cmd_account(args):
@@ -950,7 +972,7 @@ def cmd_preflight(args):
             print_error(f"Preflight request failed (HTTP {response.status_code}): {response.text}")
             sys.exit(1)
         result = response.json()
-        if getattr(args, "json", False):
+        if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
             print(json.dumps(result, indent=2))
         else:
             print(json.dumps(result, indent=2))
@@ -985,7 +1007,7 @@ def cmd_route(args):
         print_error(f"routed execution failed: {e}")
         sys.exit(1)
 
-    if getattr(args, "json", False):
+    if getattr(args, "json", False) or os.environ.get("NEPHIS_JSON") == "1":
         print(json.dumps(result, indent=2, default=str))
     else:
         verdict = result.get("preflight", {})
@@ -1234,7 +1256,7 @@ AI AGENT QUICKSTART WORKFLOW:
   2. Check remaining execution credits:
      $ eschatonctl account
 
-  3. Execute local code file in :
+  3. Execute a local code file:
      $ eschatonctl run solution.cpp --input "40 2"
 
   4. Read full Linux-style manual pages:
@@ -1247,9 +1269,17 @@ AI AGENT QUICKSTART WORKFLOW:
     except Exception:
         _CLI_VERSION = "1.1.1"
     parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
+    from nephis._obs import apply_cli_global_flags, format_cli_error
+    cleaned_argv, _gflags = apply_cli_global_flags(sys.argv[1:])
+    sys.argv = [sys.argv[0]] + cleaned_argv
+
+    parser.add_argument("--verbose", action="store_true", help="Print verbose request/response traces to stderr")
+    parser.add_argument("--debug", action="store_true", help="Print full debug diagnostics to stderr")
     parser.add_argument("--json", action="store_true", help="Output raw JSON results where supported")
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output raw JSON results")
+    json_parent.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Verbose debug trace")
+    json_parent.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="Full debug trace")
     subparsers = parser.add_subparsers(dest="component", help="Target component or action")
 
     # 0. man (Linux-style manual pages)
@@ -1280,8 +1310,9 @@ AI AGENT QUICKSTART WORKFLOW:
     # 5. exec
     p_exec = subparsers.add_parser(
         "exec",
+        aliases=["execute"],
         parents=[json_parent],
-        help="Submit inline code string to live cluster in real-time",
+        help="Submit inline code string to live cluster",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 EXAMPLES:
@@ -1339,7 +1370,7 @@ EXAMPLES:
 
     p_route = subparsers.add_parser(
         "route",
-        help="Execute with Eschaton/Thanaton/Mnemon routing (safe=in-process, OS-level=microVM, DBMS=Mnemon)",
+        help="Execute with Eschaton/Thanaton/Mnemon routing (safe=in-process, OS-level=Thanaton, DBMS=Mnemon)",
     )
     p_route.add_argument("code", help="Inline source code or SQL")
     p_route.add_argument("--lang", default="python", help="Language name (default: python)")
@@ -1353,6 +1384,12 @@ EXAMPLES:
     p_preflight.add_argument("file", help="Path to source code file")
     p_preflight.add_argument("--language-id", type=int, default=71, help="Eschaton compiler language ID")
     p_preflight.add_argument("--suite", default=None, help="Optional Eschaton suite (e.g. Apex, Void)")
+
+    p_logs = subparsers.add_parser("logs", parents=[json_parent], help="Fetch recent tenant-scoped gateway logs (GET /api/v1/logs/recent)")
+    p_logs.add_argument("project", nargs="?", default=None, help="Project slug or ID")
+    p_logs.add_argument("--project", "-p", dest="project_opt", default=None, help="Project slug or ID")
+    p_logs.add_argument("--limit", "-n", type=int, default=50, help="Maximum number of log entries")
+    p_logs.add_argument("--key", help="API key override")
 
     p_doctor = subparsers.add_parser("doctor", aliases=["api-check"], parents=[json_parent], help="Run 7-step non-admin, zero-credit API diagnostics")
     p_doctor.add_argument("--refresh", action="store_true", help="Bypass readiness cache (?refresh=1)")
@@ -1453,7 +1490,7 @@ EXAMPLES:
         cmd_gateway(args)
     elif args.component == "brain":
         cmd_brain(args)
-    elif args.component == "exec":
+    elif args.component in ("exec", "execute"):
         cmd_exec(args)
     elif args.component == "run":
         cmd_run(args)
@@ -1465,6 +1502,12 @@ EXAMPLES:
         cmd_route(args)
     elif args.component == "preflight":
         cmd_preflight(args)
+    elif args.component == "logs":
+        try:
+            cmd_logs(args)
+        except Exception as exc:
+            print(format_cli_error(exc, service="eschaton", as_json=bool(getattr(args, "json", False))), file=sys.stderr)
+            raise SystemExit(1)
     elif args.component in ("doctor", "api-check"):
         cmd_doctor(args)
     elif args.component == "batch":

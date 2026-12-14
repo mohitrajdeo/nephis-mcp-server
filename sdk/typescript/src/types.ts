@@ -9,17 +9,175 @@ export interface ClientOptions {
   apiKey?: string;
   /** Global HTTP Request Timeout in ms (default: 30000) */
   timeoutMs?: number;
+  /** Optional default X-Request-ID correlation header for outbound requests */
+  requestId?: string;
+  /** Optional observability debug hook called on request/response/error */
+  debugHook?: import("./obs.js").DebugHook;
+  /** Optional service label for errors/traces (defaults to "thanaton") */
+  service?: string;
 }
 
 export type SandboxRuntime = "microvm" | "silicon" | "node" | "python";
 
+/** Backend execution mode. The only supported value is "sandbox". */
+export type ExecutionMode = "sandbox";
+
+/**
+ * Branch isolation mode accepted by the backend branch-creation routes
+ * (POST /v1/projects/{id}/branches, POST /api/v1/projects/{id}/branches and
+ * POST /api/v1/labs/{id}/branches). Free-tier keys are restricted to
+ * "logical"; paid keys may use "logical" or "process". The restriction is
+ * enforced by the backend; the SDK only validates the value locally.
+ */
+export type IsolationMode = "logical" | "process";
+
+/** Lab grant names supported by the backend. */
+export type LabGrant = "fork_read" | "fork_grade";
+
+/** The six database env vars the backend injects selectively (only for engines the caller selected). */
+export type DatabaseEnvVarName =
+  | "DATABASE_URL"
+  | "MYSQL_URL"
+  | "MONGO_URL"
+  | "REDIS_URL"
+  | "SQLITE_PATH"
+  | "QDRANT_URL";
+
+/** Engine -> env var injected for that engine. MariaDB uses the MySQL var. */
+export const DATABASE_ENV_VAR_BY_ENGINE: Record<string, DatabaseEnvVarName> = {
+  postgres: "DATABASE_URL",
+  mysql: "MYSQL_URL",
+  mariadb: "MYSQL_URL",
+  mongodb: "MONGO_URL",
+  mongo: "MONGO_URL",
+  redis: "REDIS_URL",
+  sqlite: "SQLITE_PATH",
+  qdrant: "QDRANT_URL",
+};
+
+/** Env var name the backend injects for an engine. Throws for unknown engines; never invents a var. */
+export function databaseEnvVarName(engine: string): DatabaseEnvVarName {
+  const name = DATABASE_ENV_VAR_BY_ENGINE[String(engine || "").toLowerCase()];
+  if (!name) {
+    throw new Error(`Unsupported database engine "${engine}"; supported engines are postgres, mysql, mongodb, redis, sqlite, qdrant.`);
+  }
+  return name;
+}
+
+export interface DatabaseBinding {
+  engine: string;
+  env_var_name: string;
+  endpoint_url: string;
+  branch_id?: string;
+  isolation_mode?: IsolationMode | string;
+  [key: string]: any;
+}
+
+/**
+ * Build the selective env map from server-returned bindings: only engines in
+ * `engines` (when given) are included, using the server-provided
+ * env_var_name/endpoint_url values verbatim. Throws if a selected engine has
+ * no binding instead of inventing a value.
+ */
+export function buildDatabaseEnv(
+  bindings: DatabaseBinding[],
+  engines?: string[]
+): Record<string, string> {
+  const wanted = engines ? engines.map((e) => String(e).toLowerCase()) : null;
+  const byEngine = new Map<string, DatabaseBinding>();
+  for (const b of bindings || []) {
+    if (b && typeof b.engine === "string" && typeof b.endpoint_url === "string" && b.endpoint_url) {
+      byEngine.set(b.engine.toLowerCase(), b);
+    }
+  }
+  const env: Record<string, string> = {};
+  if (wanted) {
+    for (const eng of wanted) {
+      const binding = byEngine.get(eng === "mongo" ? "mongodb" : eng === "mariadb" ? "mysql" : eng) || byEngine.get(eng);
+      if (!binding) {
+        throw new Error(`No database binding returned for selected engine "${eng}"; refusing to invent an env value.`);
+      }
+      env[binding.env_var_name || databaseEnvVarName(binding.engine)] = binding.endpoint_url;
+    }
+    return env;
+  }
+  for (const binding of byEngine.values()) {
+    env[binding.env_var_name || databaseEnvVarName(binding.engine)] = binding.endpoint_url;
+  }
+  return env;
+}
+
+export interface CreateBranchOptions {
+  /** New branch name (backend field `name`). */
+  name?: string;
+  /** Alias for `name`. */
+  branch?: string;
+  parentBranch?: string;
+  /** "logical" or "process"; free tier is restricted to "logical" by the backend. */
+  isolationMode?: IsolationMode;
+  /** Only "sandbox" is supported. Defaults to "sandbox" when sent by the SDK. */
+  executionMode?: ExecutionMode;
+  /** Selective database engines to bind/inject for this branch (subset of the six engines). */
+  databases?: string[];
+  /** Lab grants for this branch: "fork_read" and/or "fork_grade". */
+  grants?: LabGrant[];
+  [key: string]: any;
+}
+
+export type CreateLabBranchOptions = CreateBranchOptions;
+
+export interface BranchCreateResult {
+  branch?: string;
+  lab_id?: string;
+  isolation_mode?: IsolationMode | string;
+  execution_mode?: string;
+  db_bindings?: DatabaseBinding[];
+  service_branches?: Array<Record<string, any>>;
+  [key: string]: any;
+}
+
+export interface LabGradeOptions {
+  /** Test-runner command allowed by the backend (e.g. "pytest -q"). */
+  command?: string;
+  httpPath?: string;
+  http_path?: string;
+  httpAssertions?: any;
+  http_assertions?: any;
+  sqlAssertions?: any;
+  sql_assertions?: any;
+  [key: string]: any;
+}
+
+export interface LabGradeResult {
+  lab_id: string;
+  branch: string;
+  passed: boolean;
+  score: number;
+  total_checks: number;
+  passed_checks: number;
+  results: Array<{
+    kind: string;
+    target?: string;
+    passed: boolean;
+    exit_code?: number;
+    duration_ms?: number;
+    error?: string;
+    [key: string]: any;
+  }>;
+  [key: string]: any;
+}
+
 export type SandboxState = "running" | "sleeping" | "frozen" | "stopped" | "unknown";
 
 export interface CreateSandboxOptions {
-  /** Sandbox runtime engine: 'microvm' (functional runtime value), 'silicon' (Isolate), 'node', 'python' */
+  /** Sandbox runtime engine: 'silicon' (Isolate), 'microvm', 'node', 'python'. No default is forced to 'microvm'. */
   runtime?: SandboxRuntime;
-  /** Execution isolation mode: 'sandbox' (standard copy deployment) or 'vm' (Thanaton vm execution mode — design-partner preview; priced per live rate card) */
-  executionMode?: "sandbox" | "vm";
+  /** Execution mode: only 'sandbox' is supported (backend default). */
+  executionMode?: ExecutionMode;
+  /** Branch isolation mode where the route accepts it: 'logical' or 'process'. */
+  isolationMode?: IsolationMode;
+  /** Selective database engines to inject env vars for (subset of postgres, mysql, mongodb, redis, sqlite, qdrant). */
+  databases?: string[];
   /** Whether to bundle an embedded PostgreSQL instance in the sandbox */
   withDb?: boolean;
   /** Memory allocated to the sandbox in MiB (e.g. 128, 256, 512, 1024, 2048) */
@@ -36,7 +194,7 @@ export interface CreateProjectOptions {
   name: string;
   slug?: string;
   runtime?: "nodejs" | "python" | "go" | "rust" | "docker";
-  executionMode?: "sandbox" | "vm";
+  executionMode?: ExecutionMode;
   appPort?: number;
 }
 
@@ -45,7 +203,7 @@ export interface ProjectMetadata {
   name: string;
   slug: string;
   runtime: string;
-  execution_mode: "sandbox" | "vm";
+  execution_mode: ExecutionMode;
   app_port: number;
   full_domain: string;
   preview_domain: string;
@@ -65,7 +223,7 @@ export interface DeployCodeOptions {
   code?: string;
   filename?: string;
   runtime?: "nodejs" | "python";
-  executionMode?: "sandbox" | "vm";
+  executionMode?: ExecutionMode;
   environment?: "production" | "staging";
   branch?: string;
 }

@@ -1,7 +1,17 @@
 import os
 import json
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional
+from nephis._obs import (
+    attach_warnings,
+    emit_debug_event,
+    extract_error_fields,
+    extract_warnings,
+    generate_request_id,
+    get_header_ci,
+    remediation_for_status,
+)
 from urllib.parse import quote, urlparse
 import uuid
 
@@ -21,6 +31,74 @@ def _resolve_verify():
 _session = requests.Session()
 _session.verify = _resolve_verify()
 
+ISOLATION_MODES = ("logical", "process")
+LAB_GRANTS = ("fork_read", "fork_grade")
+DATABASE_ENGINES = ("postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant")
+
+DATABASE_ENV_VAR_BY_ENGINE = {
+    "postgres": "DATABASE_URL",
+    "mysql": "MYSQL_URL",
+    "mariadb": "MYSQL_URL",
+    "mongodb": "MONGO_URL",
+    "mongo": "MONGO_URL",
+    "redis": "REDIS_URL",
+    "sqlite": "SQLITE_PATH",
+    "qdrant": "QDRANT_URL",
+}
+
+
+def assert_isolation_mode(value: Optional[str]) -> None:
+    if value is not None and value not in ISOLATION_MODES:
+        raise ValueError('invalid isolation_mode; must be "logical" or "process"')
+
+
+def assert_execution_mode(value: Optional[str]) -> None:
+    if value is not None and value != "sandbox":
+        raise ValueError(f'execution_mode must be "sandbox"; got {value!r}.')
+
+
+def assert_lab_grants(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(g not in LAB_GRANTS for g in value)):
+        raise ValueError(f'grants must be a subset of ["fork_read", "fork_grade"]; got {value!r}.')
+
+
+def assert_databases(value: Optional[List[str]]) -> None:
+    if value is not None and (not isinstance(value, (list, tuple)) or any(str(d).lower() not in DATABASE_ENGINES for d in value)):
+        raise ValueError(f'databases must be a subset of ["postgres", "mysql", "mongodb", "redis", "sqlite", "qdrant"]; got {value!r}.')
+
+
+def database_env_var_name(engine: str) -> str:
+    """Env var the backend injects for an engine. Raises for unknown engines; never invents a var."""
+    name = DATABASE_ENV_VAR_BY_ENGINE.get(str(engine or "").lower())
+    if not name:
+        raise ValueError(f'Unsupported database engine "{engine}"; supported engines are postgres, mysql, mongodb, redis, sqlite, qdrant.')
+    return name
+
+
+def build_database_env(bindings: List[Dict[str, Any]], engines: Optional[List[str]] = None) -> Dict[str, str]:
+    """Selective env map from server-returned bindings.
+
+    Only engines in ``engines`` (when given) are included, using the
+    server-provided env_var_name/endpoint_url values verbatim. Raises when a
+    selected engine has no binding instead of inventing a value.
+    """
+    by_engine: Dict[str, Dict[str, Any]] = {}
+    for binding in bindings or []:
+        if isinstance(binding, dict) and isinstance(binding.get("engine"), str) and binding.get("endpoint_url"):
+            by_engine[binding["engine"].lower()] = binding
+    env: Dict[str, str] = {}
+    if engines is not None:
+        for eng in engines:
+            key = str(eng).lower()
+            binding = by_engine.get(key) or by_engine.get("mongodb" if key == "mongo" else "mysql" if key == "mariadb" else key)
+            if binding is None:
+                raise ValueError(f'No database binding returned for selected engine "{eng}"; refusing to invent an env value.')
+            env[binding.get("env_var_name") or database_env_var_name(binding["engine"])] = binding["endpoint_url"]
+        return env
+    for binding in by_engine.values():
+        env[binding.get("env_var_name") or database_env_var_name(binding["engine"])] = binding["endpoint_url"]
+    return env
+
 
 class MnemonException(Exception):
     """Raised when a Mnemon-DB API call fails."""
@@ -34,6 +112,8 @@ class MnemonException(Exception):
         error_code: Optional[str] = None,
         retry_after: Optional[int] = None,
         remediation: Optional[str] = None,
+        service: str = "mnemon",
+        warnings: Optional[List[str]] = None,
     ):
         trace_part = f" [request_id={request_id}]" if request_id and f"request_id={request_id}" not in message else ""
         super().__init__(f"{message}{trace_part}")
@@ -42,12 +122,9 @@ class MnemonException(Exception):
         self.request_id = request_id or ""
         self.error_code = error_code or ""
         self.retry_after = retry_after
-        self.remediation = remediation or (
-            "Check MNEMON_API_KEY or NEPHIS_API_KEY." if status_code in (401, 403)
-            else "Credits exhausted. Inspect balance via `nephisctl balance`." if status_code == 402
-            else "Rate limit exceeded. Wait for Retry-After." if status_code == 429
-            else "Verify request parameters and check Mnemon service status."
-        )
+        self.service = service or "mnemon"
+        self.remediation = remediation or remediation_for_status(status_code, response_body or "", service="mnemon")
+        self.warnings = list(warnings) if warnings else []
 
 
 class QueryResult:
@@ -104,6 +181,8 @@ class MnemonClient:
         proxy_port: int = 5432,
         timeout: Optional[float] = None,
         admin_secret: Optional[str] = None,
+        request_id: Optional[str] = None,
+        debug_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.api_url = (api_url or os.getenv("MNEMON_API_URL") or "https://db.theeducode.com").rstrip("/")
         self.api_key = api_key or os.getenv("MNEMON_API_KEY") or os.getenv("NEPHIS_API_KEY")
@@ -113,6 +192,10 @@ class MnemonClient:
         self.proxy_port = proxy_port
         self.timeout = timeout
         self.admin_secret = admin_secret or os.getenv("MNEMON_ADMIN_SECRET")
+        self.default_request_id = request_id
+        self.debug_hook = debug_hook
+        self.last_request_id: str = ""
+        self.last_warnings: List[str] = []
 
     def _t(self, default: float) -> float:
         """Per-call timeout floor: an explicit client timeout raises the floor."""
@@ -142,7 +225,7 @@ class MnemonClient:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
-    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _headers(self, extra: Optional[Dict[str, str]] = None, request_id: Optional[str] = None) -> Dict[str, str]:
         headers = {
             "User-Agent": "Mnemon-SDK/2.0.0 (Windows NT 10.0; Win64; x64) Nephis/Unified",
             "Accept": "application/json"
@@ -152,17 +235,91 @@ class MnemonClient:
             headers["X-API-Key"] = self.api_key
         if extra:
             headers.update(extra)
+        sent_req_id = (
+            request_id
+            or get_header_ci(headers, "X-Request-ID")
+            or getattr(self, "default_request_id", None)
+            or generate_request_id("mnemon")
+        )
+        headers["X-Request-ID"] = sent_req_id
+        self.last_request_id = sent_req_id
         return headers
+
+    def _send(self, method: str, url: str, **kwargs) -> requests.Response:
+        hdrs = dict(kwargs.get("headers") or self._headers())
+        sent_req_id = get_header_ci(hdrs, "X-Request-ID") or getattr(self, "default_request_id", None) or generate_request_id("mnemon")
+        hdrs["X-Request-ID"] = sent_req_id
+        kwargs["headers"] = hdrs
+        self.last_request_id = sent_req_id
+        self.last_warnings = []
+        started = time.monotonic()
+        emit_debug_event(
+            getattr(self, "debug_hook", None),
+            {"phase": "request", "service": "mnemon", "method": method.upper(), "url": url, "request_id": sent_req_id},
+        )
+        try:
+            resp = getattr(_session, method.lower())(url, **kwargs)
+        except requests.Timeout as e:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "error", "service": "mnemon", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "REQUEST_TIMEOUT"},
+            )
+            raise MnemonException(
+                f"Mnemon request timed out: {e}",
+                status_code=0,
+                request_id=sent_req_id,
+                error_code="REQUEST_TIMEOUT",
+                service="mnemon",
+            ) from e
+        except requests.RequestException as e:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            emit_debug_event(
+                getattr(self, "debug_hook", None),
+                {"phase": "error", "service": "mnemon", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": duration_ms, "request_id": sent_req_id, "error_code": "CONNECTION_ERROR"},
+            )
+            raise MnemonException(
+                f"Mnemon connection error: {e}",
+                status_code=0,
+                request_id=sent_req_id,
+                error_code="CONNECTION_ERROR",
+                service="mnemon",
+            ) from e
+        duration_ms = int((time.monotonic() - started) * 1000)
+        resp_req_id = get_header_ci(resp.headers, "X-Request-ID") or sent_req_id
+        self.last_request_id = resp_req_id
+        setattr(resp, "_mnemon_sent_request_id", sent_req_id)
+        parsed_body = None
+        try:
+            parsed_body = resp.json()
+        except Exception:
+            parsed_body = None
+        warnings = extract_warnings(headers=resp.headers, body=parsed_body)
+        self.last_warnings = warnings
+        emit_debug_event(
+            getattr(self, "debug_hook", None),
+            {
+                "phase": "response" if resp.ok else "error",
+                "service": "mnemon",
+                "method": method.upper(),
+                "url": url,
+                "status_code": resp.status_code,
+                "duration_ms": duration_ms,
+                "request_id": resp_req_id,
+                "warnings": warnings,
+            },
+        )
+        return resp
 
     def list_databases(self) -> List[TenantStatus]:
         """List all managed tenant database instances and their runtime states."""
-        resp = _session.get(f"{self.api_url}/v1/projects", headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/projects", headers=self._headers(), timeout=self._t(10))
+        if resp.status_code in (404, 405):
+            resp = self._send("GET", f"{self.api_url}/api/v1/projects", headers=self._headers(), timeout=self._t(10))
+        if resp.status_code in (404, 405):
+            resp = self._send("GET", f"{self.api_url}/v1/status", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            resp = _session.get(f"{self.api_url}/api/v1/projects", headers=self._headers(), timeout=self._t(10))
-        if not resp.ok:
-            resp = _session.get(f"{self.api_url}/v1/status", headers=self._headers(), timeout=self._t(10))
-        if not resp.ok:
-            raise MnemonException(f"Failed to list databases: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to list databases", resp)
         data = resp.json()
         if isinstance(data, dict):
             raw_items = data.get("projects") or data.get("tenants") or data.get("items") or []
@@ -196,28 +353,35 @@ class MnemonClient:
                 "memory_mb": memory_mb,
                 "vcpus": vcpus,
             }
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}{path}",
             json=payload,
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Provision failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Provision failed", resp)
         data = resp.json()
         return data
 
     def delete_database(self, tenant_id: str) -> Dict[str, Any]:
         """Delete a provisioned tenant database."""
         encoded_id = quote(tenant_id, safe="")
-        resp = _session.delete(
+        resp = self._send("DELETE", 
             f"{self.api_url}/v1/tenants/{encoded_id}",
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Delete failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Delete failed", resp)
         return resp.json()
+
+    @staticmethod
+    def _lsn_to_int(target_lsn: Any) -> int:
+        if isinstance(target_lsn, str) and "/" in target_lsn:
+            hi, lo = target_lsn.split("/", 1)
+            return (int(hi, 16) << 32) | int(lo, 16)
+        return int(target_lsn, 0) if isinstance(target_lsn, str) else int(target_lsn)
 
     def branch_database(
         self,
@@ -227,16 +391,32 @@ class MnemonClient:
         mask_pii: bool = False,
         target_lsn: Optional[str] = None,
         engine: str = "postgres",
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Create a block-level Copy-on-Write (CoW) database branch. Branch-creation latency: Not measured (measured per request on your workload); no fixed figure published. Billable: credit-metered per request."""
+        """Create a block-level Copy-on-Write (CoW) database branch via the tenant route POST /v1/tenants/branch.
+
+        ``isolation_mode`` is "logical" or "process" (free tier: "logical"
+        only, enforced by the backend); ``execution_mode`` is "sandbox" only;
+        ``databases`` selectively binds engines for env injection; ``grants``
+        may contain "fork_read" and/or "fork_grade". Optional fields are sent
+        only when provided. For control-plane project IDs use
+        create_project_branch() (POST /v1/projects/{id}/branches) instead.
+        Branch-creation latency: Not measured; no fixed figure published.
+        Billable: credit-metered per request.
+        """
         if engine.lower() != "postgres":
             raise NotImplementedError("The Mnemon branch API currently supports PostgreSQL only.")
         if mask_pii:
             raise NotImplementedError("The configured branch API does not support PII masking yet.")
-        # Tenant route (mirrors the TypeScript SDK + MCP): create_database()
-        # provisions an engine tenant, not a control-plane project, so the
-        # tenant-branched route is the one that accepts its IDs. The CP
-        # project route 404s for engine tenants ("project not found").
+        assert_isolation_mode(isolation_mode)
+        assert_execution_mode(execution_mode)
+        assert_lab_grants(grants)
+        assert_databases(databases)
+        # Tenant route: create_database() provisions an engine tenant, not a
+        # control-plane project, so this route accepts its IDs.
         payload: Dict[str, Any] = {
             "tenant_id": tenant_id,
             "new_branch": new_branch,
@@ -244,21 +424,89 @@ class MnemonClient:
             "engine": engine.lower(),
         }
         if target_lsn:
-            if isinstance(target_lsn, str) and "/" in target_lsn:
-                hi, lo = target_lsn.split("/", 1)
-                payload["target_lsn"] = (int(hi, 16) << 32) | int(lo, 16)
-            else:
-                payload["target_lsn"] = int(target_lsn, 0) if isinstance(target_lsn, str) else int(target_lsn)
-        resp = _session.post(
+            payload["target_lsn"] = self._lsn_to_int(target_lsn)
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if execution_mode is not None:
+            payload["execution_mode"] = execution_mode
+        if databases is not None:
+            payload["databases"] = databases
+        if grants is not None:
+            payload["grants"] = grants
+        resp = self._send("POST", 
             f"{self.api_url}/v1/tenants/branch",
             json=payload,
             headers=self._idem_headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Branching failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Branching failed", resp)
         data = resp.json()
         return data
+
+    def branch_tenant_database(
+        self,
+        tenant_id: str,
+        new_branch: str,
+        parent_branch: str = "main",
+        target_lsn: Optional[str] = None,
+        engine: str = "postgres",
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Explicit alias for branch_database() (tenant route POST /v1/tenants/branch)."""
+        return self.branch_database(
+            tenant_id=tenant_id,
+            new_branch=new_branch,
+            parent_branch=parent_branch,
+            target_lsn=target_lsn,
+            engine=engine,
+            isolation_mode=isolation_mode,
+            execution_mode=execution_mode,
+            databases=databases,
+            grants=grants,
+        )
+
+    def create_project_branch(
+        self,
+        project_id: str,
+        name: Optional[str] = None,
+        *,
+        parent_branch: Optional[str] = None,
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a project branch via POST /v1/projects/{id}/branches (only provided fields are sent)."""
+        assert_isolation_mode(isolation_mode)
+        assert_execution_mode(execution_mode)
+        assert_lab_grants(grants)
+        assert_databases(databases)
+        payload: Dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if parent_branch is not None:
+            payload["parent_branch"] = parent_branch
+        if isolation_mode is not None:
+            payload["isolation_mode"] = isolation_mode
+        if execution_mode is not None:
+            payload["execution_mode"] = execution_mode
+        if databases is not None:
+            payload["databases"] = databases
+        if grants is not None:
+            payload["grants"] = grants
+        resp = self._send("POST", 
+            f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/branches",
+            json=payload,
+            headers=self._headers(),
+            timeout=self._t(30),
+        )
+        if not resp.ok:
+            self._raise_http_error(f"Branching failed", resp)
+        return resp.json()
 
     def create_branch(
         self,
@@ -268,6 +516,10 @@ class MnemonClient:
         mask_pii: bool = False,
         target_lsn: Optional[str] = None,
         engine: str = "postgres",
+        isolation_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        databases: Optional[List[str]] = None,
+        grants: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Alias for branch_database()."""
         return self.branch_database(
@@ -277,6 +529,10 @@ class MnemonClient:
             mask_pii=mask_pii,
             target_lsn=target_lsn,
             engine=engine,
+            isolation_mode=isolation_mode,
+            execution_mode=execution_mode,
+            databases=databases,
+            grants=grants,
         )
 
     def merge_branch(
@@ -292,26 +548,26 @@ class MnemonClient:
         """Calculate schema diff and generate migration DDL between a branch and its parent. Warning: endpoint returns 501/not implemented per API_REFERENCE."""
         if parent_branch != "main":
             raise NotImplementedError("The configured branch diff API compares against main only.")
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/diff",
             json={},
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Schema diff failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Schema diff failed", resp)
         return resp.json()
 
     def reset_branch(self, tenant_id: str, branch_id: str) -> Dict[str, Any]:
         """Reset a branch back to its parent branch state. Warning: destructive — unmerged modifications are discarded. Reset latency: Not measured (measured per request on your workload); no fixed figure published. Billable: credit-metered per request."""
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/reset",
             json={},
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Branch reset failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Branch reset failed", resp)
         return resp.json()
 
     def time_travel(
@@ -321,14 +577,14 @@ class MnemonClient:
         if parent_branch != "main":
             raise NotImplementedError("The configured point-in-time API creates branches from main only.")
         payload = {"branch_name": new_branch, "target_time": target_time}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/time-travel",
             json=payload,
             headers=self._headers(),
             timeout=self._t(60),
         )
         if not resp.ok:
-            raise MnemonException(f"Time travel branch creation failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Time travel branch creation failed", resp)
         return resp.json()
 
     def search(
@@ -343,23 +599,23 @@ class MnemonClient:
         """Write an object to branch-isolated S3 Copy-on-Write storage."""
         headers = self._headers({"Content-Type": content_type})
         url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
-        resp = _session.put(url, data=data, headers=headers, timeout=self._t(60))
+        resp = self._send("PUT", url, data=data, headers=headers, timeout=self._t(60))
         if not resp.ok:
-            raise MnemonException(f"Storage upload failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Storage upload failed", resp)
         return resp.json()
 
     def storage_get(self, tenant_id: str, branch: str, key: str) -> bytes:
         """Read an object from branch-isolated S3 Copy-on-Write storage (reads CoW parent if unmutated)."""
         url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
-        resp = _session.get(url, headers=self._headers(), timeout=self._t(60))
+        resp = self._send("GET", url, headers=self._headers(), timeout=self._t(60))
         if not resp.ok:
-            raise MnemonException(f"Storage download failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Storage download failed", resp)
         return resp.content
 
     def storage_delete(self, tenant_id: str, branch: str, key: str) -> bool:
         """Delete an object from branch-isolated S3 Copy-on-Write storage."""
         url = f"{self.api_url}/storage/v1/{quote(tenant_id, safe='')}/{quote(branch, safe='')}/object/{quote(key, safe='')}"
-        resp = _session.delete(url, headers=self._headers(), timeout=self._t(30))
+        resp = self._send("DELETE", url, headers=self._headers(), timeout=self._t(30))
         return resp.ok
 
     def rest_query(
@@ -367,9 +623,9 @@ class MnemonClient:
     ) -> List[Dict[str, Any]]:
         """Query rows via managed PostgREST RESTful Data API engine."""
         url = f"{self.api_url}/rest/v1/{quote(tenant_id, safe='')}/{quote(table, safe='')}"
-        resp = _session.get(url, params=params, headers=self._headers(), timeout=self._t(30))
+        resp = self._send("GET", url, params=params, headers=self._headers(), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"PostgREST query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"PostgREST query failed", resp)
         try:
             return resp.json()
         except ValueError as e:
@@ -379,9 +635,9 @@ class MnemonClient:
         """Insert rows via managed PostgREST RESTful Data API engine."""
         url = f"{self.api_url}/rest/v1/{quote(tenant_id, safe='')}/{quote(table, safe='')}"
         headers = self._headers({"Content-Type": "application/json"})
-        resp = _session.post(url, json=payload, headers=headers, timeout=self._t(30))
+        resp = self._send("POST", url, json=payload, headers=headers, timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"PostgREST insert failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"PostgREST insert failed", resp)
         try:
             return resp.json()
         except ValueError as e:
@@ -392,14 +648,14 @@ class MnemonClient:
         if as_of_lsn:
             raise NotImplementedError("Historical SQL is not available on the project SQL endpoint; restore a PITR branch first.")
         payload = {"tenant_id": tenant_id, "query": sql}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/tenants/sql",
             json=payload,
             headers=self._headers(),
             timeout=self._t(60),
         )
         if not resp.ok:
-            raise MnemonException(f"SQL query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"SQL query failed", resp)
         data = resp.json()
         if not isinstance(data, dict):
             raise MnemonException("SQL endpoint returned an invalid response")
@@ -414,121 +670,124 @@ class MnemonClient:
 
     def freeze(self, tenant_id: str) -> bool:
         """Manually freeze a tenant to idle state via Cgroups v2."""
-        resp = _session.post(f"{self.api_url}/v1/tenants/freeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
+        resp = self._send("POST", f"{self.api_url}/v1/tenants/freeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
         if not resp.ok:
             self._raise_http_error("Freeze failed", resp)
         return True
 
     def _raise_http_error(self, prefix: str, resp: requests.Response) -> None:
-        req_id = resp.headers.get("X-Request-ID") or resp.headers.get("x-request-id") or ""
-        retry_raw = resp.headers.get("Retry-After") or resp.headers.get("retry-after") or ""
-        retry_after = int(retry_raw) if retry_raw.isdigit() else None
-        err_code = ""
-        try:
-            parsed = resp.json()
-            if isinstance(parsed, dict):
-                err_code = str(parsed.get("error_code") or parsed.get("code") or "")
-        except Exception:
-            pass
+        sent_req_id = getattr(resp, "_mnemon_sent_request_id", "") or self.last_request_id or ""
+        info = extract_error_fields(
+            resp.status_code,
+            resp.text,
+            headers=resp.headers,
+            sent_request_id=sent_req_id,
+            service="mnemon",
+        )
+        self.last_request_id = info["request_id"]
+        self.last_warnings = info["warnings"]
         raise MnemonException(
             f"{prefix} ({resp.status_code}): {resp.text}",
             status_code=resp.status_code,
             response_body=resp.text,
-            request_id=req_id,
-            error_code=err_code,
-            retry_after=retry_after,
+            request_id=info["request_id"],
+            error_code=info["error_code"],
+            retry_after=info["retry_after"],
+            remediation=info["remediation"],
+            service="mnemon",
+            warnings=info["warnings"],
         )
 
     def resume(self, tenant_id: str) -> float:
         """Unfreeze a tenant in pure silicon wakeup. Returns wake duration in ms."""
-        resp = _session.post(f"{self.api_url}/v1/tenants/unfreeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
+        resp = self._send("POST", f"{self.api_url}/v1/tenants/unfreeze", params={"tenant": tenant_id}, headers=self._idem_headers(), timeout=self._t(10))
         if not resp.ok:
-            raise MnemonException(f"Resume failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Resume failed", resp)
         return resp.json().get("duration_ms", 0.0)
 
     def promote_branch(self, tenant_id: str, branch_id: str) -> Dict[str, Any]:
         """Promote a preview branch to the primary production root with zero downtime. Warning: destructive — supersedes the previous primary branch. Billable: credit-metered per request."""
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch_id, safe='')}/promote",
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Branch promotion failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Branch promotion failed", resp)
         return resp.json()
 
     def get_pooler(self, tenant_id: str) -> Dict[str, Any]:
         """Inspect PgBouncer connection pooler state and mode."""
-        resp = _session.get(f"{self.api_url}/v1/tenants/pooler", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/tenants/pooler", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler", headers=self._headers(), timeout=self._t(10))
+            resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            raise MnemonException(f"Failed to get pooler: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to get pooler", resp)
         return resp.json()
 
     def configure_pooler(self, tenant_id: str, pool_mode: str = "transaction", max_pool_size: int = 10) -> Dict[str, Any]:
         """Tune PgBouncer connection pooler parameters. Warning: POST pooler update returns 501 (operator reload); use get_pooler() to inspect status."""
         payload = {"pool_mode": pool_mode, "max_pool_size": max_pool_size}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pooler",
             json=payload,
             headers=self._headers(),
             timeout=self._t(10),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to configure pooler: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to configure pooler", resp)
         return resp.json()
 
     def list_tables(self, tenant_id: str) -> List[Dict[str, Any]]:
         """Introspect tables and columns for the database cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/tables", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/tables", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to list tables: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to list tables", resp)
         data = resp.json()
         return data.get("tables", []) if isinstance(data, dict) else data
 
     def list_extensions(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List available and enabled PostgreSQL extensions (vector, pg_search, postgis)."""
-        resp = _session.get(f"{self.api_url}/v1/tenants/extensions", params={"tenant": tenant_id}, headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/tenants/extensions", params={"tenant": tenant_id}, headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions", headers=self._headers(), timeout=self._t(10))
+            resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            raise MnemonException(f"Failed to list extensions: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to list extensions", resp)
         data = resp.json()
         return data.get("extensions", []) if isinstance(data, dict) else data
 
     def toggle_extension(self, tenant_id: str, name: str, action: str = "enable") -> Dict[str, Any]:
         """Enable or disable a PostgreSQL extension."""
         payload = {"name": name, "enabled": (action == "enable"), "action": action}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/extensions",
             json=payload,
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to toggle extension '{name}': {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to toggle extension '{name}'", resp)
         return resp.json()
 
     def get_slow_queries(self, tenant_id: str) -> List[Dict[str, Any]]:
         """Fetch slow query execution diagnostics and cache hit rates."""
-        resp = _session.get(f"{self.api_url}/v1/tenants/queries/slow", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/tenants/queries/slow", params={"tenant_id": tenant_id}, headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/slow", headers=self._headers(), timeout=self._t(15))
+            resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/slow", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to get slow queries: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to get slow queries", resp)
         data = resp.json()
         return data.get("slow_queries", []) if isinstance(data, dict) else data
 
     def get_scaling(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch current Aurora Serverless v2 ACU capacity allocation and scale-to-zero state."""
-        resp = _session.get(
+        resp = self._send("GET", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/scaling",
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch scaling configuration: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch scaling configuration", resp)
         return resp.json()
 
     def configure_ip_allowlist(
@@ -542,21 +801,21 @@ class MnemonClient:
                 raise ValueError("each CIDR rule must include a cidr or ip field")
             allowed_ips.append(str(cidr))
         payload = {"enabled": enabled, "allowed_ips": allowed_ips}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/ip-allowlist",
             json=payload,
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to configure IP allowlist: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to configure IP allowlist", resp)
         return resp.json()
 
     def list_webhooks(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List active CDC event webhooks."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/webhooks", headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/webhooks", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
-            raise MnemonException(f"Failed to list webhooks: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to list webhooks", resp)
         data = resp.json()
         return data.get("webhooks", []) if isinstance(data, dict) else data
 
@@ -565,25 +824,25 @@ class MnemonClient:
     ) -> Dict[str, Any]:
         """Subscribe to Change Data Capture (CDC) events on a table."""
         payload = {"table": table_name, "events": events, "url": target_url, "secret": secret}
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/webhooks",
             json=payload,
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to create webhook: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to create webhook", resp)
         return resp.json()
 
     def get_cdc_stats(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch live Lethe CDC buffer and throughput performance statistics."""
-        resp = _session.get(
+        resp = self._send("GET", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/stats",
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch CDC stats: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch CDC stats", resp)
         return resp.json()
 
     def publish_cdc(
@@ -601,14 +860,14 @@ class MnemonClient:
             "record": record,
             "old_record": old_record,
         }
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/publish",
             json=payload,
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to publish CDC event: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to publish CDC event", resp)
         return resp.json()
 
     def publish_cdc_event(
@@ -632,7 +891,7 @@ class MnemonClient:
         params = {"table": table, "action": action}
         if replay_since is not None:
             params["replay_since"] = str(replay_since)
-        with _session.get(
+        with self._send("GET", 
             f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/cdc/stream",
             params=params,
             headers={"Accept": "text/event-stream", **self._headers()},
@@ -640,7 +899,7 @@ class MnemonClient:
             timeout=(10, None),
         ) as resp:
             if not resp.ok:
-                raise MnemonException(f"Failed to connect to CDC stream: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+                self._raise_http_error(f"Failed to connect to CDC stream", resp)
             for line in resp.iter_lines():
                 if line:
                     decoded = line.decode("utf-8")
@@ -676,23 +935,23 @@ class MnemonClient:
     def create_snapshot(self, tenant_id: str, name: Optional[str] = None, branch_id: str = "main") -> Dict[str, Any]:
         """Create a point-in-time snapshot of a database cluster branch."""
         payload = {"name": name or f"snap_{tenant_id}", "branch_id": branch_id}
-        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", json=payload, headers=self._idem_headers(), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", json=payload, headers=self._idem_headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to create snapshot: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to create snapshot", resp)
         return resp.json()
 
     def list_snapshots(self, tenant_id: str) -> List[Dict[str, Any]]:
         """List all snapshots taken on a database cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to list snapshots: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to list snapshots", resp)
         return resp.json().get("snapshots", [])
 
     def get_pitr_timelines(self, tenant_id: str) -> Dict[str, Any]:
         """Retrieve available WAL archiving timelines and PITR restoration windows."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/timelines", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/timelines", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch PITR timelines: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch PITR timelines", resp)
         return resp.json()
 
     def restore_pitr(self, tenant_id: str, target_branch: str, target_lsn: Optional[int] = None) -> Dict[str, Any]:
@@ -700,58 +959,58 @@ class MnemonClient:
         payload = {"target_branch": target_branch}
         if target_lsn is not None:
             payload["target_lsn"] = target_lsn
-        resp = _session.post(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/restore", json=payload, headers=self._idem_headers(), timeout=self._t(30))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/restore", json=payload, headers=self._idem_headers(), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"Failed to restore PITR branch: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to restore PITR branch", resp)
         return resp.json()
 
     def get_branch_lineage(self, tenant_id: str) -> Dict[str, Any]:
         """Display visual DAG tree and ancestry of database branches."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/lineage", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/lineage", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch branch lineage: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch branch lineage", resp)
         return resp.json()
 
     def reconcile_schema(self, tenant_id: str, branch: str, target_branch: str = "main") -> Dict[str, Any]:
         """Perform 3-way schema reconciliation before merging branch into target."""
         payload = {"target_branch": target_branch}
-        resp = _session.post(
-            f"{self.api_url}/v1/projects/{tenant_id}/branches/{branch}/reconcile",
+        resp = self._send("POST", 
+            f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/branches/{quote(branch, safe='')}/reconcile",
             json=payload,
             headers=self._headers(),
             timeout=30
         )
         if not resp.ok:
-            raise MnemonException(f"Failed to reconcile schema: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to reconcile schema", resp)
         return resp.json()
 
     def get_query_advisor(self, tenant_id: str) -> Dict[str, Any]:
         """Inspect slow queries, circuit breaker status, and FinOps index recommendations."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/queries/advisor", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/queries/advisor", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch query advisor: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch query advisor", resp)
         return resp.json()
 
     def start_import(self, tenant_id: str, source_url: str) -> Dict[str, Any]:
         """Initiate database import from Neon or Supabase."""
         payload = {"source_url": source_url}
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/import", json=payload, headers=self._idem_headers(), timeout=self._t(30))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/import", json=payload, headers=self._idem_headers(), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"Failed to initiate import: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to initiate import", resp)
         return resp.json()
 
     def get_import_status(self, tenant_id: str) -> Dict[str, Any]:
         """Query current progress and replication lag of active database import."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/import/status", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/import/status", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch import status: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch import status", resp)
         return resp.json()
 
     def cutover_import(self, tenant_id: str) -> Dict[str, Any]:
         """Complete cutover and route read/write traffic to Mnemon-DB."""
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/import/cutover", headers=self._idem_headers(), timeout=self._t(30))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/import/cutover", headers=self._idem_headers(), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"Failed to execute cutover: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to execute cutover", resp)
         return resp.json()
 
     def configure_vector_quantization(
@@ -771,16 +1030,16 @@ class MnemonClient:
             "quantization_type": quantization_type,
             "disk_spill": disk_spill
         }
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/vector/quantize", json=payload, headers=self._idem_headers(), timeout=self._t(30))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/vector/quantize", json=payload, headers=self._idem_headers(), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"Failed to configure vector quantization: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to configure vector quantization", resp)
         return resp.json()
 
     def get_vector_quantization_stats(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch memory savings and vector indexing stats across cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/vector/stats", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/vector/stats", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch vector quantization stats: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch vector quantization stats", resp)
         return resp.json()
 
     def configure_scaling(
@@ -802,9 +1061,9 @@ class MnemonClient:
             payload["scale_to_zero_enabled"] = scale_to_zero_enabled
         if tier is not None:
             payload["tier"] = tier
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/scaling", json=payload, headers=self._idem_headers(), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/scaling", json=payload, headers=self._idem_headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to configure scaling: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to configure scaling", resp)
         return resp.json()
 
     def kill_query(
@@ -821,47 +1080,47 @@ class MnemonClient:
             payload["query_id"] = query_id
         if duration_sec is not None:
             payload["duration_sec"] = duration_sec
-        resp = _session.post(f"{self.api_url}/v1/admin/queries/kill", json=payload, headers=self._guard_admin("/v1/admin/queries/kill"), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/admin/queries/kill", json=payload, headers=self._guard_admin("/v1/admin/queries/kill"), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to terminate query: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to terminate query", resp)
         return resp.json()
 
     def reap_branches(self, max_age_hours: int = 24, dry_run: bool = False) -> Dict[str, Any]:
         """Prune and reclaim storage extents from orphaned ephemeral branches."""
         payload = {"max_age_hours": max_age_hours, "dry_run": dry_run}
-        resp = _session.post(f"{self.api_url}/v1/admin/branches/reap", json=payload, headers=self._guard_admin("/v1/admin/branches/reap"), timeout=self._t(30))
+        resp = self._send("POST", f"{self.api_url}/v1/admin/branches/reap", json=payload, headers=self._guard_admin("/v1/admin/branches/reap"), timeout=self._t(30))
         if not resp.ok:
-            raise MnemonException(f"Failed to reap branches: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to reap branches", resp)
         return resp.json()
 
     def quarantine_tenant(self, tenant_id: str, reason: str = "Emergency Security Quarantine", freeze_sandboxes: bool = True) -> Dict[str, Any]:
         """Isolate a tenant database cluster and revoke active tokens."""
         payload = {"reason": reason, "freeze_sandboxes": freeze_sandboxes}
-        resp = _session.post(f"{self.api_url}/v1/admin/tenants/{tenant_id}/quarantine", json=payload, headers=self._guard_admin("/v1/admin/tenants/quarantine"), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/admin/tenants/{quote(tenant_id, safe='')}/quarantine", json=payload, headers=self._guard_admin("/v1/admin/tenants/quarantine"), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to quarantine tenant: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to quarantine tenant", resp)
         return resp.json()
 
     def unquarantine_tenant(self, tenant_id: str) -> Dict[str, Any]:
         """Release a tenant database cluster from quarantine."""
-        resp = _session.post(f"{self.api_url}/v1/admin/tenants/{tenant_id}/unquarantine", headers=self._guard_admin("/v1/admin/tenants/unquarantine"), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/admin/tenants/{quote(tenant_id, safe='')}/unquarantine", headers=self._guard_admin("/v1/admin/tenants/unquarantine"), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to unquarantine tenant: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to unquarantine tenant", resp)
         return resp.json()
 
     def get_ip_allowlist(self, tenant_id: str) -> Dict[str, Any]:
         """Fetch network CIDR security allowlist for a database cluster."""
-        resp = _session.get(f"{self.api_url}/v1/projects/{tenant_id}/ip-allowlist", headers=self._headers(), timeout=self._t(15))
+        resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/ip-allowlist", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to fetch IP allowlist: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to fetch IP allowlist", resp)
         return resp.json()
 
     def update_ip_allowlist(self, tenant_id: str, cidrs: List[str]) -> Dict[str, Any]:
         """Update network CIDR security allowlist for a database cluster."""
         payload = {"enabled": True, "allowed_ips": cidrs}
-        resp = _session.post(f"{self.api_url}/v1/projects/{tenant_id}/ip-allowlist", json=payload, headers=self._idem_headers(), timeout=self._t(15))
+        resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/ip-allowlist", json=payload, headers=self._idem_headers(), timeout=self._t(15))
         if not resp.ok:
-            raise MnemonException(f"Failed to update IP allowlist: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Failed to update IP allowlist", resp)
         return resp.json()
 
     def set_tenant_context(self, tenant_id: str) -> Dict[str, Any]:
@@ -908,14 +1167,14 @@ class MnemonClient:
             "tenant_id": tenant_id,
             "command": [command.upper()] + [str(a) for a in args],
         }
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/redis/tenants/query",
             json=payload,
             headers=self._headers(),
             timeout=self._t(10),
         )
         if not resp.ok:
-            raise MnemonException(f"Redis command failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Redis command failed", resp)
         return resp.json()
 
     def mongo_query(
@@ -945,20 +1204,20 @@ class MnemonClient:
             expression = f"db.{collection}.countDocuments({json.dumps(flt)})"
         else:
             expression = f"db.{collection}.find({json.dumps(flt)}).toArray()"
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/mongodb/tenants/query",
             json={"tenant_id": tenant_id, "query": expression},
             headers=self._headers(),
             timeout=self._t(20),
         )
         if not resp.ok:
-            raise MnemonException(f"Mongo query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Mongo query failed", resp)
         return resp.json()
 
     def _ensure_qdrant_collection(self, tenant_id: str, collection: str, vector_size: int) -> None:
         """Create the Qdrant collection if missing (409/already-exists and transport errors are ignored; the points call reports real errors)."""
         try:
-            _session.post(
+            self._send("POST", 
                 f"{self.api_url}/v1/qdrant/tenants/proxy",
                 json={
                     "tenant_id": tenant_id,
@@ -983,7 +1242,7 @@ class MnemonClient:
     ) -> Dict[str, Any]:
         """Execute SIMD-accelerated HNSW vector similarity search on Qdrant with optional quantization."""
         try:
-            _session.post(
+            self._send("POST", 
                 f"{self.api_url}/v1/qdrant/tenants",
                 json={"tenant_id": tenant_id, "max_memory_mb": 64},
                 headers=self._headers(),
@@ -999,7 +1258,7 @@ class MnemonClient:
         }
         if filter is not None:
             body["filter"] = filter
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/qdrant/tenants/proxy",
             json={
                 "tenant_id": tenant_id,
@@ -1011,7 +1270,7 @@ class MnemonClient:
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"Vector search failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Vector search failed", resp)
         return resp.json()
 
     def vector_upsert(
@@ -1022,7 +1281,7 @@ class MnemonClient:
     ) -> Dict[str, Any]:
         """Upsert vector embeddings and associated payload metadata into a Qdrant vector collection."""
         try:
-            _session.post(
+            self._send("POST", 
                 f"{self.api_url}/v1/qdrant/tenants",
                 json={"tenant_id": tenant_id, "max_memory_mb": 64},
                 headers=self._headers(),
@@ -1037,7 +1296,7 @@ class MnemonClient:
         except Exception:
             pass
         self._ensure_qdrant_collection(tenant_id, collection, _vsize)
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/qdrant/tenants/proxy",
             json={
                 "tenant_id": tenant_id,
@@ -1049,12 +1308,12 @@ class MnemonClient:
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Vector upsert failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Vector upsert failed", resp)
         return resp.json()
 
     def sqlite_provision(self, tenant_id: str) -> Dict[str, Any]:
         """Provision an isolated embedded SQLite tenant database."""
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/sqlite/tenants",
             json={"tenant_id": tenant_id},
             headers=self._headers(),
@@ -1062,7 +1321,7 @@ class MnemonClient:
         )
         if resp.status_code in (200, 201):
             return resp.json()
-        raise MnemonException(f"SQLite provision failed ({resp.status_code}): {resp.text}", status_code=resp.status_code, response_body=resp.text)
+        self._raise_http_error(f"SQLite provision failed ({resp.status_code})", resp)
 
     def sqlite_query(self, tenant_id: str, sql: str, mask_pii: bool = False) -> Dict[str, Any]:
         """Execute an embedded SQLite query on an isolated single-file zero-daemon database branch."""
@@ -1071,39 +1330,39 @@ class MnemonClient:
             "query": sql,
             "mask_pii": mask_pii,
         }
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/sqlite/tenants/query",
             json=payload,
             headers=self._headers(),
             timeout=self._t(15),
         )
         if not resp.ok:
-            raise MnemonException(f"SQLite query failed: {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"SQLite query failed", resp)
         return resp.json()
 
     # ── 6-DB Project Studio Endpoints ──────────────────────────────────────
 
     def _project_studio_post(self, project_id: str, suffix: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        resp = _session.post(
+        resp = self._send("POST", 
             f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/{suffix}",
             json=payload,
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Mnemon {suffix} failed ({resp.status_code}): {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Mnemon {suffix} failed ({resp.status_code})", resp)
         return resp.json()
 
     def _project_studio_get(self, project_id: str, suffix: str, branch: Optional[str] = None) -> Dict[str, Any]:
         params = {"branch": branch} if branch else None
-        resp = _session.get(
+        resp = self._send("GET", 
             f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/{suffix}",
             params=params,
             headers=self._headers(),
             timeout=self._t(30),
         )
         if not resp.ok:
-            raise MnemonException(f"Mnemon {suffix} failed ({resp.status_code}): {resp.text}", status_code=resp.status_code, response_body=resp.text)
+            self._raise_http_error(f"Mnemon {suffix} failed ({resp.status_code})", resp)
         return resp.json()
 
     def mysql_query(self, project_id: str, query: str, branch: Optional[str] = None) -> Dict[str, Any]:
@@ -1166,7 +1425,7 @@ class MnemonClient:
 
     def get_metrics_catalog(self) -> Any:
         """Fetch Mnemon metrics catalog (GET /v1/metrics/catalog)."""
-        resp = _session.get(f"{self.api_url}/v1/metrics/catalog", headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/metrics/catalog", headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
             self._raise_http_error("Failed to fetch metrics catalog", resp)
         return resp.json()
@@ -1174,7 +1433,7 @@ class MnemonClient:
     def get_metrics_branches(self, tenant_id: Optional[str] = None) -> Any:
         """Fetch Mnemon branch metrics (GET /v1/metrics/branches)."""
         params = {"tenant_id": tenant_id} if tenant_id else {}
-        resp = _session.get(f"{self.api_url}/v1/metrics/branches", params=params, headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/metrics/branches", params=params, headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
             self._raise_http_error("Failed to fetch branch metrics", resp)
         return resp.json()
@@ -1182,14 +1441,14 @@ class MnemonClient:
     def get_metrics_snapshots(self, tenant_id: Optional[str] = None) -> Any:
         """Fetch Mnemon snapshot metrics (GET /v1/metrics/snapshots)."""
         params = {"tenant_id": tenant_id} if tenant_id else {}
-        resp = _session.get(f"{self.api_url}/v1/metrics/snapshots", params=params, headers=self._headers(), timeout=self._t(10))
+        resp = self._send("GET", f"{self.api_url}/v1/metrics/snapshots", params=params, headers=self._headers(), timeout=self._t(10))
         if not resp.ok:
             self._raise_http_error("Failed to fetch snapshot metrics", resp)
         return resp.json()
 
     def get_project_metrics(self, project_id: str) -> Dict[str, Any]:
         """Fetch project-level Mnemon metrics overview (GET /v1/projects/{id}/metrics/overview)."""
-        resp = _session.get(
+        resp = self._send("GET", 
             f"{self.api_url}/v1/projects/{quote(project_id, safe='')}/metrics/overview",
             headers=self._headers(),
             timeout=self._t(10),

@@ -1,6 +1,6 @@
 # Nephis TypeScript SDK
 
-Package: `nephis`. This package exports product-specific clients. Use `EschatonClient` for code execution, `ThanatonClient` for Thanaton APIs, and `MnemonClient` for Mnemon APIs. Examples here avoid claiming that every server-side operation is enabled.
+Package: `nephis`. This package exports product-specific clients. Use `EschatonClient` for code execution, `ThanatonClient` for Thanaton APIs, and `MnemonClient` for Mnemon APIs. Examples here avoid claiming that every server-side operation is enabled. Execution is ephemeral — code in, execute, done — with copies/branches created on demand from a base/parent and released after use (Nephis Execute for ephemeral runs; Nephis Preview for hosted copies); trial and paid keys have the same features, only credit balance and limits differ.
 
 ## Install
 
@@ -41,7 +41,8 @@ Mnemon methods use project-scoped routes under `/v1/projects/{id}/...`. The curr
 ## Launch capability list
 
 The release surface is an allowlist, not a catalogue of every method in the code.
-The MCP tool allowlist (29 tools) is the canonical boundary; see
+The MCP tool allowlist (95 enabled tools; unverified capabilities are gated
+fail-closed) is the canonical boundary; see
 `docs/platform/LAUNCH_TOOL_LIST.md`. This SDK exposes the same capabilities through its
 clients, for example:
 
@@ -75,4 +76,4 @@ Full evidence and the re-enable checklist are in `docs/platform/LAUNCH_TOOL_LIST
 
 Performance figures, pricing, supported language IDs, and tool catalogs can
 change. Use the live language endpoint and rate card rather than stale values.
-`spawnSandbox` proves a project/sandbox record, not by itself a Firecracker VM.
+`spawnSandbox` proves a project/sandbox record, not by itself a production sandbox. Thanaton is a single-process copy-deployment design-partner preview, not a purchasable microVM plan.

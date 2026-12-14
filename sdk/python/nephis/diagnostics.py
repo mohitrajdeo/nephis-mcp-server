@@ -15,6 +15,14 @@ from typing import Any, Dict, List, Optional
 
 from .auth import _DEFAULT_SSL_CTX, resolve_api_key, resolve_base_url
 from .license import LicenseAuthority
+from .exceptions import APIError
+from ._obs import (
+    emit_debug_event,
+    extract_error_fields,
+    extract_warnings,
+    generate_request_id,
+    get_header_ci,
+)
 
 
 def _read(path: Path, limit: int = 1024 * 1024) -> Dict[str, Any]:
@@ -97,11 +105,14 @@ def _probe_gateway_raw(
     body: Optional[Dict[str, Any]] = None,
     api_key: str = "",
     timeout: float = 15.0,
+    request_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     url = f"{base_url.rstrip('/')}{endpoint}"
+    sent_req_id = request_id or generate_request_id("diag")
     headers: Dict[str, str] = {
         "Accept": "application/json",
         "User-Agent": "nephis-python-sdk/1.1.1",
+        "X-Request-ID": sent_req_id,
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -113,16 +124,19 @@ def _probe_gateway_raw(
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
     started = time.monotonic()
+    emit_debug_event(None, {"phase": "request", "service": "nephis", "method": method.upper(), "url": url, "request_id": sent_req_id})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_DEFAULT_SSL_CTX) as resp:
             latency_ms = int((time.monotonic() - started) * 1000)
-            req_id = resp.headers.get("X-Request-ID") or resp.headers.get("x-request-id") or ""
+            req_id = get_header_ci(resp.headers, "X-Request-ID") or sent_req_id
             raw_body = resp.read().decode("utf-8", errors="replace")
             parsed = None
             try:
                 parsed = json.loads(raw_body) if raw_body.strip() else None
             except Exception:
                 parsed = None
+            warnings = extract_warnings(headers=resp.headers, body=parsed)
+            emit_debug_event(None, {"phase": "response", "service": "nephis", "method": method.upper(), "url": url, "status_code": resp.status, "duration_ms": latency_ms, "request_id": req_id, "warnings": warnings})
             return {
                 "ok": 200 <= resp.status < 300,
                 "http_status": resp.status,
@@ -130,37 +144,104 @@ def _probe_gateway_raw(
                 "request_id": req_id,
                 "raw_body": raw_body,
                 "data": parsed,
+                "warnings": warnings,
                 "network_error": None,
             }
     except urllib.error.HTTPError as e:
         latency_ms = int((time.monotonic() - started) * 1000)
-        req_id = (e.headers.get("X-Request-ID") or e.headers.get("x-request-id") or "") if e.headers else ""
         raw_body = e.read().decode("utf-8", errors="replace")
+        info = extract_error_fields(e.code, raw_body, headers=e.headers, sent_request_id=sent_req_id, service="nephis")
         parsed = None
         try:
             parsed = json.loads(raw_body) if raw_body.strip() else None
         except Exception:
             parsed = None
+        emit_debug_event(None, {"phase": "error", "service": "nephis", "method": method.upper(), "url": url, "status_code": e.code, "duration_ms": latency_ms, "request_id": info["request_id"], "error_code": info["error_code"], "warnings": info["warnings"]})
         return {
             "ok": False,
             "http_status": e.code,
             "latency_ms": latency_ms,
-            "request_id": req_id,
+            "request_id": info["request_id"],
+            "error_code": info["error_code"],
+            "remediation": info["remediation"],
+            "warnings": info["warnings"],
             "raw_body": raw_body,
             "data": parsed,
             "network_error": None,
         }
     except Exception as e:
         latency_ms = int((time.monotonic() - started) * 1000)
+        emit_debug_event(None, {"phase": "error", "service": "nephis", "method": method.upper(), "url": url, "status_code": 0, "duration_ms": latency_ms, "request_id": sent_req_id, "error_code": "NETWORK_ERROR"})
         return {
             "ok": False,
             "http_status": 0,
             "latency_ms": latency_ms,
-            "request_id": "",
+            "request_id": sent_req_id,
+            "error_code": "NETWORK_ERROR",
+            "warnings": [],
             "raw_body": "",
             "data": None,
             "network_error": str(e),
         }
+
+
+def fetch_recent_logs(
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    *,
+    project: Optional[str] = None,
+    limit: Optional[int] = None,
+    timeout: float = 15.0,
+    service: str = "nephis",
+) -> Dict[str, Any]:
+    """Fetch recent tenant-scoped logs from GET /api/v1/logs/recent.
+
+    Raises APIError with full observability fields on non-2xx or network failures.
+    """
+    resolved_url = (base_url or resolve_base_url()).rstrip("/")
+    resolved_key = (api_key if api_key is not None else (resolve_api_key() or "")).strip()
+    params: Dict[str, str] = {}
+    if project:
+        params["project"] = str(project).strip()
+    if limit is not None:
+        params["limit"] = str(int(limit))
+    qs = "?" + urllib.parse.urlencode(params) if params else ""
+    res = _probe_gateway_raw(
+        resolved_url,
+        f"/api/v1/logs/recent{qs}",
+        method="GET",
+        api_key=resolved_key,
+        timeout=timeout,
+    )
+    if not res["ok"]:
+        status = res["http_status"] or 0
+        raw = res["network_error"] or res["raw_body"] or f"HTTP {status}"
+        raise APIError(
+            raw,
+            status_code=status,
+            response_body=res["raw_body"] or "",
+            request_id=res.get("request_id", ""),
+            error_code=res.get("error_code", "NETWORK_ERROR" if status == 0 else ""),
+            remediation=res.get("remediation", ""),
+            service=service,
+            warnings=res.get("warnings") or [],
+        )
+    for _w in (res.get("warnings") or []):
+        print(f"Warning: {_w}", file=sys.stderr)
+    data = res["data"]
+    if isinstance(data, dict):
+        out = dict(data)
+        if res.get("request_id") and "request_id" not in out:
+            out["request_id"] = res["request_id"]
+        if res.get("warnings"):
+            out["_warnings"] = list(res["warnings"])
+        return out
+    return {
+        "logs": data if isinstance(data, list) else [],
+        "raw_body": res["raw_body"],
+        "request_id": res.get("request_id", ""),
+        **({"_warnings": res["warnings"]} if res.get("warnings") else {}),
+    }
 
 
 def run_doctor(
