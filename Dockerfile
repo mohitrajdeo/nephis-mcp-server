@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for NEPHIS MCP Server on Glama / Remote MCP
-FROM node:22-alpine AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ COPY src/ ./src/
 RUN npm run build
 
 # Production Runner Stage
-FROM node:22-alpine AS runner
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 
 WORKDIR /app
 
@@ -28,6 +28,10 @@ RUN npm ci --omit=dev
 
 # Copy compiled JavaScript output
 COPY --from=builder /app/dist ./dist
+
+RUN chown -R node:node /app
+
+USER node
 
 # Run the MCP Server via stdio
 ENTRYPOINT ["node", "dist/index.js"]

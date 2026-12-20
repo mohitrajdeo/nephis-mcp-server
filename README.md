@@ -1,191 +1,155 @@
 # NEPHIS MCP Server (`nephis-mcp-server`)
 
-Model Context Protocol server for the **physically verified** NEPHIS launch surface.
-It exposes 91 tenant-scoped tools by default — or 95 tools when `NEPHIS_ADMIN_SECRET` / `THANATON_ADMIN_SECRET` is configured (adding 4 admin fleet tools: `thanaton_fleet_metrics`, `thanaton_fleet_projects`, `thanaton_fleet_deployments`, `thanaton_fleet_snapshots`). Breakdown: thanaton 28, mnemon 23, eschaton 8, nephis 35, command_events 1. Tools without live proof are gated fail-closed: they are absent
-from `tools/list`, and calling one returns an explicit `isError` message instead of a
-stub, fixed value, or fabricated success. Nephis is ephemeral execution — code in,
-execute, done — with copies/branches created on demand from a base/parent and
-released after use (Nephis Execute for ephemeral runs; Nephis Preview for hosted
-copies); trial and paid keys have the same features, only credit balance and
-limits differ.
+Production Model Context Protocol (MCP) server for the **NEPHIS 3-Product Suite**:
+- **Eschaton** — sandboxed code execution, asymptotic complexity profiling, ASan/UBSan/LSan memory diagnostics, DBMS/FileIO/SpecialJudge grading.
+- **Thanaton** — copy-deployment sandboxes, lab branching, single-call X-Ray, live `main` vs branch compare-probes, 6-ring Linux kernel isolation telemetry, and lifecycle checkpoints.
+- **Mnemon** — 6-engine branchable databases (PostgreSQL, MySQL, MongoDB, Redis, SQLite, Qdrant), WarmSchemaPool telemetry, bounded branch row-diffs, snapshots, and 1-call resets.
 
-No performance number, free-tier promise, or "100% compatible" claim is made here.
-Measure on your own workload and read the raw proof before making a purchase decision.
+**Lean by default (`--profile=labs`, 22 curated tools `<= 25`)** so Cursor, Claude Desktop, and Windsurf get fast, high-accuracy tool selection on first install without flooding LLM context. Switch to `--profile=coding-agent` (21 tools) for autonomous coding sandboxes, or opt into the full surface (120 enabled tools) with `--profile=full` or `--tools=all`. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returns **dual output** (compact summary in `content` + bounded typed JSON in `structuredContent`), **fails closed** on HTTP/auth/toolchain errors (`isError: true` with real status, `request_id`, and remediation), and **scrubs secrets** (API keys, DB passwords in URLs, Bearer headers, JWTs) from all outputs and logs.
 
-- Public gateway: https://nephis.theeducode.com
-- Frozen 10-question proof: https://eschaton.theeducode.com/proof
-- Scoped trial (200 CR, 100/day, 10 RPS, 30 days): https://eschaton.theeducode.com/trial
-- Release evidence: `docs/platform/RELEASE_GATING_2026-11-29.md`, `docs/platform/LAUNCH_TOOL_LIST.md`
-  and `docs/database/MNEMON_6DB_LIVE_2026-11-29.md` (six live database engines)
+No performance number, free-tier promise, or synthetic latency is claimed here. Measure on your own workload against the live gateway (`https://nephis.theeducode.com`).
 
-## Install and configure
+---
 
-Set `NEPHIS_API_KEY` to a provider-issued key. Check the authenticated account and
-the current rate card through the gateway; this package grants no credits and
-invents no balance.
+## 1-Paste Setup (Cursor & Claude Desktop)
 
-### Claude Desktop / Cursor / Windsurf / Cline
+### 1. Claude Desktop (`claude_desktop_config.json`)
 
 ```json
 {
   "mcpServers": {
     "nephis": {
       "command": "npx",
-      "args": ["-y", "nephis-mcp-server@1.1.3"],
+      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=labs"],
       "env": {
         "NEPHIS_API_KEY": "mrd_live_YOUR_KEY",
-        "NEPHIS_BASE_URL": "https://nephis.theeducode.com"
+        "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
       }
     }
   }
 }
 ```
 
-Stdio transport. The same config works for other MCP clients; use the `nephis-mcp`
-or `nephis-mcp-server` binary if installed globally.
+### 2. Cursor (`.cursor/mcp.json`)
 
-### CLI discovery flags
+```json
+{
+  "mcpServers": {
+    "nephis": {
+      "command": "npx",
+      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=coding-agent"],
+      "env": {
+        "NEPHIS_API_KEY": "mrd_live_YOUR_KEY",
+        "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
+      }
+    }
+  }
+}
+```
+
+**Remote Streamable HTTP:**
+```json
+{
+  "mcpServers": {
+    "nephis-http": {
+      "url": "https://nephis.theeducode.com/mcp",
+      "headers": {
+        "Authorization": "Bearer mrd_live_YOUR_KEY"
+      }
+    }
+  }
+}
+```
+
+### 3. VS Code (`.vscode/mcp.json`)
+
+```json
+{
+  "inputs": [
+    {
+      "id": "nephis-api-key",
+      "type": "promptString",
+      "description": "NEPHIS API Key",
+      "password": true
+    }
+  ],
+  "servers": {
+    "nephis": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=labs"],
+      "env": {
+        "NEPHIS_API_KEY": "${input:nephis-api-key}",
+        "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Environment Variables & Curated Profiles
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `NEPHIS_API_KEY` | Yes | — | Provider-issued API key (or stored in `~/.nephis/credentials.json`). |
+| `NEPHIS_GATEWAY_URL` | No | `https://nephis.theeducode.com` | Unified NEPHIS gateway base URL (`NEPHIS_BASE_URL` also accepted). |
+| `NEPHIS_MCP_PROFILE` | No | `labs` | Curated MCP profile: `labs` (22 tools, default), `coding-agent` (21 tools), or `full` (all enabled tools). Overridden by `--profile=...`. |
+| `NEPHIS_MCP_TOOLS` | No | — | Product suite filter: `all`, `eschaton`, `thanaton`, `mnemon`, `labs`, or comma-separated (e.g., `thanaton,mnemon`). Overridden by `--profile` / `--tools`. |
+| `THANATON_API_URL` | No | `NEPHIS_GATEWAY_URL` | Optional override for Thanaton compute control plane. |
+| `MNEMON_API_URL` | No | `https://db.theeducode.com` | Optional override for Mnemon database control plane. |
+| `ESCHATON_API_URL` | No | `NEPHIS_GATEWAY_URL` | Optional override for Eschaton execution API. |
+| `NEPHIS_ADMIN_SECRET` | No | — | Optional operator secret enabling 4 admin fleet tools (visible in `--profile=full` / `--tools=all`). |
+
+### CLI Flags
 
 ```bash
+# Default lean profile: 22 curated lab, DB, grading, and verification tools
+npx -y nephis-mcp-server@1.1.3
+npx -y nephis-mcp-server@1.1.3 --profile=labs
+
+# Lean coding-agent profile: 21 curated sandbox, checkpoint, SQL, and diagnostics tools
+npx -y nephis-mcp-server@1.1.3 --profile=coding-agent
+
+# Opt-in full tool catalog (power users)
+npx -y nephis-mcp-server@1.1.3 --profile=full
+npx -y nephis-mcp-server@1.1.3 --tools=all
+
+# Single product suite filters (keeps core platform auth/health/doctor tools active)
+npx -y nephis-mcp-server@1.1.3 --tools=eschaton
+npx -y nephis-mcp-server@1.1.3 --tools=thanaton
+npx -y nephis-mcp-server@1.1.3 --tools=mnemon
+npx -y nephis-mcp-server@1.1.3 --tools=labs
+
+# CLI help & version
 npx -y nephis-mcp-server@1.1.3 --help
 npx -y nephis-mcp-server@1.1.3 --version
 ```
 
-## Platform Mode Contracts
+---
 
-1. **Tiered DB Isolation (`isolation_mode`):**
-   - `"logical"` *(default, all tiers; `"database"` normalizes to `"logical"`)*: Schema/namespace isolation inside the shared parent engine (near-zero extra daemon RAM).
-   - `"process"` *(paid tiers only)*: Physical Copy-on-Write (`PGDATA` reflink) + dedicated DB process, port, and cgroup. Free-tier requests for `"process"` are rejected with HTTP `402` or `403`.
-   - Recorded across `mnemon_branches`, `deployment_branches`, and `lab_db_bindings`.
-2. **Execution Mode (`execution_mode`):**
-   - Only `"sandbox"` is supported across `thanaton_spawn_sandbox`, `thanaton_create_project`, `thanaton_deploy_code`, and `eschaton_execute_routed`.
-   - Legacy Firecracker MicroVM (`"vm"` / `"microvm"`) execution mode is dropped and rejected with HTTP `400`.
-3. **Eschaton & Lab Grant Scopes (`database_grants.scope`):**
-   - `"fork_read"` — Grantee can fork a branch and run SQL/app workloads; calling `/grade` is rejected with HTTP `403`.
-   - `"fork_grade"` — Grantee can fork a branch, run workloads, and submit their own branch (not `main`) to `/grade`. Default for `lab_*` databases; non-lab databases default to `"fork_read"`.
-4. **Multi-Engine Branching HTTP Contract (`mnemon_create_branch`):**
-   - `postgres`, `mysql`, `mariadb` -> `POST /v1/tenants/branch` with `{"tenant_id", "new_branch", "parent_branch", "target_lsn", "engine", "isolation_mode"}`.
-   - `sqlite`, `redis`, `mongodb`, `qdrant` -> `POST /v1/{engine}/tenants/branch` with `{"parent_tenant", "tenant_id", "new_branch", "parent_branch", "engine", "isolation_mode"}` (where `parent_tenant` is `parent_branch` if non-empty and not `"main"`, otherwise `tenant_id`).
+## Composite Workflow Tools (Wave 14)
 
-## Agent Quickstart Workflows
+- **`nephis_quickstart_lab`** — Creates a course lab from a starter pack (`POST /v1/labs`), provisions a student branch (`POST /v1/labs/{id}/branches`), and verifies lab readiness (`GET /v1/labs/{id}`) in one MCP tool call with `Idempotency-Key` headers and fail-closed step error propagation.
+- **`nephis_verify_webhook_receipt`** — Offline constant-time HMAC-SHA256 verification (`crypto.timingSafeEqual`) for NEPHIS `X-Nephis-Signature` (`sha256=<hex>`) webhook receipts. Never makes network calls and never echoes the signing secret.
 
-1. **Auth & Health Check:** Call `nephis_whoami` -> `nephis_health` -> `nephis_readyz` -> `nephis_account` (confirm tenant ID, tier, and credit balance).
-2. **Project & Sandbox Lifecycle:** `thanaton_list_projects` -> `thanaton_create_project` (`execution_mode: "sandbox"`) -> `thanaton_deploy_code` -> `thanaton_get_logs` -> `thanaton_stop_project` / `thanaton_destroy_sandbox`.
-3. **Database Branching & SQL:** `mnemon_list_tenants` -> `mnemon_create_branch` (`isolation_mode: "logical"` or paid `"process"`) -> `mnemon_execute_sql` (or `mnemon_sqlite_query` / `mnemon_redis_command` / `mnemon_mongo_query` / `mnemon_qdrant_query`) -> `mnemon_delete_tenant` for cleanup.
-4. **Routed Code Execution & Grading:** `eschaton_preflight_check` -> `eschaton_execute_routed` (safe code runs in Eschaton; OS-level code falls back to a Thanaton `sandbox`; DBMS + `db_backend: "mnemon"` runs on Mnemon) -> `eschaton_dbms_eval`.
+---
 
-## Error & Remediation Contract
+## Product Tool Suites & High-Signal Tools
 
-Upstream HTTP errors are never swallowed or turned into fabricated successes. Failed tool calls set `isError: true` and return structured JSON containing `error`, `status_code`, `request_id`, `service`, `raw_body`, and `remediation` (plus `error_code` and `retry_after` when present):
+### 1. Eschaton (`--tools=eschaton`)
+- **`eschaton_diagnostics_run`** *(alias: `eschaton_diagnostics`)* — Unified structured diagnostics run (`POST /v1/execute`) returning bounded telemetry for `Complexity`, `Sanitizer` / `MemoryProfile`, `DBMS`, `FileIO`, `SpecialJudge`, and `Apex`. Fails closed on missing toolchain binaries (`tool_error`).
+- Includes `eschaton_execute_suite`, `eschaton_execute_routed`, `eschaton_preflight_check`, `eschaton_complexity_profile`, `eschaton_sanitize_check`, `eschaton_dbms_eval`, `eschaton_fileio_eval`, `eschaton_special_judge`, `eschaton_pacing_metrics`.
 
-| HTTP Status | Cause | Actionable Remediation |
-|---|---|---|
-| `400` | Validation error or dropped mode (`execution_mode: "vm"`, invalid `isolation_mode`) | Use `execution_mode: "sandbox"` and `isolation_mode: "logical"` or `"process"`. |
-| `401` | Missing or invalid `NEPHIS_API_KEY` | Verify `NEPHIS_API_KEY` (or `~/.nephis/credentials.json`) via `nephis_whoami`. |
-| `402` | Credits exhausted or paid tier required for `isolation_mode: "process"` | Inspect balance via `nephis_account`, top up, or retry with `isolation_mode: "logical"`. |
-| `403` | Tenant mismatch, free-tier `"process"` rejection, `fork_read` calling `/grade`, or missing `NEPHIS_ADMIN_SECRET` | Switch to `"logical"` on free tier, request `fork_grade` scope for grading, or verify tenant/admin credentials. |
-| `404` | Unknown tenant, project, branch, or endpoint | Confirm IDs via `thanaton_list_projects` or `mnemon_list_tenants`. |
-| `409` | Branch, project slug, or tenant already exists | Choose a unique name or inspect existing resources. |
-| `429` | Rate limit exceeded | Wait for the `Retry-After` interval before retrying. |
-| `500` / `502` / `503` | Upstream or gateway error | Capture `request_id`, check `nephis_health` / `nephis_readyz`, and retry idempotent operations. |
+### 2. Thanaton (`--tools=thanaton` & `--profile=labs`)
+- **`thanaton_lab_xray`** — Single-call lab/branch X-Ray (`GET /api/v1/labs/{lab_id}/xray`).
+- **`thanaton_lab_compare_probe`** — Live `main` vs student-branch HTTP probe diff (`POST /api/v1/labs/{lab_id}/branches/{branch}/compare`).
+- **`thanaton_sandbox_isolation`** — Live Linux kernel isolation telemetry (`GET /api/v1/sandboxes/{sandbox_id}/isolation`).
+- **`thanaton_lab_checkpoints`** — Lifecycle checkpoint history (`GET /api/v1/labs/{lab_id}/branches/{branch}/checkpoints`).
+- Course Labs: `thanaton_create_lab_branch`, `thanaton_reset_lab_branch`, `thanaton_grade_lab_branch`, `thanaton_freeze_lab_branch`, `nephis_autofreeze`.
 
-## Enabled tool list (95)
-
-### Identity, billing, observability, cohorts, jobs, auth and agent env (nephis 35)
-- `nephis_whoami` — authenticated identity and tenant.
-- `nephis_get_wallet` — credit wallet for the authenticated Nephis project (USD and credits, tier and compute limits).
-- `nephis_list_invoices` — invoices for that same Nephis project.
-- `nephis_user_metrics`, `nephis_reliability`, `nephis_health`, `nephis_readyz`, `nephis_account`, `nephis_account_usage`, `nephis_user_quotas`, `nephis_recent_logs`, `nephis_endpoints`, `nephis_rate_card`, `nephis_report_client_log`, `nephis_doctor` — observability, quotas, rate card and diagnostics.
-- `nephis_prewarm_cohort`, `nephis_get_cohort`, `nephis_cohort_fleet`, `nephis_cohort_slot_action`, `nephis_teardown_cohort` — prewarm cohorts (confirm charges via `nephis_rate_card`).
-- `nephis_submit_job`, `nephis_get_job`, `nephis_jobs_leaderboard`, `nephis_runtime_profile`, `nephis_list_mesh_nodes` — bounded grading queue, runtime profiles and node mesh.
-- `nephis_agent_env_up`, `nephis_agent_checkpoint`, `nephis_agent_rollback`, `nephis_agent_speculate` — speculative agent environments (confirm availability via `tools/list`).
-- `nephis_list_api_keys`, `nephis_create_api_key`, `nephis_revoke_api_key`, `nephis_issue_stream_ticket`, `nephis_github_list_repos`, `nephis_github_list_branches` — self-service auth, API keys, stream tickets and GitHub OAuth.
-- `command_events` — server-measured command provenance for the authenticated tenant.
-
-Credit and billing belong to the whole Nephis project, not to Thanaton. The
-legacy names `thanaton_get_wallet` and `thanaton_list_invoices` still dispatch
-for one release as hidden aliases, but they are not advertised in `tools/list`.
-
-### Eschaton execution suites (8)
-- `eschaton_execute_suite` — metered code execution through a named suite.
-- `eschaton_preflight_check` — source preflight verdict.
-- `eschaton_complexity_profile` — instruction/complexity profile.
-- `eschaton_sanitize_check` — memory and hazard detection.
-- `eschaton_dbms_eval` — database-task grading.
-- `eschaton_fileio_eval` — filesystem-task grading.
-- `eschaton_special_judge` — custom checker evaluation.
-- `eschaton_execute_routed` — routed execution (Eschaton/Thanaton sandbox/Mnemon contract).
-
-### Sandbox, project and telemetry (thanaton 28)
-- `thanaton_exec_command` — run a command in a live sandbox (billed per the live rate card).
-- `thanaton_spawn_sandbox` — provision a sandbox/project record.
-- `thanaton_list_projects` — list projects for the authenticated tenant.
-- `thanaton_list_deployments` — list deployments.
-- `thanaton_get_logs` — read deployment logs.
-- `thanaton_deployment_status` — inspect deployment status.
-- `thanaton_inspect_environments` — inspect environments.
-- `thanaton_project_metrics` — project analytics.
-- `thanaton_sandbox_telemetry` — sandbox hardware telemetry.
-- `thanaton_fleet_metrics` — aggregate fleet metrics.
-- `thanaton_fleet_projects` — per-project fleet records.
-- `thanaton_fleet_deployments` — deployment fleet records.
-- `thanaton_fleet_snapshots` — snapshot fleet records.
-- `thanaton_list_sandboxes`, `thanaton_wake_sandbox`, `thanaton_sleep_sandbox`, `thanaton_destroy_sandbox` — sandbox lifecycle (destroy is destructive).
-- `thanaton_create_project`, `thanaton_stop_project`, `thanaton_start_project`, `thanaton_stop_project_branch`, `thanaton_start_project_branch` — project lifecycle.
-- `thanaton_manage_env` — project environment variables.
-- `thanaton_rollback`, `thanaton_promote` — deployment rollback/promotion (destructive: production traffic moves).
-- `thanaton_deploy_code` — deploy code to a project slot (billed per the live rate card; full project deploy 25 CR).
-- `thanaton_slot_metrics` — project slot metrics.
-- `thanaton_reset_workspace` — reset workspace (destructive: contents cleared).
-
-### Mnemon engines and database control (mnemon 23)
-- `mnemon_execute_sql` — PostgreSQL queries.
-- `mnemon_mysql_query` — MySQL/MariaDB queries (uses `mysql_<tenant>` internally).
-- `mnemon_mongo_query` — MongoDB document queries.
-- `mnemon_redis_command` — Redis commands.
-- `mnemon_sqlite_query` — SQLite queries.
-- `mnemon_vector_search` / `mnemon_vector_upsert` — Qdrant vectors.
-- `mnemon_create_tenant` — provision a tenant/engine (quota-enforced).
-- `mnemon_create_branch` — copy-on-write database branch.
-- `mnemon_create_snapshot` / `mnemon_list_snapshots` — snapshot create/list.
-- `mnemon_manage_extensions` — list PostgreSQL extensions.
-- `mnemon_reconcile_schema` — analyse a safe migration.
-- `mnemon_delete_tenant` — delete a tenant (destructive).
-- `mnemon_mysql_tables`, `mnemon_sqlite_tables`, `mnemon_mongodb_collections`, `mnemon_qdrant_collections`, `mnemon_qdrant_query` — engine introspection and query helpers.
-- `mnemon_project_mysql_query`, `mnemon_project_sqlite_query`, `mnemon_project_mongodb_query`, `mnemon_project_redis_command` — project-scoped engine queries.
-
-Total: 28 thanaton_* + 23 mnemon_* + 8 eschaton_* + 35 nephis_* + 1 command_events = 95. The authoritative list is the `ENABLED_TOOLS` set in
-`src/index.ts`; if the prose and the set ever differ, the set wins. All six
-engines were live-verified through the public gateway with tenant separation;
-see `docs/database/MNEMON_6DB_LIVE_2026-11-29.md`.
-
-## Gated, not advertised
-
-Not available on the current deployment: fast batch, volume attach/reap, speculative
-race, preview switching, cluster live metrics, Ananke checkpoints, and the Mnemon
-501/echo surfaces (time travel, branch
-diff, pooler, PITR, import, vector clone/autofreeze/stats, WAL rewind, RLS policy,
-schema introspection, CDC stats). Metrics routes that return 403/404 are also gated.
-
-Calling a gated tool returns: `Capability '<name>' is not enabled on the current
-deployment. It is not available for use and must not be relied on in a purchase
-decision.` No result is fabricated.
-
-## Re-enable checklist
-
-A gated tool may be added to `ENABLED_TOOLS` only after all three hold:
-
-1. A live call against the public gateway returns a real, server-measured result.
-2. Its wiring test passes with a valid scoped key and the correct tenant fixture.
-3. Evidence is recorded in `docs/platform/LAUNCH_TOOL_LIST.md` with the dated observation.
-
-## Honesty notes
-
-- `thanaton_spawn_sandbox` proves a project/sandbox record, not by itself a
-  production sandbox. Thanaton is a single-process copy-deployment
-  design-partner preview, not a purchasable microVM plan; use separate
-  state-preservation evidence for any stronger claim.
-- No fixed latency, RPS, cost saving, residency, certification or unlimited-free
-  claim is made by this package.
-
-License: Apache-2.0. Author: Mohit Raj Deo.
+### 3. Mnemon (`--tools=mnemon`)
+- **`mnemon_db_warm_pool`** — Live WarmSchemaPool telemetry (`GET /v1/projects/{project_id}/schema-pool`).
+- **`mnemon_db_row_diff`** — Bounded branch row-diff (`GET /v1/projects/{project_id}/branches/diff`).
+- 6-engine database tooling (`postgres`, `mysql`, `mongodb`, `redis`, `sqlite`, `qdrant`), branching, snapshots, and WarmSchemaPool operations.

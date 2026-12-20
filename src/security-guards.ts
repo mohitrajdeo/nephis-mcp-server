@@ -1,6 +1,6 @@
 /**
- * Pure input-validation, header-sanitization, idempotency, and bounded
- * response-reading guards for nephis-mcp-server.
+ * Pure input-validation, header-sanitization, SSRF protection, idempotency,
+ * and bounded response-reading guards for nephis-mcp-server.
  */
 
 const STRIPPED_INTERNAL_HEADERS = new Set<string>([
@@ -8,12 +8,22 @@ const STRIPPED_INTERNAL_HEADERS = new Set<string>([
   "x-user-tier",
   "x-internal-gateway",
   "x-internal-gateway-secret",
+  "x-internal-secret",
   "x-nephis-admin-claim",
+  "x-nephis-admin-claim-v2",
   "x-metered-by",
+  "x-peer-stream-secret",
+  "x-thanaton-overspill-hop",
+  "x-thanaton-overspill-source",
+  "x-thanaton-overspill-target",
+  "x-thanaton-overspill-reason",
+  "x-mnemon-overspill-hop",
+  "x-mnemon-overspill-peer",
 ]);
 
 const FORBIDDEN_ENCODED_PATH_RE = /%(?:2e|2f|5c|00|0a|0d)/i;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const COMMAND_FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const MONGO_ALLOWED_ACTIONS = new Set<string>([
   "find",
   "findOne",
@@ -26,6 +36,118 @@ const MONGO_ALLOWED_ACTIONS = new Set<string>([
 export const MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const MAX_PROBE_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_ERROR_BODY_BYTES = 16 * 1024; // 16 KiB
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (
+    !Number.isInteger(a) || !Number.isInteger(b) ||
+    !Number.isInteger(c) || !Number.isInteger(d) ||
+    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
+  ) {
+    return true;
+  }
+  // 0.0.0.0/8 (unspecified / current network)
+  if (a === 0) return true;
+  // 10.0.0.0/8 (RFC1918 private)
+  if (a === 10) return true;
+  // 100.64.0.0/10 (CGNAT / Tailscale / shared address space)
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // 127.0.0.0/8 (loopback)
+  if (a === 127) return true;
+  // 169.254.0.0/16 (link-local & cloud IMDS 169.254.169.254)
+  if (a === 169 && b === 254) return true;
+  // 172.16.0.0/12 (RFC1918 private)
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  // 192.0.0.0/24 (IETF protocol assignments) & 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  // 192.168.0.0/16 (RFC1918 private)
+  if (a === 192 && b === 168) return true;
+  // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast)
+  if (a >= 224) return true;
+  return false;
+}
+
+/**
+ * Returns true if a hostname or IP literal resolves to loopback, link-local /
+ * cloud metadata (IMDS), RFC1918 private networks, CGNAT, or internal DNS
+ * suffixes that must never be targeted by outbound webhook/callback/drain URLs.
+ */
+export function isBlockedSsrfHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!host) return true;
+
+  // Strip IPv6 brackets if present
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (!bare) return true;
+
+  // Well-known local & cloud metadata hostnames
+  if (
+    bare === "localhost" ||
+    bare.endsWith(".localhost") ||
+    bare.endsWith(".local") ||
+    bare.endsWith(".internal") ||
+    bare === "metadata.google.internal" ||
+    bare === "metadata.goog" ||
+    bare === "instance-data"
+  ) {
+    return true;
+  }
+
+  // IPv4 literal (Node's URL parser already normalizes decimal/octal/hex IPv4 to dotted-quad)
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (ipv4Match) {
+    return isBlockedIpv4Octets(
+      Number(ipv4Match[1]),
+      Number(ipv4Match[2]),
+      Number(ipv4Match[3]),
+      Number(ipv4Match[4])
+    );
+  }
+
+  // Reject bare numeric hostnames (e.g. decimal IP bypasses if called directly outside URL())
+  if (/^\d+$/.test(bare) || /^0x[0-9a-f]+$/i.test(bare)) {
+    return true;
+  }
+
+  // IPv6 literals
+  if (bare.includes(":")) {
+    // Strip optional zone index (%eth0)
+    const v6 = bare.split("%")[0];
+    if (v6 === "::" || v6 === "::1" || v6 === "0:0:0:0:0:0:0:1" || v6 === "0:0:0:0:0:0:0:0") {
+      return true;
+    }
+    // IPv4-mapped IPv6 in dotted form: ::ffff:169.254.169.254
+    const mappedDot = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(v6);
+    if (mappedDot) {
+      return isBlockedIpv4Octets(
+        Number(mappedDot[1]),
+        Number(mappedDot[2]),
+        Number(mappedDot[3]),
+        Number(mappedDot[4])
+      );
+    }
+    // IPv4-mapped IPv6 in normalized hex form (what Node's URL produces): ::ffff:a9fe:a9fe
+    const mappedHex = /^::ffff:([0-9a-f]{1,4})\x3a([0-9a-f]{1,4})$/i.exec(v6);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isBlockedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+    }
+    // Unique local (fc00::/7 -> fc.. / fd..), link-local (fe80::/10 -> fe8..feb), multicast (ff00::/8)
+    const firstHextet = v6.split(":")[0];
+    if (firstHextet) {
+      const val = parseInt(firstHextet, 16);
+      if (!Number.isNaN(val)) {
+        if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+        if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+        if ((val & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+      }
+    }
+  }
+
+  return false;
+}
 
 export function validateBaseUrl(
   rawUrl: string | undefined,
@@ -53,7 +175,8 @@ export function validateBaseUrl(
 
 export function validateHttpUrl(
   raw: unknown,
-  fieldName: string
+  fieldName: string,
+  allowPrivate: boolean = false
 ): { value?: string; error?: string } {
   if (raw === undefined || raw === null || raw === "") {
     return { value: undefined };
@@ -79,6 +202,35 @@ export function validateHttpUrl(
   }
   if (parsed.username || parsed.password) {
     return { error: `Error: '${fieldName}' must not contain embedded credentials.` };
+  }
+  if (!allowPrivate && isBlockedSsrfHost(parsed.hostname)) {
+    return {
+      error: `Error: '${fieldName}' targets a blocked private, loopback, or metadata host ('${parsed.hostname}').`,
+    };
+  }
+  return { value: trimmed };
+}
+
+export function validateOptionalCommand(
+  raw: unknown,
+  fieldName: string = "init_command",
+  maxLen: number = 4096
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: `Error: '${fieldName}' must be a string.` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: undefined };
+  }
+  if (trimmed.length > maxLen) {
+    return { error: `Error: '${fieldName}' must be ${maxLen} characters or fewer.` };
+  }
+  if (COMMAND_FORBIDDEN_CONTROL_RE.test(trimmed)) {
+    return { error: `Error: '${fieldName}' contains invalid control characters.` };
   }
   return { value: trimmed };
 }
@@ -112,6 +264,9 @@ export function sanitizeOutboundHeaders(
   if (!rawHeaders) return clean;
   for (const [k, v] of Object.entries(rawHeaders)) {
     if (STRIPPED_INTERNAL_HEADERS.has(k.toLowerCase())) {
+      continue;
+    }
+    if (typeof v !== "string" || CONTROL_CHAR_RE.test(k) || CONTROL_CHAR_RE.test(v)) {
       continue;
     }
     clean[k] = v;

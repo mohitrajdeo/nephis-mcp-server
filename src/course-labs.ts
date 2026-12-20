@@ -1,0 +1,810 @@
+/**
+ * Course Labs, Practical Exam Grading, Diff-Backed Autofreeze, and Mnemon Warm Schema Pool
+ * validators and request builders for nephis-mcp-server.
+ *
+ * Pure TypeScript module (zero external dependencies) so both index.ts and offline
+ * Node unit tests can import and verify validation, serialization, and error propagation.
+ */
+
+import {
+  validateBoundedInteger,
+  validateHttpUrl,
+  validateIdempotencyKey,
+  validateOptionalCommand,
+  validateProjectIdentifier,
+} from "./security-guards.js";
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const FORBIDDEN_ENCODED_PATH_RE = /%(?:2e|2f|5c|00|0a|0d)/i;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+const FORBIDDEN_PATH_SEGMENTS = new Set<string>(["__proto__", "constructor", "prototype"]);
+const PROTECTED_TOP_DIRS = new Set<string>([".git", "node_modules", ".grader", "grader"]);
+
+export const MAX_FILES_DIFF_ENTRIES = 500;
+export const MAX_FILES_DIFF_PATH_LEN = 512;
+export const MAX_FILES_DIFF_TOTAL_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+export const ALLOWED_LAB_PROFILES = [
+  "browser_zero",
+  "request_pooled",
+  "checkpoint_lean",
+  "dedicated",
+] as const;
+
+export type LabProfile = (typeof ALLOWED_LAB_PROFILES)[number];
+
+export const ALLOWED_FRONTEND_MODES = [
+  "browser_react",
+  "server",
+] as const;
+
+export const ALLOWED_GRADER_MODES = [
+  "external_diff",
+  "pytest",
+  "playwright",
+  "sql",
+] as const;
+
+export type GraderMode = (typeof ALLOWED_GRADER_MODES)[number];
+
+export type FrontendMode = (typeof ALLOWED_FRONTEND_MODES)[number];
+
+export const ALLOWED_LAB_DB_ENGINES = [
+  "postgres",
+  "postgresql",
+  "mysql",
+  "sqlite",
+  "mongodb",
+  "redis",
+  "qdrant",
+] as const;
+
+export const ALLOWED_GRANT_SCOPES = [
+  "fork_read",
+  "fork_grade",
+  "grade",
+  "admin",
+  "*",
+] as const;
+
+const LAB_PROFILE_SET = new Set<string>(ALLOWED_LAB_PROFILES);
+const FRONTEND_MODE_SET = new Set<string>(ALLOWED_FRONTEND_MODES);
+const GRADER_MODE_SET = new Set<string>(ALLOWED_GRADER_MODES);
+const LAB_DB_ENGINE_SET = new Set<string>(ALLOWED_LAB_DB_ENGINES);
+const GRANT_SCOPE_SET = new Set<string>(ALLOWED_GRANT_SCOPES);
+
+export interface CourseLabHttpRequest {
+  service: "thanaton" | "gateway" | "mnemon";
+  method: "GET" | "POST";
+  endpoint: string;
+  headers: Record<string, string>;
+  body?: Record<string, unknown>;
+}
+
+export function validateLabProfile(
+  raw: unknown
+): { value?: LabProfile; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return {
+      error: `Error: 'lab_profile' must be a string. Allowed values: ${ALLOWED_LAB_PROFILES.join(", ")}.`,
+    };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return { value: undefined };
+  }
+  if (!LAB_PROFILE_SET.has(normalized)) {
+    return {
+      error: `Error: invalid 'lab_profile' '${raw}'. Allowed values: ${ALLOWED_LAB_PROFILES.join(", ")}.`,
+    };
+  }
+  return { value: normalized as LabProfile };
+}
+
+export function validateFrontendMode(
+  raw: unknown
+): { value?: FrontendMode; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return {
+      error: `Error: 'frontend_mode' must be a string. Allowed values: ${ALLOWED_FRONTEND_MODES.join(", ")}.`,
+    };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return { value: undefined };
+  }
+  if (!FRONTEND_MODE_SET.has(normalized)) {
+    return {
+      error: `Error: invalid 'frontend_mode' '${raw}'. Allowed values: ${ALLOWED_FRONTEND_MODES.join(", ")}.`,
+    };
+  }
+  return { value: normalized as FrontendMode };
+}
+
+export function validateGraderMode(
+  raw: unknown
+): { value?: GraderMode; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return {
+      error: `Error: 'grader_mode' must be a string. Allowed values: ${ALLOWED_GRADER_MODES.join(", ")}.`,
+    };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !GRADER_MODE_SET.has(normalized)) {
+    return {
+      error: `Error: invalid 'grader_mode' '${raw}'. Allowed values: ${ALLOWED_GRADER_MODES.join(", ")}.`,
+    };
+  }
+  return { value: normalized as GraderMode };
+}
+
+export function validateFilesDiffPath(
+  rawPath: string,
+  fieldName: string = "files_diff"
+): { value?: string; error?: string } {
+  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath !== rawPath.trim()) {
+    return {
+      error: `Error: '${fieldName}' contains an empty or untrimmed file path.`,
+    };
+  }
+  if (rawPath.length > MAX_FILES_DIFF_PATH_LEN) {
+    return {
+      error: `Error: '${fieldName}' path exceeds ${MAX_FILES_DIFF_PATH_LEN} characters.`,
+    };
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return {
+      error: `Error: '${fieldName}' path '${rawPath}' contains invalid control characters.`,
+    };
+  }
+  if (FORBIDDEN_ENCODED_PATH_RE.test(rawPath)) {
+    return {
+      error: `Error: '${fieldName}' path '${rawPath}' contains forbidden URL-encoded path characters.`,
+    };
+  }
+  if (
+    rawPath.startsWith("/") ||
+    rawPath.startsWith("~") ||
+    WINDOWS_DRIVE_RE.test(rawPath) ||
+    rawPath.includes("\\") ||
+    rawPath.includes("//")
+  ) {
+    return {
+      error: `Error: '${fieldName}' path '${rawPath}' must be a clean relative path without leading '/', '~', backslashes, '//', or drive prefixes.`,
+    };
+  }
+  const segments = rawPath.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") {
+      return {
+        error: `Error: '${fieldName}' path '${rawPath}' contains forbidden path traversal or dot segment ('${seg}').`,
+      };
+    }
+    if (FORBIDDEN_PATH_SEGMENTS.has(seg.toLowerCase())) {
+      return {
+        error: `Error: '${fieldName}' path '${rawPath}' contains forbidden reserved segment ('${seg}').`,
+      };
+    }
+  }
+  if (PROTECTED_TOP_DIRS.has(segments[0].toLowerCase())) {
+    return {
+      error: `Error: '${fieldName}' path '${rawPath}' targets protected directory ('${segments[0]}').`,
+    };
+  }
+  return { value: rawPath };
+}
+
+export function validateFilesDiff(
+  raw: unknown,
+  fieldName: string = "files_diff"
+): { value?: Record<string, string | null>; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      error: `Error: '${fieldName}' must be an object mapping relative file paths to file content strings (or null to delete).`,
+    };
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_FILES_DIFF_ENTRIES) {
+    return {
+      error: `Error: '${fieldName}' exceeds maximum of ${MAX_FILES_DIFF_ENTRIES} file entries.`,
+    };
+  }
+
+  const clean: Record<string, string | null> = {};
+  let totalBytes = 0;
+  for (const [key, val] of entries) {
+    const pathCheck = validateFilesDiffPath(key, fieldName);
+    if (pathCheck.error || !pathCheck.value) {
+      return { error: pathCheck.error };
+    }
+    if (val !== null && typeof val !== "string") {
+      return {
+        error: `Error: '${fieldName}["${key}"]' must be a string or null (for deletion).`,
+      };
+    }
+    if (typeof val === "string") {
+      totalBytes += Buffer.byteLength(val, "utf-8");
+      if (totalBytes > MAX_FILES_DIFF_TOTAL_BYTES) {
+        return {
+          error: `Error: '${fieldName}' total content size exceeds ${MAX_FILES_DIFF_TOTAL_BYTES} bytes.`,
+        };
+      }
+    }
+    clean[pathCheck.value] = val;
+  }
+  return { value: clean };
+}
+
+
+export function validateStarterFiles(
+  raw: unknown,
+  fieldName: string = "starter_files"
+): { value?: Record<string, string>; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  const checked = validateFilesDiff(raw, fieldName);
+  if (checked.error) {
+    return { error: checked.error };
+  }
+  if (!checked.value) {
+    return { value: undefined };
+  }
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(checked.value)) {
+    if (typeof v !== "string") {
+      return {
+        error: `Error: '${fieldName}["${k}"]' must be a string (null deletions are not allowed in starter_files).`,
+      };
+    }
+    clean[k] = v;
+  }
+  return { value: clean };
+}
+
+export function validateClientBundleRef(
+  raw: unknown
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: "Error: 'client_bundle_ref' must be a string." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: undefined };
+  }
+  if (trimmed.length > 512) {
+    return { error: "Error: 'client_bundle_ref' must be 512 characters or fewer." };
+  }
+  if (CONTROL_CHAR_RE.test(trimmed) || trimmed.includes("..") || trimmed.includes("\\")) {
+    return {
+      error: "Error: 'client_bundle_ref' contains forbidden control characters, '..', or backslashes.",
+    };
+  }
+  return { value: trimmed };
+}
+
+export function validateLabDatabases(
+  raw: unknown
+): { value?: unknown[]; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      error: "Error: 'databases' must be an array of engine names or database config objects.",
+    };
+  }
+  if (raw.length > 16) {
+    return { error: "Error: 'databases' cannot exceed 16 entries." };
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === "string") {
+      const eng = item.trim().toLowerCase();
+      if (!LAB_DB_ENGINE_SET.has(eng)) {
+        return {
+          error: `Error: invalid database engine '${item}' at databases[${i}]. Allowed: ${ALLOWED_LAB_DB_ENGINES.join(", ")}.`,
+        };
+      }
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      if (obj.engine !== undefined) {
+        if (typeof obj.engine !== "string" || !LAB_DB_ENGINE_SET.has(obj.engine.trim().toLowerCase())) {
+          return {
+            error: `Error: invalid database engine '${String(obj.engine)}' at databases[${i}].engine. Allowed: ${ALLOWED_LAB_DB_ENGINES.join(", ")}.`,
+          };
+        }
+      }
+    } else {
+      return {
+        error: `Error: databases[${i}] must be a supported engine string or config object.`,
+      };
+    }
+  }
+  return { value: raw };
+}
+
+export function validateLabGrants(
+  raw: unknown
+): { value?: unknown[]; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      error: "Error: 'grants' must be an array of grant scopes or grant objects.",
+    };
+  }
+  if (raw.length > 64) {
+    return { error: "Error: 'grants' cannot exceed 64 entries." };
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === "string") {
+      const scope = item.trim().toLowerCase();
+      if (!GRANT_SCOPE_SET.has(scope)) {
+        return {
+          error: `Error: invalid grant scope '${item}' at grants[${i}]. Allowed: ${ALLOWED_GRANT_SCOPES.join(", ")}.`,
+        };
+      }
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      if (obj.scope !== undefined) {
+        if (typeof obj.scope !== "string" || !GRANT_SCOPE_SET.has(obj.scope.trim().toLowerCase())) {
+          return {
+            error: `Error: invalid grant scope '${String(obj.scope)}' at grants[${i}].scope. Allowed: ${ALLOWED_GRANT_SCOPES.join(", ")}.`,
+          };
+        }
+      }
+    } else {
+      return {
+        error: `Error: grants[${i}] must be a grant scope string or grant object.`,
+      };
+    }
+  }
+  return { value: raw };
+}
+
+function validateOptionalReason(raw: unknown): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: "Error: 'reason' must be a string." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined };
+  if (trimmed.length > 256 || CONTROL_CHAR_RE.test(trimmed)) {
+    return { error: "Error: 'reason' must be <= 256 characters with no control characters." };
+  }
+  return { value: trimmed };
+}
+
+function validateOptionalIsolationMode(
+  raw: unknown
+): { value?: "logical" | "process"; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: "Error: 'isolation_mode' must be 'logical' or 'process'." };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return { value: undefined };
+  if (normalized === "logical" || normalized === "database") {
+    return { value: "logical" };
+  }
+  if (normalized === "process") {
+    return { value: "process" };
+  }
+  return {
+    error: `Error: invalid 'isolation_mode' '${raw}'. Allowed values: 'logical' or 'process'.`,
+  };
+}
+
+export function buildCreateLabBranchRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const labIdCheck = validateProjectIdentifier(args.lab_id, "lab_id");
+  if (labIdCheck.error || !labIdCheck.value) {
+    return { error: labIdCheck.error };
+  }
+
+  const rawBranch = args.branch_name ?? args.branch ?? args.name;
+  let branchName: string | undefined;
+  if (rawBranch !== undefined && rawBranch !== null && rawBranch !== "") {
+    const branchCheck = validateProjectIdentifier(rawBranch, "branch_name");
+    if (branchCheck.error) return { error: branchCheck.error };
+    branchName = branchCheck.value;
+  }
+
+  const profileCheck = validateLabProfile(args.lab_profile);
+  if (profileCheck.error) return { error: profileCheck.error };
+
+  const isoCheck = validateOptionalIsolationMode(args.isolation_mode);
+  if (isoCheck.error) return { error: isoCheck.error };
+
+  const dbsCheck = validateLabDatabases(args.databases);
+  if (dbsCheck.error) return { error: dbsCheck.error };
+
+  const grantsCheck = validateLabGrants(args.grants);
+  if (grantsCheck.error) return { error: grantsCheck.error };
+
+  const diffCheck = validateFilesDiff(args.files_diff, "files_diff");
+  if (diffCheck.error) return { error: diffCheck.error };
+
+  const starterCheck = validateStarterFiles(args.starter_files, "starter_files");
+  if (starterCheck.error) return { error: starterCheck.error };
+
+  const initCmdCheck = validateOptionalCommand(args.init_command, "init_command");
+  if (initCmdCheck.error) return { error: initCmdCheck.error };
+
+  if (args.auto_start !== undefined && typeof args.auto_start !== "boolean") {
+    return { error: "Error: 'auto_start' must be a boolean." };
+  }
+
+  const idleCheck = validateBoundedInteger(args.idle_freeze_seconds, "idle_freeze_seconds", 0, 86400);
+  if (idleCheck.error) return { error: idleCheck.error };
+
+  const ttlCheck = validateBoundedInteger(args.ttl_seconds, "ttl_seconds", 60, 2592000);
+  if (ttlCheck.error) return { error: ttlCheck.error };
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  if (args.env !== undefined && (typeof args.env !== "object" || args.env === null || Array.isArray(args.env))) {
+    return { error: "Error: 'env' must be a key-value object of environment variables." };
+  }
+
+  const body: Record<string, unknown> = {};
+  if (branchName !== undefined) {
+    body.branch_name = branchName;
+    body.name = branchName;
+  }
+  if (profileCheck.value !== undefined) body.lab_profile = profileCheck.value;
+  if (isoCheck.value !== undefined) body.isolation_mode = isoCheck.value;
+  if (dbsCheck.value !== undefined) body.databases = dbsCheck.value;
+  if (grantsCheck.value !== undefined) body.grants = grantsCheck.value;
+  if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
+  if (starterCheck.value !== undefined) body.starter_files = starterCheck.value;
+  if (initCmdCheck.value !== undefined) body.init_command = initCmdCheck.value;
+  if (args.auto_start !== undefined) body.auto_start = args.auto_start;
+  // Omit idle_freeze_seconds when omitted or 0 so backend resolves 30s/60s/180s by org tier
+  if (idleCheck.value !== undefined && idleCheck.value > 0) {
+    body.idle_freeze_seconds = idleCheck.value;
+  }
+  if (ttlCheck.value !== undefined) body.ttl_seconds = ttlCheck.value;
+  if (args.env !== undefined) body.env = args.env;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  return {
+    request: {
+      service: "thanaton",
+      method: "POST",
+      endpoint: `/api/v1/labs/${encodeURIComponent(labIdCheck.value)}/branches`,
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildResetLabBranchRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const labIdCheck = validateProjectIdentifier(args.lab_id, "lab_id");
+  if (labIdCheck.error || !labIdCheck.value) {
+    return { error: labIdCheck.error };
+  }
+
+  const branchCheck = validateProjectIdentifier(
+    args.branch ?? args.branch_id ?? args.branch_name,
+    "branch"
+  );
+  if (branchCheck.error || !branchCheck.value) {
+    return { error: branchCheck.error };
+  }
+
+  const diffCheck = validateFilesDiff(args.files_diff, "files_diff");
+  if (diffCheck.error) return { error: diffCheck.error };
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  if (args.reset_databases !== undefined && typeof args.reset_databases !== "boolean") {
+    return { error: "Error: 'reset_databases' must be a boolean." };
+  }
+
+  const body: Record<string, unknown> = {};
+  if (args.reset_databases !== undefined) body.reset_databases = args.reset_databases;
+  if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  return {
+    request: {
+      service: "thanaton",
+      method: "POST",
+      endpoint: `/api/v1/labs/${encodeURIComponent(labIdCheck.value)}/branches/${encodeURIComponent(branchCheck.value)}/reset`,
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildGradeLabBranchRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const labIdCheck = validateProjectIdentifier(args.lab_id, "lab_id");
+  if (labIdCheck.error || !labIdCheck.value) {
+    return { error: labIdCheck.error };
+  }
+
+  const branchCheck = validateProjectIdentifier(
+    args.branch ?? args.branch_id ?? args.branch_name,
+    "branch"
+  );
+  if (branchCheck.error || !branchCheck.value) {
+    return { error: branchCheck.error };
+  }
+
+  const diffCheck = validateFilesDiff(args.files_diff, "files_diff");
+  if (diffCheck.error) return { error: diffCheck.error };
+
+  const frontendCheck = validateFrontendMode(args.frontend_mode);
+  if (frontendCheck.error) return { error: frontendCheck.error };
+
+  const graderCheck = validateGraderMode(args.grader_mode);
+  if (graderCheck.error) return { error: graderCheck.error };
+  const graderMode = graderCheck.value;
+
+  const bundleCheck = validateClientBundleRef(args.client_bundle_ref);
+  if (bundleCheck.error) return { error: bundleCheck.error };
+
+  const webhookCheck = validateHttpUrl(args.webhook_url, "webhook_url");
+  if (webhookCheck.error) return { error: webhookCheck.error };
+
+  const timeoutCheck = validateBoundedInteger(args.timeout_seconds, "timeout_seconds", 1, 600);
+  if (timeoutCheck.error) return { error: timeoutCheck.error };
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  const body: Record<string, unknown> = {};
+  if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
+  if (frontendCheck.value !== undefined) body.frontend_mode = frontendCheck.value;
+  if (graderMode !== undefined) body.grader_mode = graderMode;
+  if (bundleCheck.value !== undefined) body.client_bundle_ref = bundleCheck.value;
+  if (webhookCheck.value !== undefined) body.webhook_url = webhookCheck.value;
+  if (timeoutCheck.value !== undefined) body.timeout_seconds = timeoutCheck.value;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  return {
+    request: {
+      service: "thanaton",
+      method: "POST",
+      endpoint: `/api/v1/labs/${encodeURIComponent(labIdCheck.value)}/branches/${encodeURIComponent(branchCheck.value)}/grade`,
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildFreezeLabBranchRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const labIdCheck = validateProjectIdentifier(args.lab_id, "lab_id");
+  if (labIdCheck.error || !labIdCheck.value) {
+    return { error: labIdCheck.error };
+  }
+
+  const branchCheck = validateProjectIdentifier(
+    args.branch ?? args.branch_id ?? args.branch_name,
+    "branch"
+  );
+  if (branchCheck.error || !branchCheck.value) {
+    return { error: branchCheck.error };
+  }
+
+  const diffCheck = validateFilesDiff(args.files_diff, "files_diff");
+  if (diffCheck.error) return { error: diffCheck.error };
+
+  const reasonCheck = validateOptionalReason(args.reason);
+  if (reasonCheck.error) return { error: reasonCheck.error };
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  if (args.preserve_db !== undefined && typeof args.preserve_db !== "boolean") {
+    return { error: "Error: 'preserve_db' must be a boolean." };
+  }
+
+  const body: Record<string, unknown> = {};
+  if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
+  if (args.preserve_db !== undefined) body.preserve_db = args.preserve_db;
+  if (reasonCheck.value !== undefined) body.reason = reasonCheck.value;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  return {
+    request: {
+      service: "thanaton",
+      method: "POST",
+      endpoint: `/api/v1/labs/${encodeURIComponent(labIdCheck.value)}/branches/${encodeURIComponent(branchCheck.value)}/freeze`,
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildAutofreezeRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const hasLabId = args.lab_id !== undefined && args.lab_id !== null && String(args.lab_id).trim() !== "";
+  const hasSandboxId = args.sandbox_id !== undefined && args.sandbox_id !== null && String(args.sandbox_id).trim() !== "";
+
+  const profileCheck = validateLabProfile(args.lab_profile);
+  if (profileCheck.error) return { error: profileCheck.error };
+
+  const diffCheck = validateFilesDiff(args.files_diff, "files_diff");
+  if (diffCheck.error) return { error: diffCheck.error };
+
+  const idleCheck = validateBoundedInteger(args.idle_freeze_seconds, "idle_freeze_seconds", 0, 86400);
+  if (idleCheck.error) return { error: idleCheck.error };
+
+  const reasonCheck = validateOptionalReason(args.reason);
+  if (reasonCheck.error) return { error: reasonCheck.error };
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+    return { error: "Error: 'dry_run' must be a boolean." };
+  }
+
+  const body: Record<string, unknown> = {};
+  if (profileCheck.value !== undefined) body.lab_profile = profileCheck.value;
+  if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
+  if (idleCheck.value !== undefined) body.idle_freeze_seconds = idleCheck.value;
+  if (args.dry_run !== undefined) body.dry_run = args.dry_run;
+  if (reasonCheck.value !== undefined) body.reason = reasonCheck.value;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  if (hasLabId) {
+    const labIdCheck = validateProjectIdentifier(args.lab_id, "lab_id");
+    if (labIdCheck.error || !labIdCheck.value) return { error: labIdCheck.error };
+    const branchCheck = validateProjectIdentifier(
+      args.branch ?? args.branch_id ?? args.branch_name,
+      "branch"
+    );
+    if (branchCheck.error || !branchCheck.value) return { error: branchCheck.error };
+    return {
+      request: {
+        service: "thanaton",
+        method: "POST",
+        endpoint: `/api/v1/labs/${encodeURIComponent(labIdCheck.value)}/branches/${encodeURIComponent(branchCheck.value)}/autofreeze`,
+        headers,
+        body,
+      },
+    };
+  }
+
+  if (hasSandboxId) {
+    const sbCheck = validateProjectIdentifier(args.sandbox_id, "sandbox_id");
+    if (sbCheck.error || !sbCheck.value) return { error: sbCheck.error };
+    return {
+      request: {
+        service: "thanaton",
+        method: "POST",
+        endpoint: `/api/v1/sandboxes/${encodeURIComponent(sbCheck.value)}/autofreeze`,
+        headers,
+        body,
+      },
+    };
+  }
+
+  return {
+    request: {
+      service: "gateway",
+      method: "POST",
+      endpoint: "/v1/autofreeze",
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildWarmSchemaPoolRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const projectCheck = validateProjectIdentifier(args.project_id, "project_id");
+  if (projectCheck.error || !projectCheck.value) {
+    return { error: projectCheck.error };
+  }
+
+  const rawTargetSize = args.target_size ?? args.count ?? args.pool_size;
+  const sizeCheck = validateBoundedInteger(rawTargetSize, "target_size", 1, 500);
+  if (sizeCheck.error) return { error: sizeCheck.error };
+
+  const ttlCheck = validateBoundedInteger(args.ttl_seconds, "ttl_seconds", 60, 86400);
+  if (ttlCheck.error) return { error: ttlCheck.error };
+
+  let parentBranch: string | undefined;
+  if (args.parent_branch !== undefined && args.parent_branch !== null && args.parent_branch !== "") {
+    const pbCheck = validateProjectIdentifier(args.parent_branch, "parent_branch");
+    if (pbCheck.error) return { error: pbCheck.error };
+    parentBranch = pbCheck.value;
+  }
+
+  let engine: string | undefined;
+  if (args.engine !== undefined && args.engine !== null && args.engine !== "") {
+    if (typeof args.engine !== "string" || !LAB_DB_ENGINE_SET.has(args.engine.trim().toLowerCase())) {
+      return {
+        error: `Error: invalid 'engine' '${String(args.engine)}'. Allowed: ${ALLOWED_LAB_DB_ENGINES.join(", ")}.`,
+      };
+    }
+    engine = args.engine.trim().toLowerCase();
+  }
+
+  const idemCheck = validateIdempotencyKey(args.idempotency_key);
+  if (idemCheck.error) return { error: idemCheck.error };
+
+  const body: Record<string, unknown> = {};
+  if (sizeCheck.value !== undefined) body.target_size = sizeCheck.value;
+  if (parentBranch !== undefined) body.parent_branch = parentBranch;
+  if (ttlCheck.value !== undefined) body.ttl_seconds = ttlCheck.value;
+  if (engine !== undefined) body.engine = engine;
+
+  const headers: Record<string, string> = {};
+  if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
+
+  return {
+    request: {
+      service: "mnemon",
+      method: "POST",
+      endpoint: `/v1/projects/${encodeURIComponent(projectCheck.value)}/schema-pool/warm`,
+      headers,
+      body,
+    },
+  };
+}
+
+export function buildSchemaPoolStatusRequest(
+  args: Record<string, unknown>
+): { request?: CourseLabHttpRequest; error?: string } {
+  const projectCheck = validateProjectIdentifier(args.project_id, "project_id");
+  if (projectCheck.error || !projectCheck.value) {
+    return { error: projectCheck.error };
+  }
+
+  return {
+    request: {
+      service: "mnemon",
+      method: "GET",
+      endpoint: `/v1/projects/${encodeURIComponent(projectCheck.value)}/schema-pool`,
+      headers: {},
+    },
+  };
+}

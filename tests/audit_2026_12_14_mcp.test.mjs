@@ -338,11 +338,11 @@ describe("Source & Gateway Contract Audits: mcp-server/src/index.ts", () => {
     assert.doesNotMatch(block, /thanaton_microvm/);
   });
 
-  it("preserves ENABLED_TOOLS count (96 total / 4 admin fleet tools)", () => {
+  it("preserves ENABLED_TOOLS count (120 total / 4 admin fleet tools)", () => {
     const enabledStart = indexSrc.indexOf("const ENABLED_TOOLS = new Set<string>([");
     const enabledEnd = indexSrc.indexOf("]);", enabledStart);
     const entries = indexSrc.slice(enabledStart, enabledEnd).match(/"[a-z0-9_]+"/g) || [];
-    assert.equal(entries.length, 96, `Expected 96 enabled tools, got ${entries.length}`);
+    assert.equal(entries.length, 120, `Expected 120 enabled tools, got ${entries.length}`);
 
     const adminStart = indexSrc.indexOf("const ADMIN_FLEET_TOOLS = new Set<string>([");
     const adminEnd = indexSrc.indexOf("]);", adminStart);
