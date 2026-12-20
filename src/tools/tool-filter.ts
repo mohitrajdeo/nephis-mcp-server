@@ -2,9 +2,9 @@
  * Profile & product-suite CLI / environment variable filtering for nephis-mcp-server.
  *
  * Supports:
- *   --profile=labs|coding-agent|full   (default: labs — <= 25 curated tools)
+ *   --profile=labs|coding-agent|deploy|full   (default: labs — <= 25 curated tools)
  *   --profile <profile>
- *   NEPHIS_MCP_PROFILE=labs|coding-agent|full
+ *   NEPHIS_MCP_PROFILE=labs|coding-agent|deploy|full
  *   --tools=all|eschaton|thanaton|mnemon|labs  (or comma-separated combinations)
  *   --tools <suite>
  *   NEPHIS_MCP_TOOLS=all|eschaton|thanaton|mnemon|labs
@@ -15,6 +15,7 @@
 export const ALLOWED_MCP_PROFILES = [
   "labs",
   "coding-agent",
+  "deploy",
   "full",
 ] as const;
 
@@ -99,6 +100,32 @@ export const PROFILE_CODING_AGENT_TOOLS = new Set<string>([
   "mnemon_execute_sql",
   "mnemon_db_row_diff",
   "mnemon_create_snapshot",
+]);
+
+// Lean deploy profile ("deploy", 21 tools <= 25): focused web-app deployment,
+// env vars, logs, wake/sleep, rollback/promote, health, and doctor diagnostics.
+export const PROFILE_DEPLOY_TOOLS = new Set<string>([
+  "nephis_whoami",
+  "nephis_health",
+  "nephis_readyz",
+  "nephis_doctor",
+  "nephis_trace_request",
+  "nephis_account",
+  "thanaton_list_projects",
+  "thanaton_create_project",
+  "thanaton_deploy_code",
+  "thanaton_list_deployments",
+  "thanaton_deployment_status",
+  "thanaton_get_logs",
+  "thanaton_manage_env",
+  "thanaton_inspect_environments",
+  "thanaton_rollback",
+  "thanaton_promote",
+  "thanaton_start_project",
+  "thanaton_stop_project",
+  "thanaton_wake_sandbox",
+  "thanaton_sleep_sandbox",
+  "thanaton_list_sandboxes",
 ]);
 
 export const LABS_SUITE_TOOLS = new Set<string>([
@@ -240,7 +267,12 @@ function resolveProfileResult(
   }
   return {
     profile,
-    suites: profile === "labs" ? ["labs"] : ["thanaton", "mnemon", "eschaton"],
+    suites:
+      profile === "labs"
+        ? ["labs"]
+        : profile === "deploy"
+        ? ["thanaton"]
+        : ["thanaton", "mnemon", "eschaton"],
     isAll: false,
     source,
   };
@@ -290,6 +322,7 @@ export function isToolInProfile(
   if (profile === "full") return true;
   if (profile === "labs") return PROFILE_LABS_TOOLS.has(toolName);
   if (profile === "coding-agent") return PROFILE_CODING_AGENT_TOOLS.has(toolName);
+  if (profile === "deploy") return PROFILE_DEPLOY_TOOLS.has(toolName);
   return false;
 }
 

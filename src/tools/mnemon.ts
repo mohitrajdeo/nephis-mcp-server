@@ -250,7 +250,35 @@ export function buildDbRowDiffRequest(
   };
 }
 
+function extractMnemonErrorText(res: Record<string, unknown>): string | undefined {
+  for (const v of [res.error, res.Error, res.stderr]) {
+    if (typeof v === "string" && v.trim().length > 0) return v.trim();
+  }
+  return undefined;
+}
+
+function formatMnemonErrorSummary(prefix: string, res: Record<string, unknown>, errText: string): string {
+  const errCode = typeof res.error_code === "string" && res.error_code.trim() ? res.error_code.trim() : undefined;
+  const reqId = typeof res.request_id === "string" && res.request_id.trim() ? res.request_id.trim() : undefined;
+  const retryAfter = res.retry_after !== undefined && res.retry_after !== null ? String(res.retry_after) : undefined;
+  const rem = typeof res.remediation === "string" && res.remediation.trim() ? res.remediation.trim() : undefined;
+  return (
+    `${prefix} FAILED: ${errText.slice(0, 2000)}` +
+    (errCode ? ` (error_code=${errCode})` : "") +
+    (reqId ? ` [request_id=${reqId}]` : "") +
+    (retryAfter ? ` [retry_after=${retryAfter}]` : "") +
+    (rem ? ` Remediation: ${rem}` : "")
+  );
+}
+
 export function formatDbWarmPoolOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractMnemonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatMnemonErrorSummary("Mnemon Warm Pool", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 2048, maxArrayItems: 64 },
+    });
+  }
   const projectId = String(res.project_id || "—");
   const parentBranch = String(res.parent_branch || "main");
   const engine = String(res.engine || "—");
@@ -270,6 +298,13 @@ export function formatDbWarmPoolOutput(res: Record<string, unknown>): DualToolRe
 }
 
 export function formatDbRowDiffOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractMnemonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatMnemonErrorSummary("Mnemon Row Diff", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 2048, maxArrayItems: 100 },
+    });
+  }
   const projectId = String(res.project_id || "—");
   const engine = String(res.engine || "—");
   const parent = String(res.parent_branch || "main");
@@ -354,9 +389,20 @@ export function formatDbWalFlushOutput(res: Record<string, unknown>): DualToolRe
   const archiveErrors = Array.isArray(res.archive_errors) ? res.archive_errors : [];
   const fsSynced = typeof res.fs_synced === "boolean" ? res.fs_synced : null;
 
+  const errText = extractMnemonErrorText(res);
+  const statusLower = status.toLowerCase();
   const isHardError =
-    status === "partial_error" ||
+    Boolean(errText) ||
+    statusLower === "partial_error" ||
+    statusLower === "error" ||
+    statusLower === "failed" ||
     ((failed > 0 || archiveFailed > 0) && checkpointed === 0 && archivedSegments === 0);
+
+  const firstErrs = [...errors, ...archiveErrors]
+    .slice(0, 3)
+    .map((e) => (typeof e === "string" ? e : JSON.stringify(e)))
+    .filter(Boolean);
+  const errDetail = errText || (firstErrs.length > 0 ? firstErrs.join("; ") : "");
 
   const summary =
     `Mnemon WAL Flush: status=${status}, checkpointed=${checkpointed}, failed=${failed}, ` +
@@ -364,6 +410,7 @@ export function formatDbWalFlushOutput(res: Record<string, unknown>): DualToolRe
     (errors.length + archiveErrors.length > 0
       ? `, error_count=${errors.length + archiveErrors.length}`
       : "") +
+    (errDetail ? ` | Error: ${errDetail.slice(0, 1000)}` : "") +
     `.`;
 
   return buildDualToolOutput(
@@ -473,6 +520,13 @@ export function buildAutofreezePolicyRequest(
 }
 
 export function formatAutofreezePolicyOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractMnemonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatMnemonErrorSummary("Mnemon Autofreeze Policy", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 2048, maxArrayItems: 64 },
+    });
+  }
   const projectId = typeof res.project_id === "string" ? res.project_id : undefined;
   const idle = typeof res.idle_timeout_seconds === "number" ? res.idle_timeout_seconds : null;
   const tierLabel =

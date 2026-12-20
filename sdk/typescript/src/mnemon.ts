@@ -14,7 +14,7 @@ import {
  * Provides native bindings for:
  *  - Zero-Copy XFS Reflink Branching
  *  - Schema Diff (501/not implemented per API_REFERENCE) & Branch Reset
- *  - Continuous Point-in-Time Recovery (PITR) via Lethe WAL Replay
+ *  - Persistent Snapshots & Branching (use createSnapshot / restoreSnapshot / createBranch)
  *  - ParadeDB BM25 & PostgreSQL tsvector Full-Text Search
  *  - Managed PostgREST RESTful Data API Engine (/rest/v1/...)
  *  - Branching S3-Compatible Copy-on-Write Object Storage (/storage/v1/...)
@@ -559,7 +559,7 @@ export class MnemonClient {
   }
 
   /**
-   * Spawn a new branch from a historical timestamp via Lethe WAL replay (point-in-time recovery).
+   * @deprecated Historical WAL replay is not available. Use createSnapshot(), restoreSnapshot(), or createBranch() instead.
    * Warning: time-travel branch-creation endpoint returns 501/not implemented per API_REFERENCE.
    */
   async timeTravel(
@@ -726,7 +726,10 @@ export class MnemonClient {
   async getPooler(tenantId: string): Promise<any> {
     try {
       return await this.request("GET", "/v1/tenants/pooler", { params: { tenant_id: tenantId } });
-    } catch {
+    } catch (err: any) {
+      if (!(err instanceof MnemonError) || (err.statusCode !== 404 && err.statusCode !== 405)) {
+        throw err;
+      }
       return this.request("GET", `/v1/projects/${encodeURIComponent(tenantId)}/pooler`);
     }
   }
@@ -749,7 +752,10 @@ export class MnemonClient {
   async listExtensions(tenantId: string): Promise<any> {
     try {
       return await this.request("GET", "/v1/tenants/extensions", { params: { tenant: tenantId } });
-    } catch {
+    } catch (err: any) {
+      if (!(err instanceof MnemonError) || (err.statusCode !== 404 && err.statusCode !== 405)) {
+        throw err;
+      }
       return this.request("GET", `/v1/projects/${encodeURIComponent(tenantId)}/extensions`);
     }
   }
@@ -763,7 +769,10 @@ export class MnemonClient {
   async getSlowQueries(tenantId: string): Promise<any> {
     try {
       return await this.request("GET", "/v1/tenants/queries/slow", { params: { tenant_id: tenantId } });
-    } catch {
+    } catch (err: any) {
+      if (!(err instanceof MnemonError) || (err.statusCode !== 404 && err.statusCode !== 405)) {
+        throw err;
+      }
       return this.request("GET", `/v1/projects/${encodeURIComponent(tenantId)}/queries/slow`);
     }
   }
@@ -799,10 +808,12 @@ export class MnemonClient {
     return res.snapshots || [];
   }
 
+  /** @deprecated Not available on current deployments; use listSnapshots() / createSnapshot() instead. */
   async getPitrTimelines(tenantId: string): Promise<any> {
     return this.request("GET", `/v1/projects/${encodeURIComponent(tenantId)}/pitr/timelines`);
   }
 
+  /** @deprecated Not available on current deployments; use createSnapshot() / createBranch() instead. */
   async restorePitr(tenantId: string, options: { targetBranch: string; targetLsn?: number }): Promise<any> {
     return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/pitr/restore`, {
       body: { target_branch: options.targetBranch, target_lsn: options.targetLsn },
@@ -818,7 +829,10 @@ export class MnemonClient {
       return await this.request("POST", "/v1/tenants/branch/analyze-migration", {
         body: { tenant_id: tenantId, branch, sql: sqlOrTarget },
       });
-    } catch {
+    } catch (err: any) {
+      if (!(err instanceof MnemonError) || (err.statusCode !== 404 && err.statusCode !== 405)) {
+        throw err;
+      }
       return this.request("POST", `/v1/projects/${encodeURIComponent(tenantId)}/branches/${encodeURIComponent(branch)}/reconcile`, {
         body: { target_branch: sqlOrTarget },
       });
@@ -1004,7 +1018,11 @@ export class MnemonClient {
   ): Promise<import("./types.js").VectorSearchResult> {
     try {
       await this.request("POST", "/v1/qdrant/tenants", { body: { tenant_id: tenantId, max_memory_mb: 64 } });
-    } catch { /* already provisioned */ }
+    } catch (provErr: any) {
+      if (!(provErr instanceof MnemonError) || provErr.statusCode !== 409) {
+        throw provErr;
+      }
+    }
     return this.request<import("./types.js").VectorSearchResult>("POST", "/v1/qdrant/tenants/proxy", {
       body: {
         tenant_id: tenantId,
@@ -1029,7 +1047,11 @@ export class MnemonClient {
   ): Promise<import("./types.js").VectorUpsertResult> {
     try {
       await this.request("POST", "/v1/qdrant/tenants", { body: { tenant_id: tenantId, max_memory_mb: 64 } });
-    } catch { /* already provisioned */ }
+    } catch (provErr: any) {
+      if (!(provErr instanceof MnemonError) || provErr.statusCode !== 409) {
+        throw provErr;
+      }
+    }
     return this.request<import("./types.js").VectorUpsertResult>("POST", "/v1/qdrant/tenants/proxy", {
       body: {
         tenant_id: tenantId,

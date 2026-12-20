@@ -43,8 +43,8 @@
   "author": "Mohit Raj Deo <mohit@mohitrajdeo.in>",
   "license": "Apache-2.0",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.6.0",
-    "zod": "^3.24.2"
+    "@modelcontextprotocol/sdk": "^1.25.2",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

@@ -357,7 +357,35 @@ export function buildSandboxIsolationRequest(
   };
 }
 
+function extractThanatonErrorText(res: Record<string, unknown>): string | undefined {
+  for (const v of [res.error, res.Error, res.stderr]) {
+    if (typeof v === "string" && v.trim().length > 0) return v.trim();
+  }
+  return undefined;
+}
+
+function formatThanatonErrorSummary(prefix: string, res: Record<string, unknown>, errText: string): string {
+  const errCode = typeof res.error_code === "string" && res.error_code.trim() ? res.error_code.trim() : undefined;
+  const reqId = typeof res.request_id === "string" && res.request_id.trim() ? res.request_id.trim() : undefined;
+  const retryAfter = res.retry_after !== undefined && res.retry_after !== null ? String(res.retry_after) : undefined;
+  const rem = typeof res.remediation === "string" && res.remediation.trim() ? res.remediation.trim() : undefined;
+  return (
+    `${prefix} FAILED: ${errText.slice(0, 2000)}` +
+    (errCode ? ` (error_code=${errCode})` : "") +
+    (reqId ? ` [request_id=${reqId}]` : "") +
+    (retryAfter ? ` [retry_after=${retryAfter}]` : "") +
+    (rem ? ` Remediation: ${rem}` : "")
+  );
+}
+
 export function formatLabXrayOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractThanatonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatThanatonErrorSummary("Lab X-Ray", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 4096, maxArrayItems: 64, maxObjectKeys: 120 },
+    });
+  }
   const labId = String(res.lab_id || "—");
   const branch = String(res.branch || "—");
   const status = String(res.status || "—");
@@ -377,6 +405,13 @@ export function formatLabXrayOutput(res: Record<string, unknown>): DualToolResul
 }
 
 export function formatLabCompareProbeOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractThanatonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatThanatonErrorSummary("Compare Probe", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 4096, maxArrayItems: 80 },
+    });
+  }
   const labId = String(res.lab_id || "—");
   const branch = String(res.branch || "—");
   const mode = String(res.mode || "http");
@@ -385,13 +420,15 @@ export function formatLabCompareProbeOutput(res: Record<string, unknown>): DualT
   const diff = (res.diff && typeof res.diff === "object" ? res.diff : {}) as Record<string, unknown>;
   const jsonChanges = Array.isArray(diff.json_changes) ? diff.json_changes.length : 0;
   const textLines = Array.isArray(diff.text_diff_lines) ? diff.text_diff_lines.length : 0;
+  const bothUnreachable = main.reachable === false && target.reachable === false;
   const summary =
     `Compare Probe (${labId}: main vs ${branch}, mode=${mode}): ` +
-    `main=${main.reachable ? `HTTP ${main.status_code ?? "ok"} (${main.duration_ms ?? "—"}ms)` : `unreachable (${main.error || "error"})`}, ` +
-    `target=${target.reachable ? `HTTP ${target.status_code ?? "ok"} (${target.duration_ms ?? "—"}ms)` : `unreachable (${target.error || "error"})`}, ` +
+    `main=${main.reachable ? `HTTP ${main.status_code ?? "—"} (${main.duration_ms ?? "—"}ms)` : `unreachable (${main.error || "error"})`}, ` +
+    `target=${target.reachable ? `HTTP ${target.status_code ?? "—"} (${target.duration_ms ?? "—"}ms)` : `unreachable (${target.error || "error"})`}, ` +
     `identical=${Boolean(diff.identical)}, status_delta=${Boolean(diff.status_delta)}, ` +
     `json_changes=${jsonChanges}, text_diff_lines=${textLines}.`;
   return buildDualToolOutput(summary, res, {
+    isError: bothUnreachable,
     boundOptions: { maxStringChars: 4096, maxArrayItems: 80 },
   });
 }
@@ -400,7 +437,8 @@ export function formatSandboxIsolationOutput(res: Record<string, unknown>): Dual
   const sandboxId = String(res.sandbox_id || "—");
   const available = res.available === true;
   if (!available) {
-    const reason = String(res.reason || "kernel isolation telemetry unavailable");
+    const errText = extractThanatonErrorText(res);
+    const reason = String(res.reason || errText || "kernel isolation telemetry unavailable");
     return buildDualToolOutput(
       `Sandbox Isolation (${sandboxId}): UNAVAILABLE — ${reason}`,
       res,
@@ -422,6 +460,13 @@ export function formatSandboxIsolationOutput(res: Record<string, unknown>): Dual
 }
 
 export function formatLabCheckpointsOutput(res: Record<string, unknown>): DualToolResult {
+  const errText = extractThanatonErrorText(res);
+  if (errText) {
+    return buildDualToolOutput(formatThanatonErrorSummary("Lab Checkpoints", res, errText), res, {
+      isError: true,
+      boundOptions: { maxStringChars: 2048, maxArrayItems: 64 },
+    });
+  }
   const labId = String(res.lab_id || "—");
   const branch = String(res.branch || "—");
   const checkpoints = Array.isArray(res.checkpoints) ? res.checkpoints : [];

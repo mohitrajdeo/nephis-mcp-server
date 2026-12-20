@@ -50,6 +50,7 @@ import {
   buildSchemaPoolStatusRequest,
   buildWarmSchemaPoolRequest,
   CourseLabHttpRequest,
+  validateFilesDiffPath,
   validateStarterFiles,
 } from "./tools/course-labs.js";
 import { attachToolAnnotations } from "./tools/annotations.js";
@@ -273,7 +274,7 @@ function remediationForStatus(status: number, rawBody?: string, retryAfter?: str
   const bodyLower = (rawBody || "").toLowerCase();
   if (status === 400) {
     if (bodyLower.includes("vm") || bodyLower.includes("microvm") || bodyLower.includes("execution_mode")) {
-      return "Legacy MicroVM ('vm'/'microvm') execution_mode is dropped. Retry with execution_mode: 'sandbox'.";
+      return "Legacy 'vm'/'microvm' execution_mode is dropped. Retry with execution_mode: 'sandbox'.";
     }
     if (bodyLower.includes("isolation_mode")) {
       return "Invalid isolation_mode. Use 'logical' (default, all tiers) or 'process' (paid tiers only).";
@@ -322,7 +323,7 @@ function remediationForStatus(status: number, rawBody?: string, retryAfter?: str
       : "Rate limit exceeded (429). Respect Retry-After header before retrying.";
   }
   if (status === 501) {
-    return "Not implemented (501): this capability or runtime mode (such as Firecracker/MicroVM or an unsupported backend mode) is not enabled on the current deployment. Do not retry unchanged; switch to a supported mode such as 'sandbox'.";
+    return "Not implemented (501): this capability or runtime mode is not enabled on the current deployment. Do not retry unchanged; switch to a supported mode such as 'sandbox'.";
   }
   if (status === 502) {
     return "Bad gateway (502) from upstream proxy. Capture request_id, inspect nephis_health / nephis_readyz, and retry idempotent calls.";
@@ -1059,15 +1060,15 @@ const TOOLS: Tool[] = [
       properties: {
         runtime: {
           type: "string",
-          enum: ["sandbox", "node", "python", "silicon", "microvm"],
+          enum: ["sandbox", "node", "python", "silicon"],
           default: "sandbox",
-          description: "Runtime environment type (default: 'sandbox'; legacy 'microvm'/'silicon' values execute in sandbox mode)",
+          description: "Runtime environment type (default: 'sandbox'; runs on x86_64 linux/amd64 in sandbox mode)",
         },
         execution_mode: {
           type: "string",
           enum: ["sandbox"],
           default: "sandbox",
-          description: "Execution isolation mode: only 'sandbox' is supported (legacy MicroVM 'vm' mode is dropped and rejected with 400)",
+          description: "Execution isolation mode: only 'sandbox' is supported (legacy 'vm' mode is dropped and rejected with 400; x86_64 linux/amd64)",
         },
         memory_mb: {
           type: "number",
@@ -1168,7 +1169,7 @@ const TOOLS: Tool[] = [
         name: { type: "string", description: "Project name" },
         slug: { type: "string", description: "Optional custom project slug" },
         runtime: { type: "string", enum: ["nodejs", "python", "go", "rust", "docker"], description: "Application runtime (default: nodejs)" },
-        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution isolation mode: 'sandbox' only (legacy MicroVM 'vm' mode is dropped and rejected with 400)" },
+        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution isolation mode: 'sandbox' only (legacy 'vm' mode is dropped and rejected with 400; x86_64 linux/amd64)" },
         app_port: { type: "number", description: "Internal HTTP listening port (default: 3000)" },
         starter_files: {
           type: "object",
@@ -1256,7 +1257,7 @@ const TOOLS: Tool[] = [
         code: { type: "string", description: "Source code of the application entrypoint (e.g. FastAPI, Flask, Express, or Next.js code)" },
         filename: { type: "string", description: "Entrypoint filename (default: app.py for python, server.js for nodejs)" },
         runtime: { type: "string", enum: ["python", "nodejs"], description: "Runtime environment" },
-        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution mode: 'sandbox' only (legacy MicroVM 'vm' mode is dropped and rejected with 400)" },
+        execution_mode: { type: "string", enum: ["sandbox"], default: "sandbox", description: "Execution mode: 'sandbox' only (legacy 'vm' mode is dropped and rejected with 400; x86_64 linux/amd64)" },
       },
       required: ["project_slug"],
     },
@@ -1603,7 +1604,7 @@ const TOOLS: Tool[] = [
         new_branch: { type: "string", description: "Name for the new branch (e.g. 'feature-migration')" },
         parent_branch: { type: "string", default: "main", description: "Parent branch name (default: 'main')" },
         engine: { type: "string", enum: ["postgres", "mysql", "mariadb", "mongodb", "redis", "sqlite", "qdrant"], default: "postgres", description: "Storage engine (default: postgres)" },
-        target_lsn: { type: "number", description: "Optional WAL LSN for point-in-time fork (postgres)" },
+        target_lsn: { type: "number", description: "Optional WAL LSN for snapshot/branch fork (postgres)" },
         isolation_mode: { type: "string", enum: ["logical", "process"], default: "logical", description: "Isolation mode: 'logical' (default, schema/namespace isolation, all tiers; 'database' aliases to 'logical') or 'process' (physical CoW + dedicated process, paid tiers only; free tier returns 402/403)" },
       },
       required: ["tenant_id", "new_branch"],
@@ -1735,7 +1736,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_time_travel",
-    description: "Read database branch state at a specific historical point in time (timestamp or LSN) via PostgreSQL continuous WAL replay.",
+    description: "[DEPRECATED] Historical continuous WAL time-travel is not available. Use mnemon_create_snapshot, mnemon_restore_snapshot, or mnemon_create_branch instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1785,7 +1786,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_create_snapshot",
-    description: "Create a persistent point-in-time storage snapshot of a database cluster branch.",
+    description: "Create a persistent storage snapshot of a database cluster branch.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2281,7 +2282,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "mnemon_wal_rewind",
-    description: "Point-in-Time Recovery & WAL rewind: request an isolated PostgreSQL branch from a historical timestamp or LSN.",
+    description: "[DEPRECATED] WAL rewind is not available. Use mnemon_create_snapshot, mnemon_restore_snapshot, or mnemon_create_branch instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2590,7 +2591,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_execute_suite",
-    description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Note: Apex suite is deprecated/degraded.",
+    description: "Execute code across Eschaton engine suites (Apex [default], Void, Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Void suite expects a callable entrypoint matching runtime behavior (`def solve(*args)`, `def main(...)`, or `class Solution`). Note: Apex suite is deprecated/degraded.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2627,7 +2628,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "eschaton_execute_routed",
-    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton sandbox (execution_mode: 'sandbox'); DBMS work with db_backend=mnemon runs against a real Mnemon database. For lab grading, database_grants scope 'fork_read' allows clone+run while 'fork_grade' is required for /grade.",
+    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton (Void suite expects `def solve(*args)`, `def main(...)`, or `class Solution`); OS-level source rejected by preflight runs in a Thanaton x86_64 (linux/amd64) sandbox (execution_mode: 'sandbox'); DBMS work with db_backend=mnemon runs against a real Mnemon database. For lab grading, database_grants scope 'fork_read' allows clone+run while 'fork_grade' is required for /grade.",
     inputSchema: {
       type: "object",
       properties: {
@@ -6753,9 +6754,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "eschaton_fileio_eval": {
         const a = (args || {}) as any;
-        const inName = String(a.input_filename || "input.txt");
+        if (!String(a.source_code || "").trim()) {
+          return { content: [{ type: "text", text: "Error: 'source_code' is required." }], isError: true };
+        }
+        const inCheck = validateFilesDiffPath(String(a.input_filename || "input.txt").trim(), "input_filename");
+        if (inCheck.error || !inCheck.value) {
+          return { content: [{ type: "text", text: inCheck.error || "Error: invalid 'input_filename'." }], isError: true };
+        }
+        const outCheck = validateFilesDiffPath(String(a.output_filename || "output.txt").trim(), "output_filename");
+        if (outCheck.error || !outCheck.value) {
+          return { content: [{ type: "text", text: outCheck.error || "Error: invalid 'output_filename'." }], isError: true };
+        }
+        const inName = inCheck.value;
         const inContent = a.input_content !== undefined ? String(a.input_content) : "DATA";
-        const outName = String(a.output_filename || "output.txt");
+        const outName = outCheck.value;
         const payload = {
           language_id: Number(a.language_id || 204),
           source_code: String(a.source_code || ""),
@@ -7477,14 +7489,14 @@ async function main() {
       `\nUsage:\n` +
       `  nephis-mcp-server [options]\n` +
       `\nOptions:\n` +
-      `  --profile=<name>  Curated MCP profile: labs (default, <=25 tools) | coding-agent | full\n` +
+      `  --profile=<name>  Curated MCP profile: labs (default, <=25 tools) | coding-agent | deploy | full\n` +
       `  --tools=<suites>  Filter loaded product suites: all | eschaton | thanaton | mnemon | labs (comma-separated)\n` +
       `  -v, --version     Print server version and exit\n` +
       `  -h, --help        Print this help text and exit\n` +
       `\nEnvironment Variables:\n` +
       `  NEPHIS_API_KEY        Required API key (or ~/.nephis/credentials.json)\n` +
       `  NEPHIS_GATEWAY_URL    Gateway base URL (default: https://nephis.theeducode.com)\n` +
-      `  NEPHIS_MCP_PROFILE    Curated MCP profile (default: labs; options: labs, coding-agent, full)\n` +
+      `  NEPHIS_MCP_PROFILE    Curated MCP profile (default: labs; options: labs, coding-agent, deploy, full)\n` +
       `  NEPHIS_MCP_TOOLS      Product suite filter (overridden by --profile / --tools)\n` +
       `  THANATON_API_URL      Thanaton compute API URL\n` +
       `  MNEMON_API_URL        Mnemon database API URL (default: https://db.theeducode.com)\n` +
@@ -7492,7 +7504,7 @@ async function main() {
       `  NEPHIS_ADMIN_SECRET   Optional operator secret to enable 4 admin fleet tools (119 vs 115 tools)\n` +
       `\nPlatform Mode Contracts:\n` +
       `  isolation_mode        'logical' (default, all tiers) | 'process' (paid tiers only; free tier -> 402/403)\n` +
-      `  execution_mode        'sandbox' only (legacy MicroVM 'vm'/'microvm' is dropped -> 400)\n` +
+      `  execution_mode        'sandbox' only on x86_64 linux/amd64 (legacy 'vm'/'microvm' is dropped -> 400)\n` +
       `  database_grants.scope 'fork_read' (clone + run) | 'fork_grade' (clone + run + /grade)\n` +
       `  lab_profile           'browser_zero' | 'request_pooled' | 'checkpoint_lean' | 'dedicated'\n` +
       `\nCommon Tool Workflows:\n` +

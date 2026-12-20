@@ -5,7 +5,7 @@ Production Model Context Protocol (MCP) server for the **NEPHIS 3-Product Suite*
 - **Thanaton** — copy-deployment sandboxes, lab branching, single-call X-Ray, live `main` vs branch compare-probes, 6-ring Linux kernel isolation telemetry, and lifecycle checkpoints.
 - **Mnemon** — 6-engine branchable databases (PostgreSQL, MySQL, MongoDB, Redis, SQLite, Qdrant), WarmSchemaPool telemetry, bounded branch row-diffs, snapshots, and 1-call resets.
 
-**Lean by default (`--profile=labs`, 22 curated tools `<= 25`)** so Cursor, Claude Desktop, and Windsurf get fast, high-accuracy tool selection on first install without flooding LLM context. Switch to `--profile=coding-agent` (21 tools) for autonomous coding sandboxes, or opt into the full surface (120 enabled tools) with `--profile=full` or `--tools=all`. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returns **dual output** (compact summary in `content` + bounded typed JSON in `structuredContent`), **fails closed** on HTTP/auth/toolchain errors (`isError: true` with real status, `request_id`, and remediation), and **scrubs secrets** (API keys, DB passwords in URLs, Bearer headers, JWTs) from all outputs and logs.
+**Lean by default (`--profile=labs`, 22 curated tools `<= 25`)** so Cursor, Claude Desktop, and Windsurf get fast, high-accuracy tool selection on first install without flooding LLM context. Switch to `--profile=coding-agent` (21 tools) for autonomous coding sandboxes, `--profile=deploy` (21 tools) for focused web-app deployments (deploy/env/logs/wake/rollback/health/doctor), or opt into the full surface with `--profile=full` or `--tools=all`. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returns **dual output** (compact summary in `content` + bounded typed JSON in `structuredContent`), **fails closed** on HTTP/auth/toolchain errors (`isError: true` with real status, `request_id`, and remediation), and **scrubs secrets** (API keys, DB passwords in URLs, Bearer headers, JWTs) from all outputs and logs.
 
 No performance number, free-tier promise, or synthetic latency is claimed here. Measure on your own workload against the live gateway (`https://nephis.theeducode.com`).
 
@@ -95,7 +95,7 @@ No performance number, free-tier promise, or synthetic latency is claimed here. 
 |---|---|---|---|
 | `NEPHIS_API_KEY` | Yes | — | Provider-issued API key (or stored in `~/.nephis/credentials.json`). |
 | `NEPHIS_GATEWAY_URL` | No | `https://nephis.theeducode.com` | Unified NEPHIS gateway base URL (`NEPHIS_BASE_URL` also accepted). |
-| `NEPHIS_MCP_PROFILE` | No | `labs` | Curated MCP profile: `labs` (22 tools, default), `coding-agent` (21 tools), or `full` (all enabled tools). Overridden by `--profile=...`. |
+| `NEPHIS_MCP_PROFILE` | No | `labs` | Curated MCP profile: `labs` (22 tools, default), `coding-agent` (21 tools), `deploy` (21 tools), or `full` (all enabled tools). Overridden by `--profile=...`. |
 | `NEPHIS_MCP_TOOLS` | No | — | Product suite filter: `all`, `eschaton`, `thanaton`, `mnemon`, `labs`, or comma-separated (e.g., `thanaton,mnemon`). Overridden by `--profile` / `--tools`. |
 | `THANATON_API_URL` | No | `NEPHIS_GATEWAY_URL` | Optional override for Thanaton compute control plane. |
 | `MNEMON_API_URL` | No | `https://db.theeducode.com` | Optional override for Mnemon database control plane. |
@@ -111,6 +111,9 @@ npx -y nephis-mcp-server@1.1.3 --profile=labs
 
 # Lean coding-agent profile: 21 curated sandbox, checkpoint, SQL, and diagnostics tools
 npx -y nephis-mcp-server@1.1.3 --profile=coding-agent
+
+# Lean deploy profile: 21 curated deploy, env, logs, wake/sleep, rollback, health, and doctor tools
+npx -y nephis-mcp-server@1.1.3 --profile=deploy
 
 # Opt-in full tool catalog (power users)
 npx -y nephis-mcp-server@1.1.3 --profile=full

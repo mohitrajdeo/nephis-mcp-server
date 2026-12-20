@@ -59,7 +59,7 @@ npx -y nephis-mcp-server@1.1.3 --version
    - Recorded across `mnemon_branches`, `deployment_branches`, and `lab_db_bindings`.
 2. **Execution Mode (`execution_mode`):**
    - Only `"sandbox"` is supported across `thanaton_spawn_sandbox`, `thanaton_create_project`, `thanaton_deploy_code`, and `eschaton_execute_routed`.
-   - Legacy Firecracker MicroVM (`"vm"` / `"microvm"`) execution mode is dropped and rejected with HTTP `400`.
+   - Legacy VM (`"vm"` / `"microvm"`) execution mode is dropped and rejected with HTTP `400`. Thanaton compute targets `x86_64` (`linux/amd64`).
 3. **Eschaton & Lab Grant Scopes (`database_grants.scope`):**
    - `"fork_read"` — Grantee can fork a branch and run SQL/app workloads; calling `/grade` is rejected with HTTP `403`.
    - `"fork_grade"` — Grantee can fork a branch, run workloads, and submit their own branch (not `main`) to `/grade`. Default for `lab_*` databases; non-lab databases default to `"fork_read"`.

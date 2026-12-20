@@ -467,8 +467,25 @@ export function buildCreateLabBranchRequest(
   const idemCheck = validateIdempotencyKey(args.idempotency_key);
   if (idemCheck.error) return { error: idemCheck.error };
 
-  if (args.env !== undefined && (typeof args.env !== "object" || args.env === null || Array.isArray(args.env))) {
-    return { error: "Error: 'env' must be a key-value object of environment variables." };
+  let cleanEnv: Record<string, string> | undefined;
+  if (args.env !== undefined) {
+    if (typeof args.env !== "object" || args.env === null || Array.isArray(args.env)) {
+      return { error: "Error: 'env' must be a key-value object of environment variables." };
+    }
+    const envEntries = Object.entries(args.env as Record<string, unknown>);
+    if (envEntries.length > 128) {
+      return { error: "Error: 'env' cannot exceed 128 variables." };
+    }
+    cleanEnv = {};
+    for (const [k, v] of envEntries) {
+      if (!k || k.length > 128 || FORBIDDEN_PATH_SEGMENTS.has(k.toLowerCase()) || CONTROL_CHAR_RE.test(k)) {
+        return { error: `Error: invalid env key '${k}'.` };
+      }
+      if (typeof v !== "string" || v.length > 8192 || CONTROL_CHAR_RE.test(v)) {
+        return { error: `Error: env value for '${k}' must be a string <= 8192 chars without control characters.` };
+      }
+      cleanEnv[k] = v;
+    }
   }
 
   const body: Record<string, unknown> = {};
@@ -489,7 +506,7 @@ export function buildCreateLabBranchRequest(
     body.idle_freeze_seconds = idleCheck.value;
   }
   if (ttlCheck.value !== undefined) body.ttl_seconds = ttlCheck.value;
-  if (args.env !== undefined) body.env = args.env;
+  if (cleanEnv !== undefined) body.env = cleanEnv;
 
   const headers: Record<string, string> = {};
   if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;

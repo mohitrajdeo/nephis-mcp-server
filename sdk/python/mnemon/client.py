@@ -176,7 +176,7 @@ class MnemonClient:
     Supports:
       - Zero-Copy XFS Reflink Branching
       - Schema Diff (501/not implemented per API_REFERENCE) & Branch Reset
-      - Continuous Point-in-Time Recovery (PITR) via Lethe WAL Replay
+      - Persistent Snapshots & Branching (use create_snapshot / create_branch)
       - ParadeDB BM25 & PostgreSQL tsvector Full-Text Search
       - Managed PostgREST RESTful Data API Engine (/rest/v1/...)
       - Branching S3-Compatible Copy-on-Write Object Storage (/storage/v1/...)
@@ -962,7 +962,7 @@ class MnemonClient:
             return f"postgresql://{user}:{password}@{self.proxy_host}:{self.proxy_port}/{tenant_id}?sslmode=require"
 
     def create_snapshot(self, tenant_id: str, name: Optional[str] = None, branch_id: str = "main") -> Dict[str, Any]:
-        """Create a point-in-time snapshot of a database cluster branch."""
+        """Create a persistent snapshot of a database cluster branch."""
         payload = {"name": name or f"snap_{tenant_id}", "branch_id": branch_id}
         resp = self._send("POST", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/snapshots", json=payload, headers=self._idem_headers(), timeout=self._t(15))
         if not resp.ok:
@@ -977,7 +977,7 @@ class MnemonClient:
         return resp.json().get("snapshots", [])
 
     def get_pitr_timelines(self, tenant_id: str) -> Dict[str, Any]:
-        """Retrieve available WAL archiving timelines and PITR restoration windows."""
+        """Deprecated: WAL archiving timeline endpoints are not available on current deployments. Use list_snapshots() instead."""
         resp = self._send("GET", f"{self.api_url}/v1/projects/{quote(tenant_id, safe='')}/pitr/timelines", headers=self._headers(), timeout=self._t(15))
         if not resp.ok:
             self._raise_http_error(f"Failed to fetch PITR timelines", resp)

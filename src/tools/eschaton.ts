@@ -15,6 +15,7 @@
  */
 
 import { validateBoundedInteger } from "../security-guards.js";
+import { validateFilesDiffPath } from "../course-labs.js";
 import { getToolAnnotations, McpToolAnnotations } from "./annotations.js";
 import {
   buildDualToolOutput,
@@ -250,16 +251,26 @@ export function buildEschatonDiagnosticsRequest(
       },
     ];
   } else if (normalizedSuite === "FileIO") {
-    const inName =
+    const rawInName =
       typeof rawArgs.input_filename === "string" && rawArgs.input_filename.trim()
         ? rawArgs.input_filename.trim()
         : "input.txt";
+    const inCheck = validateFilesDiffPath(rawInName, "input_filename");
+    if (inCheck.error || !inCheck.value) {
+      return { error: inCheck.error || "Error: invalid 'input_filename'." };
+    }
+    const inName = inCheck.value;
     const inContent =
       rawArgs.input_content !== undefined ? String(rawArgs.input_content) : "";
-    const outName =
+    const rawOutName =
       typeof rawArgs.output_filename === "string" && rawArgs.output_filename.trim()
         ? rawArgs.output_filename.trim()
         : "output.txt";
+    const outCheck = validateFilesDiffPath(rawOutName, "output_filename");
+    if (outCheck.error || !outCheck.value) {
+      return { error: outCheck.error || "Error: invalid 'output_filename'." };
+    }
+    const outName = outCheck.value;
     testCases = [
       {
         id: 1,
@@ -357,6 +368,75 @@ function asArr(v: unknown): unknown[] {
  * `eschaton/brain/diagnostics.go`) into bounded dual output (`content` summary +
  * `structuredContent` typed JSON). Fails closed when `diagnostics.tool_error` is present.
  */
+const ESCHATON_ERROR_STATUSES = new Set<string>([
+  "error",
+  "failed",
+  "fail",
+  "compile_error",
+  "compilation_error",
+  "runtime_error",
+  "timeout",
+  "tle",
+  "mle",
+  "ole",
+  "internal_error",
+  "tool_error",
+]);
+
+function firstNonEmptyStr(...vals: unknown[]): string | undefined {
+  for (const v of vals) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
+function collectEschatonErrorDetails(
+  resp: Record<string, unknown>,
+  diag?: Record<string, unknown>,
+  suiteObj?: Record<string, unknown>
+): {
+  errText?: string;
+  exitCode?: number;
+  errorCode?: string;
+  requestId?: string;
+  remediation?: string;
+  retryAfter?: string | number;
+  isHardError: boolean;
+} {
+  const errText = firstNonEmptyStr(
+    resp.error,
+    resp.Error,
+    resp.compile_output,
+    resp.compile_error,
+    resp.stderr,
+    suiteObj?.error,
+    suiteObj?.compile_error,
+    suiteObj?.compile_output,
+    suiteObj?.stderr,
+    diag?.error,
+    diag?.stderr
+  );
+  const exitCode =
+    typeof resp.exit_code === "number" && resp.exit_code !== 0
+      ? resp.exit_code
+      : typeof suiteObj?.exit_code === "number" && suiteObj.exit_code !== 0
+      ? suiteObj.exit_code
+      : undefined;
+  const errorCode = firstNonEmptyStr(resp.error_code, diag?.error_code);
+  const requestId = firstNonEmptyStr(resp.request_id);
+  const remediation = firstNonEmptyStr(resp.remediation);
+  const retryAfter =
+    typeof resp.retry_after === "string" || typeof resp.retry_after === "number"
+      ? resp.retry_after
+      : undefined;
+  const rawStatus = firstNonEmptyStr(resp.status, resp.verdict);
+  const statusIsError = rawStatus ? ESCHATON_ERROR_STATUSES.has(rawStatus.toLowerCase()) : false;
+  const isHardError = Boolean(errText || statusIsError || exitCode !== undefined || errorCode);
+  return { errText, exitCode, errorCode, requestId, remediation, retryAfter, isHardError };
+}
+
 export function formatEschatonDiagnosticOutput(
   rawResponse: unknown,
   suiteHint?: string,
@@ -523,20 +603,47 @@ export function formatEschatonDiagnosticOutput(
     lines.push(
       `Apex: ${apex.passed_tests ?? 0}/${apex.total_tests ?? cases.length} passed, peak_memory_kb=${apex.peak_memory_kb ?? "—"}, total_wall_time_ms=${apex.total_wall_time_ms ?? "—"}.`
     );
+    const errText = [resp.error, resp.Error, resp.compile_output, resp.stderr, apex.error, apex.compile_error]
+      .find((v) => typeof v === "string" && v.trim().length > 0) as string | undefined;
+    if (errText) {
+      lines.push(`Error/stderr: ${errText.trim().slice(0, 1000)}`);
+    }
     structuredDiag.apex = {
       total_tests: apex.total_tests ?? cases.length,
       passed_tests: apex.passed_tests ?? 0,
       failed_tests: apex.failed_tests ?? 0,
       peak_memory_kb: apex.peak_memory_kb ?? null,
       total_wall_time_ms: apex.total_wall_time_ms ?? null,
+      ...(errText ? { error: errText.trim().slice(0, 2000) } : {}),
       cases: cases.slice(0, maxCases),
       ...(cases.length > maxCases ? { cases_truncated: true } : {}),
     };
   }
 
+  const activeSuiteObj = apex || complexity || sanitizer || dbms || fileIo || sj;
+  const errMeta = collectEschatonErrorDetails(resp, diag, activeSuiteObj);
+
+  // Surface compile_output / stderr / error / non-zero exit_code across ALL suites
+  // (Apex already appended Error/stderr above when errText matched; avoid duplicating the exact line)
+  const alreadyHasErrLine = lines.some((l) => l.startsWith("Error/stderr:"));
+  if (errMeta.errText && !alreadyHasErrLine) {
+    lines.push(`Error/stderr: ${errMeta.errText.slice(0, 2000)}`);
+  }
+  const metaParts: string[] = [];
+  if (errMeta.exitCode !== undefined) metaParts.push(`exit_code=${errMeta.exitCode}`);
+  if (errMeta.errorCode) metaParts.push(`error_code=${errMeta.errorCode}`);
+  if (errMeta.requestId) metaParts.push(`request_id=${errMeta.requestId}`);
+  if (errMeta.retryAfter !== undefined) metaParts.push(`retry_after=${errMeta.retryAfter}`);
+  if (metaParts.length > 0) {
+    lines.push(`Error metadata: ${metaParts.join(", ")}.`);
+  }
+  if (errMeta.remediation) {
+    lines.push(`Remediation: ${errMeta.remediation}`);
+  }
+
   if (lines.length === 0) {
     const results = asArr(resp.results);
-    const status = resp.status ?? resp.verdict ?? "completed";
+    const status = resp.status ?? resp.verdict ?? (errMeta.isHardError ? "error" : "—");
     lines.push(
       `Eschaton ${suite}: status=${String(status)}${
         results.length > 0 ? `, test_cases=${results.length}` : ""
@@ -550,6 +657,7 @@ export function formatEschatonDiagnosticOutput(
   };
 
   return buildDualToolOutput(lines.join("\n"), structuredPayload, {
+    isError: errMeta.isHardError,
     boundOptions: {
       maxStringChars: 4096,
       maxArrayItems: maxCases,
@@ -653,6 +761,18 @@ export function formatEschatonWorkersOutput(
   opts: { regionFilter?: string; tierFilter?: string; includeDraining?: boolean } = {}
 ): DualToolResult {
   const resp = asObj(rawResponse) || {};
+  const workerErr = firstNonEmptyStr(resp.error, resp.Error, resp.stderr);
+  if (workerErr) {
+    const errCode = firstNonEmptyStr(resp.error_code);
+    const reqId = firstNonEmptyStr(resp.request_id);
+    const rem = firstNonEmptyStr(resp.remediation);
+    const msg =
+      `Eschaton Workers FAILED: ${workerErr}` +
+      (errCode ? ` (error_code=${errCode})` : "") +
+      (reqId ? ` [request_id=${reqId}]` : "") +
+      (rem ? ` Remediation: ${rem}` : "");
+    return buildDualToolOutput(msg, resp, { isError: true });
+  }
   const rawWorkers = asArr(resp.workers);
   const parsed: ParsedEschatonWorker[] = [];
 
@@ -733,6 +853,18 @@ export function formatEschatonWorkersOutput(
  */
 export function formatEschatonMeshNodesOutput(rawResponse: unknown): DualToolResult {
   const resp = asObj(rawResponse) || {};
+  const meshErr = firstNonEmptyStr(resp.error, resp.Error, resp.stderr);
+  if (meshErr) {
+    const errCode = firstNonEmptyStr(resp.error_code);
+    const reqId = firstNonEmptyStr(resp.request_id);
+    const rem = firstNonEmptyStr(resp.remediation);
+    const msg =
+      `Gateway NodeMesh FAILED: ${meshErr}` +
+      (errCode ? ` (error_code=${errCode})` : "") +
+      (reqId ? ` [request_id=${reqId}]` : "") +
+      (rem ? ` Remediation: ${rem}` : "");
+    return buildDualToolOutput(msg, resp, { isError: true });
+  }
   const rawNodes = asArr(resp.nodes);
   const nodes = rawNodes
     .map((item) => {
