@@ -9,8 +9,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { CourseLabHttpRequest } from "./tools/course-labs.js";
 export declare const CANONICAL_BASE_URL = "https://nephis.theeducode.com";
-export declare const MCP_SERVER_VERSION = "1.1.4";
-export declare const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/1.1.4";
+export declare const MCP_SERVER_VERSION = "1.1.5";
+export declare const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/1.1.5";
 export declare function resolveGatewayUrl(): string;
 export declare const NEPHIS_GATEWAY_URL: string;
 export declare const NEPHIS_BASE_URL: string;

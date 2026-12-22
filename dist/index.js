@@ -181,7 +181,7 @@ Environment Variables:
 ` +
             `  NEPHIS_GATEWAY_URL    Gateway base URL (default: https://nephis.theeducode.com)
 ` +
-            `  NEPHIS_MCP_PROFILE    Curated MCP profile (default: labs; options: labs, coding-agent, full)
+            `  NEPHIS_MCP_PROFILE    Curated MCP profile (default: labs; options: labs, coding-agent, deploy, full)
 ` +
             `  NEPHIS_MCP_TOOLS      Product suite filter (overridden by --profile / --tools)
 ` +
@@ -191,7 +191,7 @@ Environment Variables:
 ` +
             `  ESCHATON_API_URL      Eschaton execution API URL
 ` +
-            `  NEPHIS_ADMIN_SECRET   Optional operator secret to enable 4 admin fleet tools (119 vs 115 tools)
+            `  NEPHIS_ADMIN_SECRET   Optional operator secret to enable admin fleet tools (opt-in --profile=full)
 ` +
             `
 Platform Mode Contracts:
@@ -253,6 +253,6 @@ Run without flags to serve MCP JSON-RPC over stdio.
     process.once("SIGTERM", shutdown);
 }
 main().catch((err) => {
-    console.error("[Thanaton MCP] Fatal error:", err);
+    console.error("[NEPHIS MCP] Fatal error:", err);
     process.exit(1);
 });
