@@ -20,7 +20,7 @@ No performance number, free-tier promise, or synthetic latency is claimed here. 
   "mcpServers": {
     "nephis": {
       "command": "npx",
-      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=labs"],
+      "args": ["-y", "nephis-mcp-server@1.1.6", "--profile=labs"],
       "env": {
         "NEPHIS_API_KEY": "mrd_live_YOUR_KEY",
         "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
@@ -37,7 +37,7 @@ No performance number, free-tier promise, or synthetic latency is claimed here. 
   "mcpServers": {
     "nephis": {
       "command": "npx",
-      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=coding-agent"],
+      "args": ["-y", "nephis-mcp-server@1.1.6", "--profile=coding-agent"],
       "env": {
         "NEPHIS_API_KEY": "mrd_live_YOUR_KEY",
         "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
@@ -77,7 +77,7 @@ No performance number, free-tier promise, or synthetic latency is claimed here. 
     "nephis": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "nephis-mcp-server@1.1.3", "--profile=labs"],
+      "args": ["-y", "nephis-mcp-server@1.1.6", "--profile=labs"],
       "env": {
         "NEPHIS_API_KEY": "${input:nephis-api-key}",
         "NEPHIS_GATEWAY_URL": "https://nephis.theeducode.com"
@@ -106,25 +106,25 @@ No performance number, free-tier promise, or synthetic latency is claimed here. 
 
 ```bash
 # Default lean profile: 22 curated lab, DB, grading, and verification tools
-npx -y nephis-mcp-server@1.1.3
-npx -y nephis-mcp-server@1.1.3 --profile=labs
+npx -y nephis-mcp-server@1.1.6
+npx -y nephis-mcp-server@1.1.6 --profile=labs
 
 # Lean coding-agent profile: 21 curated sandbox, checkpoint, SQL, and diagnostics tools
-npx -y nephis-mcp-server@1.1.3 --profile=coding-agent
+npx -y nephis-mcp-server@1.1.6 --profile=coding-agent
 
 # Opt-in full tool catalog (power users)
-npx -y nephis-mcp-server@1.1.3 --profile=full
-npx -y nephis-mcp-server@1.1.3 --tools=all
+npx -y nephis-mcp-server@1.1.6 --profile=full
+npx -y nephis-mcp-server@1.1.6 --tools=all
 
 # Single product suite filters (keeps core platform auth/health/doctor tools active)
-npx -y nephis-mcp-server@1.1.3 --tools=eschaton
-npx -y nephis-mcp-server@1.1.3 --tools=thanaton
-npx -y nephis-mcp-server@1.1.3 --tools=mnemon
-npx -y nephis-mcp-server@1.1.3 --tools=labs
+npx -y nephis-mcp-server@1.1.6 --tools=eschaton
+npx -y nephis-mcp-server@1.1.6 --tools=thanaton
+npx -y nephis-mcp-server@1.1.6 --tools=mnemon
+npx -y nephis-mcp-server@1.1.6 --tools=labs
 
 # CLI help & version
-npx -y nephis-mcp-server@1.1.3 --help
-npx -y nephis-mcp-server@1.1.3 --version
+npx -y nephis-mcp-server@1.1.6 --help
+npx -y nephis-mcp-server@1.1.6 --version
 ```
 
 ---
