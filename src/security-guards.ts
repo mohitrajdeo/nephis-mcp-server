@@ -677,3 +677,120 @@ export function extractResponseWarnings(
 
   return warnings;
 }
+
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+export function validateRfc3339Timestamp(
+  raw: unknown,
+  fieldName: string = "expires_at"
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: `Error: '${fieldName}' must be an RFC3339 UTC timestamp string (e.g. 2026-12-21T12:00:00Z).` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: undefined };
+  }
+  if (CONTROL_CHAR_RE.test(trimmed) || !RFC3339_RE.test(trimmed)) {
+    return { error: `Error: invalid '${fieldName}' '${trimmed}': must be an RFC3339 timestamp (e.g. 2026-12-21T12:00:00Z).` };
+  }
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) {
+    return { error: `Error: invalid '${fieldName}' '${trimmed}': unparseable RFC3339 timestamp.` };
+  }
+  return { value: new Date(ms).toISOString().replace(/\.000Z$/, "Z") };
+}
+
+export function validateExecutionModeStrict(
+  raw: unknown
+): { value?: "sandbox"; error?: string } {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { value: "sandbox" };
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === "sandbox") {
+    return { value: "sandbox" };
+  }
+  if (normalized === "vm" || normalized === "microvm" || normalized === "firecracker") {
+    return {
+      error: `Error: execution_mode '${String(raw)}' is unsupported and rejected client-side (400). Only execution_mode: 'sandbox' is supported.`,
+    };
+  }
+  return {
+    error: `Error: invalid 'execution_mode' '${String(raw)}'. Only 'sandbox' is supported.`,
+  };
+}
+
+export function validateStorageKey(
+  raw: unknown,
+  fieldName: string = "starter_archive_storage_key"
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: `Error: '${fieldName}' must be a string.` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined };
+  if (
+    trimmed.length > 512 ||
+    trimmed.startsWith("/") ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return {
+      error: `Error: '${fieldName}' must be a clean object storage key (<=512 chars, no leading '/', '..', backslashes, or control characters).`,
+    };
+  }
+  return { value: trimmed };
+}
+
+export function validateHttpPath(
+  raw: unknown,
+  fieldName: string = "http_path"
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: `Error: '${fieldName}' must be a relative HTTP path string starting with '/'.` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined };
+  if (
+    trimmed.length > 512 ||
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return {
+      error: `Error: '${fieldName}' must start with a single '/' (<=512 chars, no control characters).`,
+    };
+  }
+  return { value: trimmed };
+}
+
+export function parseRetryAfterMs(
+  retryAfterHeader: unknown,
+  maxMs: number = 5000,
+  minMs: number = 200
+): number {
+  if (!retryAfterHeader) return Math.min(1000, maxMs);
+  const trimmed = String(retryAfterHeader).trim();
+  if (!trimmed) return Math.min(1000, maxMs);
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(Math.max(Math.round(secs * 1000), minMs), maxMs);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    return Math.min(Math.max(delta, minMs), maxMs);
+  }
+  return Math.min(1000, maxMs);
+}

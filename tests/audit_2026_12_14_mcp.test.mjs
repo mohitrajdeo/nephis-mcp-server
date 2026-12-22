@@ -27,6 +27,8 @@ async function loadPureTsModule(absPath) {
     .replace(/\)\s*:\s*(?:\{[^}]*\}|[^{=\n]+)\s*\{/g, ") {")
     // Strip parameter type annotations inside function signatures (including Record<K, V> and unions)
     .replace(/(\b\w+)\??\s*:\s*(?:Record<[^<>]+>(?:\s*\|\s*undefined)?|string\s*\|\s*undefined|string|number|boolean|unknown|Response|MongoQueryBuildOptions)(?=\s*[,)=])/g, "$1")
+    // Strip `as const` assertions
+    .replace(/\s+as\s+const\b/g, "")
     // Strip non-null assertions (safe for our pure helper modules)
     .replace(/(\w)!\./g, "$1.");
 
@@ -44,7 +46,15 @@ async function loadPureTsModule(absPath) {
 
 const tenantScope = await loadPureTsModule(path.join(MCP_ROOT, "src", "tenant-scope.ts"));
 const guards = await loadPureTsModule(path.join(MCP_ROOT, "src", "security-guards.ts"));
-const indexSrc = fs.readFileSync(path.join(MCP_ROOT, "src", "index.ts"), "utf8");
+const indexSrc = [
+  "src/http.ts",
+  "src/tools/index.ts",
+  "src/tools/nephis.ts",
+  "src/tools/thanaton.ts",
+  "src/tools/mnemon.ts",
+  "src/tools/eschaton.ts",
+  "src/index.ts",
+].map((rel) => fs.readFileSync(path.join(MCP_ROOT, rel), "utf8")).join("\n");
 const gatewayMainGo = fs.readFileSync(path.join(REPO_ROOT, "nephis-gateway", "main.go"), "utf8");
 
 describe("Runtime Unit Tests: tenant-scope.ts", () => {

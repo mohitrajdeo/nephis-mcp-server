@@ -26,7 +26,7 @@ const serverPath = path.resolve(__dirname, "../dist/index.js");
 const caBundlePath = path.resolve(__dirname, "../../configs/tls/nephis-ca-bundle.pem");
 
 const API_KEY = process.env.NEPHIS_API_KEY || process.env.THANATON_API_KEY || process.env.ESCHATON_API_KEY || "";
-const RUN_LIVE = process.env.NEPHIS_LIVE_TESTS === "1" && Boolean(API_KEY);
+if (!API_KEY) throw new Error("Set NEPHIS_API_KEY before running live MCP tests");
 const THANATON_URL = process.env.THANATON_API_URL || process.env.NEPHIS_BASE_URL || "https://nephis.theeducode.com";
 const ESCHATON_URL = process.env.NEPHIS_API_URL || "https://nephis.theeducode.com";
 let ANCHOR_PROJECT_ID = process.env.NEPHIS_ANCHOR_PROJECT || "3eb8d9e9-819f-47b1-89b3-5157b88570a8";
@@ -34,7 +34,7 @@ let LIVE_TENANT_ID = "b7de0a5a-3e48-41eb-afc2-f62d5d4483b1";
 let LIVE_TENANT_NAME = "Mohit Raj Deo";
 let LIVE_TIER = "enterprise";
 
-describe("Thanaton MCP Server Protocol & Live Tools Integration", { skip: !RUN_LIVE ? "Set NEPHIS_LIVE_TESTS=1 and NEPHIS_API_KEY to run live gateway MCP tests" : false }, () => {
+describe("Thanaton MCP Server Protocol & Live Tools Integration", () => {
   let child: ChildProcess;
   let requestId = 1;
   const pendingRequests = new Map<number, (res: any) => void>();
@@ -46,8 +46,7 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", { skip: !RUN_L
       env: {
         ...process.env,
         NODE_EXTRA_CA_CERTS: caBundlePath,
-        // The integration suite tests the full enabled tool surface and synthetic tenants.
-        NEPHIS_MCP_PROFILE: "full",
+        // The integration suite provisions synthetic tenants on purpose.
         NEPHIS_ALLOW_CROSS_TENANT: "1",
         THANATON_API_URL: THANATON_URL,
         NEPHIS_BASE_URL: ESCHATON_URL,
@@ -62,8 +61,6 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", { skip: !RUN_L
       },
     });
 
-    // Drain stderr continuously so the child process pipe buffer can never deadlock
-    child.stderr?.resume();
     child.stdout?.setEncoding("utf-8");
     child.stdout?.on("data", (chunk: string) => {
       buffer += chunk;
@@ -145,28 +142,8 @@ describe("Thanaton MCP Server Protocol & Live Tools Integration", { skip: !RUN_L
     await new Promise((r) => setTimeout(r, 350));
   });
 
-  after(async () => {
-    for (const [id, cb] of pendingRequests.entries()) {
-      pendingRequests.delete(id);
-      cb({ error: { message: "Test teardown" } });
-    }
-    if (!child || child.exitCode !== null || child.killed) return;
-    try { child.stdin?.end(); } catch {}
-    await new Promise<void>((resolve) => {
-      const forceTimer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch {}
-        resolve();
-      }, 2000);
-      forceTimer.unref();
-      child.once("exit", () => {
-        clearTimeout(forceTimer);
-        resolve();
-      });
-      try { child.kill("SIGTERM"); } catch {
-        clearTimeout(forceTimer);
-        resolve();
-      }
-    });
+  after(() => {
+    child.kill();
   });
 
   function sendRpc(method: string, params: any, timeoutMs: number = 30000): Promise<any> {

@@ -2,9 +2,9 @@
  * Profile & product-suite CLI / environment variable filtering for nephis-mcp-server.
  *
  * Supports:
- *   --profile=labs|coding-agent|deploy|full   (default: labs — <= 25 curated tools)
+ *   --profile=labs|coding-agent|full   (default: labs — <= 25 curated tools)
  *   --profile <profile>
- *   NEPHIS_MCP_PROFILE=labs|coding-agent|deploy|full
+ *   NEPHIS_MCP_PROFILE=labs|coding-agent|full
  *   --tools=all|eschaton|thanaton|mnemon|labs  (or comma-separated combinations)
  *   --tools <suite>
  *   NEPHIS_MCP_TOOLS=all|eschaton|thanaton|mnemon|labs
@@ -102,15 +102,15 @@ export const PROFILE_CODING_AGENT_TOOLS = new Set<string>([
   "mnemon_create_snapshot",
 ]);
 
-// Lean deploy profile ("deploy", 21 tools <= 25): focused web-app deployment,
-// env vars, logs, wake/sleep, rollback/promote, health, and doctor diagnostics.
+// Lean deploy profile ("deploy", 22 tools <= 25): project lifecycle, deployments,
+// logs, env vars, rollback/promote, DB provisioning/branching/snapshots, and reliability.
 export const PROFILE_DEPLOY_TOOLS = new Set<string>([
   "nephis_whoami",
   "nephis_health",
   "nephis_readyz",
+  "nephis_reliability",
   "nephis_doctor",
   "nephis_trace_request",
-  "nephis_account",
   "thanaton_list_projects",
   "thanaton_create_project",
   "thanaton_deploy_code",
@@ -118,14 +118,15 @@ export const PROFILE_DEPLOY_TOOLS = new Set<string>([
   "thanaton_deployment_status",
   "thanaton_get_logs",
   "thanaton_manage_env",
-  "thanaton_inspect_environments",
+  "thanaton_stop_project",
+  "thanaton_start_project",
   "thanaton_rollback",
   "thanaton_promote",
-  "thanaton_start_project",
-  "thanaton_stop_project",
-  "thanaton_wake_sandbox",
-  "thanaton_sleep_sandbox",
-  "thanaton_list_sandboxes",
+  "mnemon_create_tenant",
+  "mnemon_create_branch",
+  "mnemon_execute_sql",
+  "mnemon_create_snapshot",
+  "mnemon_wal_flush",
 ]);
 
 export const LABS_SUITE_TOOLS = new Set<string>([
@@ -271,7 +272,7 @@ function resolveProfileResult(
       profile === "labs"
         ? ["labs"]
         : profile === "deploy"
-        ? ["thanaton"]
+        ? ["thanaton", "mnemon"]
         : ["thanaton", "mnemon", "eschaton"],
     isAll: false,
     source,

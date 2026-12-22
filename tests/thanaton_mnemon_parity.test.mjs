@@ -8,7 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
 
 test("MCP server covers all 6 Mnemon DB engines and Thanaton/AgentEnv routes", () => {
-  const indexSrc = fs.readFileSync(path.join(repoRoot, "mcp-server/src/index.ts"), "utf-8");
+  const indexSrc = [
+  "mcp-server/src/http.ts",
+  "mcp-server/src/tools/index.ts",
+  "mcp-server/src/tools/nephis.ts",
+  "mcp-server/src/tools/thanaton.ts",
+  "mcp-server/src/tools/mnemon.ts",
+  "mcp-server/src/tools/eschaton.ts",
+  "mcp-server/src/index.ts",
+].map((rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8")).join("\n");
   for (const engine of ["postgres", "mysql", "sqlite", "redis", "mongodb", "qdrant"]) {
     assert.ok(indexSrc.includes(`"${engine}"`), `mcp-server/src/index.ts missing engine ${engine}`);
   }

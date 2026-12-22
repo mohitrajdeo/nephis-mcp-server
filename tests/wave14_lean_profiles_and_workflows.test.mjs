@@ -71,7 +71,15 @@ async function loadModules() {
 }
 
 const { filter, workflows, annotations } = await loadModules();
-const indexSrc = fs.readFileSync(path.join(MCP_ROOT, "src", "index.ts"), "utf8");
+const indexSrc = [
+  "src/http.ts",
+  "src/tools/index.ts",
+  "src/tools/nephis.ts",
+  "src/tools/thanaton.ts",
+  "src/tools/mnemon.ts",
+  "src/tools/eschaton.ts",
+  "src/index.ts",
+].map((rel) => fs.readFileSync(path.join(MCP_ROOT, rel), "utf8")).join("\n");
 const annotationsSrc = fs.readFileSync(path.join(MCP_ROOT, "src", "tools", "annotations.ts"), "utf8");
 
 function getEnabledToolNames() {

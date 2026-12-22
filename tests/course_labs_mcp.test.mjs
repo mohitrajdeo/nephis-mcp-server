@@ -48,7 +48,15 @@ async function loadCourseLabsModules() {
 }
 
 const { guards, courseLabs } = await loadCourseLabsModules();
-const indexSrc = fs.readFileSync(path.join(MCP_ROOT, "src", "index.ts"), "utf8");
+const indexSrc = [
+  "src/http.ts",
+  "src/tools/index.ts",
+  "src/tools/nephis.ts",
+  "src/tools/thanaton.ts",
+  "src/tools/mnemon.ts",
+  "src/tools/eschaton.ts",
+  "src/index.ts",
+].map((rel) => fs.readFileSync(path.join(MCP_ROOT, rel), "utf8")).join("\n");
 
 const COURSE_LAB_TOOLS = [
   "thanaton_create_lab_branch",
@@ -67,7 +75,7 @@ describe("Course Labs & WarmSchemaPool MCP Tool Registration", () => {
     assert.ok(enabledStart !== -1 && enabledEnd !== -1, "ENABLED_TOOLS block not found");
     const enabledBlock = indexSrc.slice(enabledStart, enabledEnd);
     const entries = enabledBlock.match(/"[a-z0-9_]+"/g) || [];
-    assert.equal(entries.length, 123, `Expected 123 enabled tools, got ${entries.length}`);
+    assert.equal(entries.length, 124, `Expected 124 enabled tools, got ${entries.length}`);
 
     for (const toolName of COURSE_LAB_TOOLS) {
       assert.ok(enabledBlock.includes(`"${toolName}"`), `${toolName} missing from ENABLED_TOOLS`);

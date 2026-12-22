@@ -8,10 +8,14 @@
 
 import {
   validateBoundedInteger,
+  validateExecutionModeStrict,
+  validateHttpPath,
   validateHttpUrl,
   validateIdempotencyKey,
   validateOptionalCommand,
   validateProjectIdentifier,
+  validateRfc3339Timestamp,
+  validateStorageKey,
 } from "./security-guards.js";
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -417,6 +421,116 @@ function validateOptionalIsolationMode(
   };
 }
 
+export function validateStudentWritablePaths(
+  raw: unknown
+): { value?: string[]; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return { error: "Error: 'student_writable_paths' must be an array of clean relative paths." };
+  }
+  if (raw.length > 128) {
+    return { error: "Error: 'student_writable_paths' cannot exceed 128 entries." };
+  }
+  const clean: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item !== "string") {
+      return { error: `Error: student_writable_paths[${i}] must be a string.` };
+    }
+    const trimmed = item.trim();
+    const check = validateFilesDiffPath(trimmed.replace(/\/+$/, ""), "student_writable_paths");
+    if (check.error) {
+      return { error: check.error };
+    }
+    clean.push(trimmed);
+  }
+  return { value: clean };
+}
+
+export function validateHttpAssertions(
+  raw: unknown
+): { value?: Record<string, unknown>[]; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return { error: "Error: 'http_assertions' must be an array of HTTP assertion objects." };
+  }
+  if (raw.length > 64) {
+    return { error: "Error: 'http_assertions' cannot exceed 64 entries." };
+  }
+  const clean: Record<string, unknown>[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { error: `Error: http_assertions[${i}] must be an object.` };
+    }
+    const obj = item as Record<string, unknown>;
+    if (obj.path !== undefined && obj.path !== "") {
+      const pCheck = validateHttpPath(obj.path, `http_assertions[${i}].path`);
+      if (pCheck.error) return { error: pCheck.error };
+    }
+    if (obj.expect_status !== undefined && obj.expect_status !== null) {
+      const stCheck = validateBoundedInteger(obj.expect_status, `http_assertions[${i}].expect_status`, 100, 599);
+      if (stCheck.error) return { error: stCheck.error };
+    }
+    clean.push(obj);
+  }
+  return { value: clean };
+}
+
+export function validateSqlAssertions(
+  raw: unknown
+): { value?: Record<string, unknown>[]; error?: string } {
+  if (raw === undefined || raw === null) {
+    return { value: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return { error: "Error: 'sql_assertions' must be an array of SQL assertion objects." };
+  }
+  if (raw.length > 64) {
+    return { error: "Error: 'sql_assertions' cannot exceed 64 entries." };
+  }
+  const clean: Record<string, unknown>[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { error: `Error: sql_assertions[${i}] must be an object.` };
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.query !== "string" || !obj.query.trim()) {
+      return { error: `Error: sql_assertions[${i}].query must be a non-empty SQL string.` };
+    }
+    if (obj.engine !== undefined && obj.engine !== null && obj.engine !== "") {
+      if (typeof obj.engine !== "string" || !LAB_DB_ENGINE_SET.has(obj.engine.trim().toLowerCase())) {
+        return { error: `Error: invalid sql_assertions[${i}].engine '${String(obj.engine)}'.` };
+      }
+    }
+    clean.push(obj);
+  }
+  return { value: clean };
+}
+
+export function validateOptionalSqlText(
+  raw: unknown,
+  fieldName: string
+): { value?: string; error?: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { error: `Error: '${fieldName}' must be a SQL string.` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined };
+  if (Buffer.byteLength(trimmed, "utf-8") > 2 * 1024 * 1024) {
+    return { error: `Error: '${fieldName}' exceeds 2 MiB limit.` };
+  }
+  return { value: trimmed };
+}
+
 export function buildCreateLabBranchRequest(
   args: Record<string, unknown>
 ): { request?: CourseLabHttpRequest; error?: string } {
@@ -451,8 +565,38 @@ export function buildCreateLabBranchRequest(
   const starterCheck = validateStarterFiles(args.starter_files, "starter_files");
   if (starterCheck.error) return { error: starterCheck.error };
 
+  const execCheck = validateExecutionModeStrict(args.execution_mode);
+  if (execCheck.error) return { error: execCheck.error };
+
   const initCmdCheck = validateOptionalCommand(args.init_command, "init_command");
   if (initCmdCheck.error) return { error: initCmdCheck.error };
+
+  const startCmdCheck = validateOptionalCommand(args.start_command, "start_command");
+  if (startCmdCheck.error) return { error: startCmdCheck.error };
+
+  const gradeCmdCheck = validateOptionalCommand(args.grade_command, "grade_command");
+  if (gradeCmdCheck.error) return { error: gradeCmdCheck.error };
+
+  const httpPathCheck = validateHttpPath(args.http_path, "http_path");
+  if (httpPathCheck.error) return { error: httpPathCheck.error };
+
+  const httpAssertCheck = validateHttpAssertions(args.http_assertions);
+  if (httpAssertCheck.error) return { error: httpAssertCheck.error };
+
+  const sqlAssertCheck = validateSqlAssertions(args.sql_assertions);
+  if (sqlAssertCheck.error) return { error: sqlAssertCheck.error };
+
+  const writableCheck = validateStudentWritablePaths(args.student_writable_paths);
+  if (writableCheck.error) return { error: writableCheck.error };
+
+  const seedSqlCheck = validateOptionalSqlText(args.seed_sql, "seed_sql");
+  if (seedSqlCheck.error) return { error: seedSqlCheck.error };
+
+  const seedMysqlCheck = validateOptionalSqlText(args.seed_mysql_sql ?? args.seed_sql_mysql, "seed_mysql_sql");
+  if (seedMysqlCheck.error) return { error: seedMysqlCheck.error };
+
+  const storageKeyCheck = validateStorageKey(args.starter_archive_storage_key ?? args.storage_key, "starter_archive_storage_key");
+  if (storageKeyCheck.error) return { error: storageKeyCheck.error };
 
   if (args.auto_start !== undefined && typeof args.auto_start !== "boolean") {
     return { error: "Error: 'auto_start' must be a boolean." };
@@ -464,28 +608,14 @@ export function buildCreateLabBranchRequest(
   const ttlCheck = validateBoundedInteger(args.ttl_seconds, "ttl_seconds", 60, 2592000);
   if (ttlCheck.error) return { error: ttlCheck.error };
 
+  const expiresCheck = validateRfc3339Timestamp(args.expires_at, "expires_at");
+  if (expiresCheck.error) return { error: expiresCheck.error };
+
   const idemCheck = validateIdempotencyKey(args.idempotency_key);
   if (idemCheck.error) return { error: idemCheck.error };
 
-  let cleanEnv: Record<string, string> | undefined;
-  if (args.env !== undefined) {
-    if (typeof args.env !== "object" || args.env === null || Array.isArray(args.env)) {
-      return { error: "Error: 'env' must be a key-value object of environment variables." };
-    }
-    const envEntries = Object.entries(args.env as Record<string, unknown>);
-    if (envEntries.length > 128) {
-      return { error: "Error: 'env' cannot exceed 128 variables." };
-    }
-    cleanEnv = {};
-    for (const [k, v] of envEntries) {
-      if (!k || k.length > 128 || FORBIDDEN_PATH_SEGMENTS.has(k.toLowerCase()) || CONTROL_CHAR_RE.test(k)) {
-        return { error: `Error: invalid env key '${k}'.` };
-      }
-      if (typeof v !== "string" || v.length > 8192 || CONTROL_CHAR_RE.test(v)) {
-        return { error: `Error: env value for '${k}' must be a string <= 8192 chars without control characters.` };
-      }
-      cleanEnv[k] = v;
-    }
+  if (args.env !== undefined && (typeof args.env !== "object" || args.env === null || Array.isArray(args.env))) {
+    return { error: "Error: 'env' must be a key-value object of environment variables." };
   }
 
   const body: Record<string, unknown> = {};
@@ -493,6 +623,7 @@ export function buildCreateLabBranchRequest(
     body.branch_name = branchName;
     body.name = branchName;
   }
+  if (args.execution_mode !== undefined && args.execution_mode !== "") body.execution_mode = execCheck.value;
   if (profileCheck.value !== undefined) body.lab_profile = profileCheck.value;
   if (isoCheck.value !== undefined) body.isolation_mode = isoCheck.value;
   if (dbsCheck.value !== undefined) body.databases = dbsCheck.value;
@@ -500,13 +631,23 @@ export function buildCreateLabBranchRequest(
   if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
   if (starterCheck.value !== undefined) body.starter_files = starterCheck.value;
   if (initCmdCheck.value !== undefined) body.init_command = initCmdCheck.value;
+  if (startCmdCheck.value !== undefined) body.start_command = startCmdCheck.value;
+  if (gradeCmdCheck.value !== undefined) body.grade_command = gradeCmdCheck.value;
+  if (httpPathCheck.value !== undefined) body.http_path = httpPathCheck.value;
+  if (httpAssertCheck.value !== undefined) body.http_assertions = httpAssertCheck.value;
+  if (sqlAssertCheck.value !== undefined) body.sql_assertions = sqlAssertCheck.value;
+  if (writableCheck.value !== undefined) body.student_writable_paths = writableCheck.value;
+  if (seedSqlCheck.value !== undefined) body.seed_sql = seedSqlCheck.value;
+  if (seedMysqlCheck.value !== undefined) body.seed_mysql_sql = seedMysqlCheck.value;
+  if (storageKeyCheck.value !== undefined) body.starter_archive_storage_key = storageKeyCheck.value;
   if (args.auto_start !== undefined) body.auto_start = args.auto_start;
   // Omit idle_freeze_seconds when omitted or 0 so backend resolves 30s/60s/180s by org tier
   if (idleCheck.value !== undefined && idleCheck.value > 0) {
     body.idle_freeze_seconds = idleCheck.value;
   }
   if (ttlCheck.value !== undefined) body.ttl_seconds = ttlCheck.value;
-  if (cleanEnv !== undefined) body.env = cleanEnv;
+  if (expiresCheck.value !== undefined) body.expires_at = expiresCheck.value;
+  if (args.env !== undefined) body.env = args.env;
 
   const headers: Record<string, string> = {};
   if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;
@@ -598,19 +739,77 @@ export function buildGradeLabBranchRequest(
   const webhookCheck = validateHttpUrl(args.webhook_url, "webhook_url");
   if (webhookCheck.error) return { error: webhookCheck.error };
 
-  const timeoutCheck = validateBoundedInteger(args.timeout_seconds, "timeout_seconds", 1, 600);
+  const rawTimeout = args.timeout_sec ?? args.timeout_seconds;
+  const timeoutCheck = validateBoundedInteger(rawTimeout, "timeout_seconds", 1, 600);
   if (timeoutCheck.error) return { error: timeoutCheck.error };
+
+  const cmdCheck = validateOptionalCommand(args.command ?? args.grade_command, "command");
+  if (cmdCheck.error) return { error: cmdCheck.error };
+
+  const httpPathCheck = validateHttpPath(args.http_path, "http_path");
+  if (httpPathCheck.error) return { error: httpPathCheck.error };
+
+  const expectStatusCheck = validateBoundedInteger(args.expect_status, "expect_status", 100, 599);
+  if (expectStatusCheck.error) return { error: expectStatusCheck.error };
+
+  const httpAssertCheck = validateHttpAssertions(args.http_assertions);
+  if (httpAssertCheck.error) return { error: httpAssertCheck.error };
+
+  const sqlAssertCheck = validateSqlAssertions(args.sql_assertions);
+  if (sqlAssertCheck.error) return { error: sqlAssertCheck.error };
+
+  let serviceRole: string | undefined;
+  if (args.service_role !== undefined && args.service_role !== null && args.service_role !== "") {
+    const roleCheck = validateProjectIdentifier(args.service_role, "service_role");
+    if (roleCheck.error) return { error: roleCheck.error };
+    serviceRole = roleCheck.value;
+  }
+
+  let gradeProfile: string | undefined;
+  if (args.profile !== undefined && args.profile !== null && args.profile !== "") {
+    const gpCheck = validateLabProfile(args.profile);
+    if (gpCheck.error) return { error: gpCheck.error };
+    gradeProfile = gpCheck.value;
+  }
+
+  if (args.async !== undefined && typeof args.async !== "boolean") {
+    return { error: "Error: 'async' must be a boolean." };
+  }
+
+  let modeStr: string | undefined;
+  if (args.mode !== undefined && args.mode !== null && args.mode !== "") {
+    if (typeof args.mode !== "string") {
+      return { error: "Error: 'mode' must be a string." };
+    }
+    const m = args.mode.trim().toLowerCase();
+    if (m && !["command", "http", "sql", "hybrid", "playwright", "pytest", "external_diff"].includes(m)) {
+      return { error: `Error: invalid 'mode' '${args.mode}'.` };
+    }
+    if (m) modeStr = m;
+  }
 
   const idemCheck = validateIdempotencyKey(args.idempotency_key);
   if (idemCheck.error) return { error: idemCheck.error };
 
   const body: Record<string, unknown> = {};
+  if (serviceRole !== undefined) body.service_role = serviceRole;
   if (diffCheck.value !== undefined) body.files_diff = diffCheck.value;
   if (frontendCheck.value !== undefined) body.frontend_mode = frontendCheck.value;
   if (graderMode !== undefined) body.grader_mode = graderMode;
+  if (gradeProfile !== undefined) body.profile = gradeProfile;
   if (bundleCheck.value !== undefined) body.client_bundle_ref = bundleCheck.value;
   if (webhookCheck.value !== undefined) body.webhook_url = webhookCheck.value;
-  if (timeoutCheck.value !== undefined) body.timeout_seconds = timeoutCheck.value;
+  if (args.async !== undefined) body.async = args.async;
+  if (modeStr !== undefined) body.mode = modeStr;
+  if (cmdCheck.value !== undefined) body.command = cmdCheck.value;
+  if (httpPathCheck.value !== undefined) body.http_path = httpPathCheck.value;
+  if (expectStatusCheck.value !== undefined) body.expect_status = expectStatusCheck.value;
+  if (httpAssertCheck.value !== undefined) body.http_assertions = httpAssertCheck.value;
+  if (sqlAssertCheck.value !== undefined) body.sql_assertions = sqlAssertCheck.value;
+  if (timeoutCheck.value !== undefined) {
+    body.timeout_sec = timeoutCheck.value;
+    body.timeout_seconds = timeoutCheck.value;
+  }
 
   const headers: Record<string, string> = {};
   if (idemCheck.value) headers["Idempotency-Key"] = idemCheck.value;

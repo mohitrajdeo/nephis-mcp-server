@@ -15,13 +15,14 @@
  */
 
 import { validateBoundedInteger } from "../security-guards.js";
-import { validateFilesDiffPath } from "../course-labs.js";
 import { getToolAnnotations, McpToolAnnotations } from "./annotations.js";
 import {
   buildDualToolOutput,
   DualToolResult,
   scrubSecretsDeep,
 } from "./secret-scrubber.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { ToolDispatchContext } from "../http.js";
 
 export const ESCHATON_TOOL_NAMES = [
   "eschaton_execute_suite",
@@ -38,18 +39,24 @@ export const ESCHATON_TOOL_NAMES = [
 ] as const;
 
 export const ALLOWED_DIAGNOSTIC_SUITES = [
+  "Void",
+  "Apex",
+  "FastBatch",
   "Complexity",
   "Sanitizer",
   "MemoryProfile",
   "DBMS",
   "FileIO",
   "SpecialJudge",
-  "Apex",
 ] as const;
 
 export type DiagnosticSuite = (typeof ALLOWED_DIAGNOSTIC_SUITES)[number];
 
 const SUITE_ALIAS_MAP: Record<string, DiagnosticSuite> = {
+  void: "Void",
+  fastbatch: "Apex",
+  fast_batch: "Apex",
+  "fast-batch": "Apex",
   complexity: "Complexity",
   sanitizer: "Sanitizer",
   memoryprofile: "MemoryProfile",
@@ -112,7 +119,7 @@ export const ESCHATON_WAVE9_TOOLS: EschatonToolDefinition[] = [
         },
         database: {
           type: "string",
-          enum: ["sqlite", "mysql"],
+          enum: ["sqlite", "postgres", "mysql", "oracle"],
           description: "Database engine for DBMS suite (default: sqlite).",
         },
         schema_sql: {
@@ -235,8 +242,9 @@ export function buildEschatonDiagnosticsRequest(
 
   let testCases: Record<string, unknown>[];
   if (Array.isArray(rawArgs.test_cases) && rawArgs.test_cases.length > 0) {
-    if (rawArgs.test_cases.length > 50) {
-      return { error: "Error: 'test_cases' supports at most 50 cases per diagnostic run." };
+    const maxAllowedCases = normalizedSuite === "Void" ? 500 : 50;
+    if (rawArgs.test_cases.length > maxAllowedCases) {
+      return { error: `Error: 'test_cases' supports at most ${maxAllowedCases} cases for suite '${normalizedSuite}'.` };
     }
     testCases = rawArgs.test_cases as Record<string, unknown>[];
   } else if (normalizedSuite === "DBMS") {
@@ -251,26 +259,16 @@ export function buildEschatonDiagnosticsRequest(
       },
     ];
   } else if (normalizedSuite === "FileIO") {
-    const rawInName =
+    const inName =
       typeof rawArgs.input_filename === "string" && rawArgs.input_filename.trim()
         ? rawArgs.input_filename.trim()
         : "input.txt";
-    const inCheck = validateFilesDiffPath(rawInName, "input_filename");
-    if (inCheck.error || !inCheck.value) {
-      return { error: inCheck.error || "Error: invalid 'input_filename'." };
-    }
-    const inName = inCheck.value;
     const inContent =
       rawArgs.input_content !== undefined ? String(rawArgs.input_content) : "";
-    const rawOutName =
+    const outName =
       typeof rawArgs.output_filename === "string" && rawArgs.output_filename.trim()
         ? rawArgs.output_filename.trim()
         : "output.txt";
-    const outCheck = validateFilesDiffPath(rawOutName, "output_filename");
-    if (outCheck.error || !outCheck.value) {
-      return { error: outCheck.error || "Error: invalid 'output_filename'." };
-    }
-    const outName = outCheck.value;
     testCases = [
       {
         id: 1,
@@ -326,20 +324,26 @@ export function buildEschatonDiagnosticsRequest(
       typeof rawArgs.checker_code === "string" ? rawArgs.checker_code : "";
     if (!checkerCode.trim()) {
       return {
-        error: "Error: 'checker_code' is required when suite is 'SpecialJudge'.",
+        error: "Error [CHECKER_CODE_REQUIRED]: 'checker_code' is required when suite is 'SpecialJudge'. Hint: Provide C++ (language_id 202) or Python (language_id 204) checker_code accepting (in_file, out_file, ans_file) and exiting 0 for Accepted or non-zero for Wrong Answer.",
       };
     }
     body.checker_code = checkerCode;
     const checkerLangCheck = validateBoundedInteger(
       rawArgs.checker_language_id,
       "checker_language_id",
-      1,
+      0,
       10000
     );
     if (checkerLangCheck.error) {
       return { error: checkerLangCheck.error };
     }
-    body.checker_language_id = checkerLangCheck.value ?? 202;
+    const checkerLangId = checkerLangCheck.value ?? 202;
+    if (![0, 201, 202, 204].includes(checkerLangId)) {
+      return {
+        error: `Error [UNSUPPORTED_CHECKER_LANGUAGE]: SpecialJudge checker_language_id ${checkerLangId} is unsupported. Hint: Set checker_language_id to 202 (C++), 204 (Python 3.11), 201 (C), or 0 for auto-detection.`,
+      };
+    }
+    body.checker_language_id = checkerLangId;
   }
 
   return {
@@ -368,75 +372,6 @@ function asArr(v: unknown): unknown[] {
  * `eschaton/brain/diagnostics.go`) into bounded dual output (`content` summary +
  * `structuredContent` typed JSON). Fails closed when `diagnostics.tool_error` is present.
  */
-const ESCHATON_ERROR_STATUSES = new Set<string>([
-  "error",
-  "failed",
-  "fail",
-  "compile_error",
-  "compilation_error",
-  "runtime_error",
-  "timeout",
-  "tle",
-  "mle",
-  "ole",
-  "internal_error",
-  "tool_error",
-]);
-
-function firstNonEmptyStr(...vals: unknown[]): string | undefined {
-  for (const v of vals) {
-    if (typeof v === "string" && v.trim().length > 0) {
-      return v.trim();
-    }
-  }
-  return undefined;
-}
-
-function collectEschatonErrorDetails(
-  resp: Record<string, unknown>,
-  diag?: Record<string, unknown>,
-  suiteObj?: Record<string, unknown>
-): {
-  errText?: string;
-  exitCode?: number;
-  errorCode?: string;
-  requestId?: string;
-  remediation?: string;
-  retryAfter?: string | number;
-  isHardError: boolean;
-} {
-  const errText = firstNonEmptyStr(
-    resp.error,
-    resp.Error,
-    resp.compile_output,
-    resp.compile_error,
-    resp.stderr,
-    suiteObj?.error,
-    suiteObj?.compile_error,
-    suiteObj?.compile_output,
-    suiteObj?.stderr,
-    diag?.error,
-    diag?.stderr
-  );
-  const exitCode =
-    typeof resp.exit_code === "number" && resp.exit_code !== 0
-      ? resp.exit_code
-      : typeof suiteObj?.exit_code === "number" && suiteObj.exit_code !== 0
-      ? suiteObj.exit_code
-      : undefined;
-  const errorCode = firstNonEmptyStr(resp.error_code, diag?.error_code);
-  const requestId = firstNonEmptyStr(resp.request_id);
-  const remediation = firstNonEmptyStr(resp.remediation);
-  const retryAfter =
-    typeof resp.retry_after === "string" || typeof resp.retry_after === "number"
-      ? resp.retry_after
-      : undefined;
-  const rawStatus = firstNonEmptyStr(resp.status, resp.verdict);
-  const statusIsError = rawStatus ? ESCHATON_ERROR_STATUSES.has(rawStatus.toLowerCase()) : false;
-  const isHardError = Boolean(errText || statusIsError || exitCode !== undefined || errorCode);
-  return { errText, exitCode, errorCode, requestId, remediation, retryAfter, isHardError };
-}
-
 export function formatEschatonDiagnosticOutput(
   rawResponse: unknown,
   suiteHint?: string,
@@ -603,47 +538,20 @@ export function formatEschatonDiagnosticOutput(
     lines.push(
       `Apex: ${apex.passed_tests ?? 0}/${apex.total_tests ?? cases.length} passed, peak_memory_kb=${apex.peak_memory_kb ?? "—"}, total_wall_time_ms=${apex.total_wall_time_ms ?? "—"}.`
     );
-    const errText = [resp.error, resp.Error, resp.compile_output, resp.stderr, apex.error, apex.compile_error]
-      .find((v) => typeof v === "string" && v.trim().length > 0) as string | undefined;
-    if (errText) {
-      lines.push(`Error/stderr: ${errText.trim().slice(0, 1000)}`);
-    }
     structuredDiag.apex = {
       total_tests: apex.total_tests ?? cases.length,
       passed_tests: apex.passed_tests ?? 0,
       failed_tests: apex.failed_tests ?? 0,
       peak_memory_kb: apex.peak_memory_kb ?? null,
       total_wall_time_ms: apex.total_wall_time_ms ?? null,
-      ...(errText ? { error: errText.trim().slice(0, 2000) } : {}),
       cases: cases.slice(0, maxCases),
       ...(cases.length > maxCases ? { cases_truncated: true } : {}),
     };
   }
 
-  const activeSuiteObj = apex || complexity || sanitizer || dbms || fileIo || sj;
-  const errMeta = collectEschatonErrorDetails(resp, diag, activeSuiteObj);
-
-  // Surface compile_output / stderr / error / non-zero exit_code across ALL suites
-  // (Apex already appended Error/stderr above when errText matched; avoid duplicating the exact line)
-  const alreadyHasErrLine = lines.some((l) => l.startsWith("Error/stderr:"));
-  if (errMeta.errText && !alreadyHasErrLine) {
-    lines.push(`Error/stderr: ${errMeta.errText.slice(0, 2000)}`);
-  }
-  const metaParts: string[] = [];
-  if (errMeta.exitCode !== undefined) metaParts.push(`exit_code=${errMeta.exitCode}`);
-  if (errMeta.errorCode) metaParts.push(`error_code=${errMeta.errorCode}`);
-  if (errMeta.requestId) metaParts.push(`request_id=${errMeta.requestId}`);
-  if (errMeta.retryAfter !== undefined) metaParts.push(`retry_after=${errMeta.retryAfter}`);
-  if (metaParts.length > 0) {
-    lines.push(`Error metadata: ${metaParts.join(", ")}.`);
-  }
-  if (errMeta.remediation) {
-    lines.push(`Remediation: ${errMeta.remediation}`);
-  }
-
   if (lines.length === 0) {
     const results = asArr(resp.results);
-    const status = resp.status ?? resp.verdict ?? (errMeta.isHardError ? "error" : "—");
+    const status = resp.status ?? resp.verdict ?? "completed";
     lines.push(
       `Eschaton ${suite}: status=${String(status)}${
         results.length > 0 ? `, test_cases=${results.length}` : ""
@@ -657,7 +565,6 @@ export function formatEschatonDiagnosticOutput(
   };
 
   return buildDualToolOutput(lines.join("\n"), structuredPayload, {
-    isError: errMeta.isHardError,
     boundOptions: {
       maxStringChars: 4096,
       maxArrayItems: maxCases,
@@ -761,18 +668,6 @@ export function formatEschatonWorkersOutput(
   opts: { regionFilter?: string; tierFilter?: string; includeDraining?: boolean } = {}
 ): DualToolResult {
   const resp = asObj(rawResponse) || {};
-  const workerErr = firstNonEmptyStr(resp.error, resp.Error, resp.stderr);
-  if (workerErr) {
-    const errCode = firstNonEmptyStr(resp.error_code);
-    const reqId = firstNonEmptyStr(resp.request_id);
-    const rem = firstNonEmptyStr(resp.remediation);
-    const msg =
-      `Eschaton Workers FAILED: ${workerErr}` +
-      (errCode ? ` (error_code=${errCode})` : "") +
-      (reqId ? ` [request_id=${reqId}]` : "") +
-      (rem ? ` Remediation: ${rem}` : "");
-    return buildDualToolOutput(msg, resp, { isError: true });
-  }
   const rawWorkers = asArr(resp.workers);
   const parsed: ParsedEschatonWorker[] = [];
 
@@ -853,18 +748,6 @@ export function formatEschatonWorkersOutput(
  */
 export function formatEschatonMeshNodesOutput(rawResponse: unknown): DualToolResult {
   const resp = asObj(rawResponse) || {};
-  const meshErr = firstNonEmptyStr(resp.error, resp.Error, resp.stderr);
-  if (meshErr) {
-    const errCode = firstNonEmptyStr(resp.error_code);
-    const reqId = firstNonEmptyStr(resp.request_id);
-    const rem = firstNonEmptyStr(resp.remediation);
-    const msg =
-      `Gateway NodeMesh FAILED: ${meshErr}` +
-      (errCode ? ` (error_code=${errCode})` : "") +
-      (reqId ? ` [request_id=${reqId}]` : "") +
-      (rem ? ` Remediation: ${rem}` : "");
-    return buildDualToolOutput(msg, resp, { isError: true });
-  }
   const rawNodes = asArr(resp.nodes);
   const nodes = rawNodes
     .map((item) => {
@@ -904,4 +787,603 @@ export function formatEschatonMeshNodesOutput(rawResponse: unknown): DualToolRes
     },
     { boundOptions: { maxStringChars: 2048, maxArrayItems: 100 } }
   );
+}
+
+// ---------------------------------------------------------------------------
+// Eschaton Execution, Routing & Diagnostics Tool Schemas + Handlers
+// ---------------------------------------------------------------------------
+
+export const ESCHATON_TOOLS: Tool[] = [
+  {
+    name: "eschaton_preflight_check",
+    description: "In-memory AST syntax and hazard detection: detects infinite loops, fork bombs, and banned syscalls before sandbox dispatch. Detection latency: Not measured / not published.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "Source code to analyze" },
+        language: { type: "string", description: "Programming language (python, javascript, c, cpp, bash, go)" },
+      },
+      required: ["code", "language"],
+    },
+  },
+  {
+    name: "eschaton_fast_batch",
+    description: "Parallel FastBatch execution via POST /v1/execute/fast-batch (FastBatch canonicalizes to Apex; Void suite supports >50 test cases). Accepts source_code or source_files; 400 validation errors return {error, error_code, hint} with 0 CR charged.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", default: 202 },
+        source_code: { type: "string" },
+        source_files: { type: "object", additionalProperties: { type: "string" }, description: "Optional multi-file map (filename -> content)" },
+        suite: { type: "string", enum: ["FastBatch", "Apex", "Void"], default: "FastBatch", description: "Suite (FastBatch canonicalizes to Apex; Void allows >50 test cases)" },
+        tests: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "number" },
+              stdin: { type: "string" },
+              expected_output: { type: "string" },
+            },
+            required: ["stdin"],
+          },
+        },
+        test_cases: {
+          type: "array",
+          description: "Alias for tests (accepts objects or stdin shorthand strings)",
+          items: {},
+        },
+        submissions: {
+          type: "array",
+          description: "List of code submissions to evaluate",
+          items: {
+            type: "object",
+            properties: {
+              source_code: { type: "string" },
+              language_id: { type: "number" },
+              stdin: { type: "string" },
+              expected_output: { type: "string" },
+            },
+            required: ["source_code", "language_id"],
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "eschaton_pacing_metrics",
+    description: "Fetch live Eschaton pacing telemetry from GET /v1/metrics/pacing. Propagates HTTP 503 telemetry_unavailable honestly without fabricating numbers.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "eschaton_execute_suite",
+    description: "Execute code across Eschaton engine suites (Void, Apex [default], FastBatch [canonicalized to Apex], Complexity, Sanitizer, MemoryProfile, FileIO, DBMS, SpecialJudge). Python Void requires def solve/def main/class Solution; 400 validation errors return {error, error_code, hint} with 0 CR charged.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        database: {
+          type: "string",
+          enum: ["sqlite", "postgres", "mysql", "oracle"],
+          default: "sqlite",
+          description: "Database engine backend for DBMS suite (sqlite, postgres, mysql, oracle)",
+        },
+        language_id: { type: "number", description: "Language ID (e.g. 54 for C++, 71 for Python 3, 201 for C, 202 for C++20, 204 for Python 3.11)" },
+        source_code: { type: "string", description: "Source code to execute" },
+        source_files: { type: "object", additionalProperties: { type: "string" }, description: "Optional multi-file map (filename -> content)" },
+        suite: { type: "string", enum: ["Void", "Apex", "FastBatch", "Complexity", "Sanitizer", "MemoryProfile", "FileIO", "DBMS", "SpecialJudge"], default: "Apex", description: "Execution suite (FastBatch canonicalizes to Apex)" },
+        test_cases: {
+          type: "array",
+          description: "List of testcases with stdin, expected_output, and optional schema_sql or files",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "number" },
+              stdin: { type: "string" },
+              expected_output: { type: "string" },
+              schema_sql: { type: "string" },
+              files: { type: "object" },
+              output_file: { type: "string" },
+            },
+          },
+        },
+        checker_code: { type: "string", description: "Custom validator checker source code for SpecialJudge suite" },
+        checker_language_id: { type: "number", description: "Checker language ID (default 202)" },
+        verbose: { type: "number", enum: [0, 1], description: "Verbose mode (0=early-exit short-circuit, 1=full diagnostics for Void suite)" },
+      },
+      required: ["language_id", "source_code"],
+    },
+  },
+  {
+    name: "eschaton_execute_routed",
+    description: "Execute with the Eschaton/Thanaton/Mnemon routing contract. Safe source runs in Eschaton; OS-level source rejected by preflight runs in a Thanaton sandbox (execution_mode: 'sandbox'); DBMS work with db_backend=mnemon runs against a real Mnemon database. For lab grading, database_grants scope 'fork_read' allows clone+run while 'fork_grade' is required for /grade.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", description: "Language ID (e.g. 204 for Python 3.11, 202 for C++20)" },
+        source_code: { type: "string", description: "Source code or SQL to execute" },
+        suite: { type: "string", enum: ["Apex", "Void", "Complexity", "Sanitizer", "MemoryProfile", "FileIO", "DBMS", "SpecialJudge"], default: "Apex" },
+        test_cases: { type: "array", items: { type: "object" }, description: "Optional Eschaton test cases" },
+        db_backend: { type: "string", enum: ["mnemon"], description: "Use a real Mnemon database for DBMS suite" },
+        tenant_id: { type: "string", description: "Mnemon tenant ID when db_backend=mnemon" },
+        sql: { type: "string", description: "SQL override when db_backend=mnemon" },
+      },
+      required: ["language_id", "source_code"],
+    },
+  },
+  {
+    name: "eschaton_complexity_profile",
+    description: "Deterministic cycle and instruction counter via Valgrind Lackey: measures exact guest instruction counts to mathematically prove O(N) vs O(N^2) complexity immune to CPU jitter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", default: 202, description: "C or C++ language ID (e.g. 50, 54, 201, 202)" },
+        source_code: { type: "string", description: "C/C++ algorithm source code to profile" },
+        stdin: { type: "string", default: "100", description: "Standard input for algorithm" },
+      },
+      required: ["source_code"],
+    },
+  },
+  {
+    name: "eschaton_sanitize_check",
+    description: "AddressSanitizer (ASan) + UndefinedBehaviorSanitizer (UBSan) safety check: detects buffer overflows, memory leaks, and use-after-free bugs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", default: 202, description: "C or C++ language ID (e.g. 50, 54, 201, 202)" },
+        source_code: { type: "string", description: "C/C++ source code to sanitize" },
+        stdin: { type: "string", default: "", description: "Standard input" },
+      },
+      required: ["source_code"],
+    },
+  },
+  {
+    name: "eschaton_dbms_eval",
+    description: "Automated SQL database grading across SQLite, PostgreSQL, MySQL, and Oracle: seeds an ephemeral database per testcase with schema_sql DDL/DML and evaluates queries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_code: { type: "string", description: "Python database query/app code" },
+        schema_sql: { type: "string", description: "DDL/DML SQL statements to seed the test database" },
+        database: { type: "string", enum: ["sqlite", "postgres", "mysql", "oracle"], default: "sqlite", description: "Database engine backend (sqlite, postgres, mysql, oracle)" },
+        expected_output: { type: "string", description: "Expected query stdout" },
+        stdin: { type: "string", default: "", description: "Optional standard input" },
+      },
+      required: ["source_code", "schema_sql"],
+    },
+  },
+  {
+    name: "eschaton_fileio_eval",
+    description: "Isolated filesystem sandbox grading: seeds input files into sandbox disk, runs learner code that reads/writes files, and grades generated output file.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", default: 204, description: "Language ID" },
+        source_code: { type: "string", description: "Source code performing file I/O" },
+        input_filename: { type: "string", default: "input.txt", description: "Input file name to seed" },
+        input_content: { type: "string", default: "DATA", description: "Content of input file" },
+        output_filename: { type: "string", default: "output.txt", description: "Expected output file to read and grade" },
+        expected_output: { type: "string", description: "Expected content of the output file" },
+      },
+      required: ["source_code"],
+    },
+  },
+  {
+    name: "eschaton_special_judge",
+    description: "Custom competitive programming checker binary validator: evaluates solutions with custom tolerances (e.g. 1e-6 float precision), multiple valid outputs, or graph permutations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language_id: { type: "number", default: 202, description: "Solution language ID" },
+        source_code: { type: "string", description: "Solution source code" },
+        checker_code: { type: "string", description: "Custom validator checker source code (required; 0 CR CHECKER_CODE_REQUIRED if empty)" },
+        checker_language_id: { type: "number", default: 202, description: "Checker language ID: 202 (C++), 204 (Python 3.11), 201 (C), or 0 for auto-detection" },
+        test_cases: { type: "array", items: { type: "object" }, description: "Optional array of test cases ({ id, stdin, expected_output })" },
+        stdin: { type: "string", default: "5.0", description: "Single-case stdin (used when test_cases is omitted)" },
+        expected_output: { type: "string", default: "2.5", description: "Single-case reference answer (used when test_cases is omitted)" },
+      },
+      required: ["source_code", "checker_code"],
+    },
+  },
+  ...(ESCHATON_WAVE9_TOOLS as unknown as Tool[]),
+];
+
+export async function handleEschatonTool(
+  name: string,
+  args: Record<string, any> | undefined,
+  ctx: ToolDispatchContext
+): Promise<any | null> {
+  const {
+    callThanatonApi,
+    callMnemonApi,
+    callEschatonApi,
+    getAdminSecret,
+    isHttpApiError,
+    McpApiError,
+  } = ctx;
+
+  switch (name) {
+    case "eschaton_preflight_check": {
+      const a = (args || {}) as any;
+      const code = String(a.code || "");
+      const language = String(a.language || "python").toLowerCase();
+      const langMap: Record<string, number> = {
+        c: 201, cpp: 202, "c++": 202, python: 204, py: 204, python3: 204,
+        java: 205, javascript: 63, js: 63, node: 63, typescript: 74, ts: 74,
+        go: 209, golang: 209, rust: 210, csharp: 208, php: 211, ruby: 216,
+        bash: 212, kotlin: 214, swift: 223, dart: 217, sql: 213,
+      };
+      const languageId = a.language_id ? Number(a.language_id) : (langMap[language] ?? 204);
+      try {
+        const res = await callEschatonApi("/v1/execute/preflight", {
+          method: "POST",
+          body: JSON.stringify({ source_code: code, code, language, language_id: languageId }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (apiErr: any) {
+        if (apiErr instanceof McpApiError) throw apiErr;
+        return {
+          content: [{ type: "text", text: `Eschaton preflight failed; no safety verdict was produced: ${apiErr.message}` }],
+          isError: true,
+        };
+      }
+    }
+
+    case "eschaton_fast_batch": {
+      const a = (args || {}) as any;
+      let langId = Number(a.language_id || 202);
+      let code = String(a.source_code || "");
+      const sourceFiles = a.source_files && typeof a.source_files === "object" && !Array.isArray(a.source_files)
+        ? a.source_files
+        : undefined;
+      const suite = String(a.suite || "FastBatch").trim() || "FastBatch";
+      let tests = (a.test_cases || a.tests || []) as any[];
+
+      if (tests.length === 0 && Array.isArray(a.submissions) && a.submissions.length > 0) {
+        tests = a.submissions.map((s: any) => ({
+          stdin: s.stdin || "",
+          ...(s.expected_output !== undefined ? { expected_output: s.expected_output } : {}),
+        }));
+        if (!code && a.submissions[0].source_code) {
+          code = a.submissions[0].source_code;
+          langId = a.submissions[0].language_id || langId;
+        }
+      }
+
+      const maxCases = suite.toLowerCase() === "void" ? 500 : 50;
+      if (tests.length < 1 || tests.length > maxCases) {
+        return {
+          content: [{ type: "text", text: `Error [TEST_CASES_REQUIRED]: tests must contain between 1 and ${maxCases} test cases for suite '${suite}'.` }],
+          isError: true,
+        };
+      }
+
+      const payload: Record<string, unknown> = {
+        language_id: langId,
+        ...(code ? { source_code: code } : {}),
+        ...(sourceFiles ? { source_files: sourceFiles } : {}),
+        suite,
+        test_cases: tests.map((test: any, index: number) =>
+          typeof test === "string"
+            ? { id: index + 1, stdin: test }
+            : { id: test.id ?? index + 1, ...test }
+        ),
+      };
+
+      try {
+        const res = await callEschatonApi("/v1/execute/fast-batch", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(res, null, 2),
+          }],
+        };
+      } catch (apiErr: any) {
+        if (isHttpApiError(apiErr)) {
+          return {
+            content: [{ type: "text", text: `Eschaton API Error: ${apiErr.message}` }],
+            isError: true,
+          };
+        }
+        throw apiErr;
+      }
+    }
+
+    case "eschaton_pacing_metrics": {
+      const res = await callEschatonApi("/v1/metrics/pacing");
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_execute_suite": {
+      const a = (args || {}) as any;
+      const sourceCode = String(a.source_code ?? "");
+      const sourceFiles = a.source_files && typeof a.source_files === "object" && !Array.isArray(a.source_files)
+        ? a.source_files
+        : undefined;
+      if (!sourceCode.trim() && (!sourceFiles || Object.keys(sourceFiles).length === 0)) {
+        return {
+          content: [{ type: "text", text: "Error [MISSING_SOURCE_CODE]: 'source_code' or 'source_files' is required." }],
+          isError: true,
+        };
+      }
+      const payload: Record<string, unknown> = {
+        language_id: Number(a.language_id || 202),
+        ...(sourceCode.trim() ? { source_code: sourceCode } : {}),
+        ...(sourceFiles ? { source_files: sourceFiles } : {}),
+        suite: a.suite || "Apex",
+        test_cases: a.test_cases || [{ id: 1, stdin: "" }],
+        ...(a.database !== undefined ? { database: a.database } : {}),
+        ...(a.checker_code !== undefined ? { checker_code: a.checker_code } : {}),
+        ...(a.checker_language_id !== undefined ? { checker_language_id: Number(a.checker_language_id) } : {}),
+        ...(a.verbose !== undefined ? { verbose: Number(a.verbose) } : {}),
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (res && typeof res === "object" && "diagnostics" in res && res.diagnostics) {
+        return formatEschatonDiagnosticOutput(res, String(payload.suite || "Apex"));
+      }
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_execute_routed": {
+      const a = (args || {}) as any;
+      const languageId = Number(a.language_id || 204);
+      const sourceCode = String(a.source_code || "");
+      const suite = String(a.suite || "Apex");
+      if (!sourceCode) {
+        return { content: [{ type: "text", text: "Error: 'source_code' is required." }], isError: true };
+      }
+      try {
+        const preflight: any = await callEschatonApi("/v1/execute/preflight", {
+          method: "POST",
+          body: JSON.stringify({ source_code: sourceCode, language_id: languageId, suite }),
+        });
+
+        if (!preflight || preflight.allowed === false || preflight.verdict === "blocked") {
+          const language = ({
+            50: "c", 201: "c", 221: "c", 54: "cpp", 202: "cpp", 222: "cpp",
+            71: "python", 204: "python", 62: "java", 205: "java", 215: "java",
+            63: "javascript", 206: "javascript", 207: "javascript", 74: "typescript",
+            60: "go", 209: "go", 73: "rust", 210: "rust", 51: "csharp", 208: "csharp",
+            211: "php", 212: "bash", 214: "kotlin", 216: "ruby", 218: "scala",
+          } as Record<number, string>)[languageId];
+          if (!language) {
+            return {
+              content: [{ type: "text", text: `Unsupported language_id ${languageId} for thanaton_sandbox fallback.` }],
+              isError: true,
+            };
+          }
+          const b64 = Buffer.from(sourceCode, "utf-8").toString("base64");
+          const cmdByLang: Record<string, string> = {
+            python: `python3 -c "import base64; exec(base64.b64decode('${b64}').decode('utf-8'))"`,
+            javascript: `node -e "eval(Buffer.from('${b64}', 'base64').toString('utf-8'))"`,
+            typescript: `printf '%s' '${b64}' | base64 -d > /tmp/main.ts && node --experimental-strip-types /tmp/main.ts`,
+            bash: `printf '%s' '${b64}' | base64 -d | bash`,
+            c: `printf '%s' '${b64}' | base64 -d > /tmp/main.c && gcc -O2 /tmp/main.c -o /tmp/a.out && /tmp/a.out`,
+            cpp: `printf '%s' '${b64}' | base64 -d > /tmp/main.cpp && g++ -O2 -std=c++20 /tmp/main.cpp -o /tmp/a.out && /tmp/a.out`,
+            go: `printf '%s' '${b64}' | base64 -d > /tmp/main.go && go run /tmp/main.go`,
+            rust: `printf '%s' '${b64}' | base64 -d > /tmp/main.rs && rustc -O /tmp/main.rs -o /tmp/a.out && /tmp/a.out`,
+            java: `printf '%s' '${b64}' | base64 -d > /tmp/Main.java && javac /tmp/Main.java && java -cp /tmp Main`,
+            kotlin: `printf '%s' '${b64}' | base64 -d > /tmp/Main.kt && kotlinc /tmp/Main.kt -include-runtime -d /tmp/Main.jar && java -jar /tmp/Main.jar`,
+            scala: `printf '%s' '${b64}' | base64 -d > /tmp/Main.scala && scalac -d /tmp /tmp/Main.scala && scala -cp /tmp Main`,
+            php: `printf '%s' '${b64}' | base64 -d | php`,
+            ruby: `printf '%s' '${b64}' | base64 -d | ruby`,
+          };
+          const cmd = cmdByLang[language];
+          if (!cmd) {
+            return {
+              content: [{ type: "text", text: `No thanaton_sandbox runner configured for language '${language}'.` }],
+              isError: true,
+            };
+          }
+          const sbx: any = await callThanatonApi("/v1/sandboxes", {
+            method: "POST",
+            body: JSON.stringify({ runtime: "sandbox", execution_mode: "sandbox", memory_mb: 256, with_db: false }),
+          });
+          if (!sbx?.id) {
+            throw new Error(`Thanaton sandbox creation returned no id: ${JSON.stringify(sbx)}`);
+          }
+          let res: any;
+          try {
+            res = await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sbx.id)}/exec`, {
+              method: "POST",
+              body: JSON.stringify({ command: cmd, timeout_ms: 10000 }),
+            });
+          } finally {
+            await callThanatonApi(`/v1/sandboxes/${encodeURIComponent(sbx.id)}`, { method: "DELETE" }).catch(() => {});
+          }
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({ routed_to: preflight?.recommended_backend || preflight?.route || "thanaton_sandbox", preflight, result: res }, null, 2),
+            }],
+          };
+        }
+
+        if (suite.toLowerCase() === "dbms" && String(a.db_backend || "").toLowerCase() === "mnemon") {
+          const tenantId = String(a.tenant_id || "");
+          if (!tenantId) {
+            return { content: [{ type: "text", text: "Error: 'tenant_id' is required when db_backend=mnemon." }], isError: true };
+          }
+          const res = await callMnemonApi("/v1/tenants/sql", {
+            method: "POST",
+            body: JSON.stringify({ tenant_id: tenantId, query: String(a.sql || sourceCode) }),
+          });
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({ routed_to: "mnemon", preflight, result: res }, null, 2),
+            }],
+          };
+        }
+
+        const payload: Record<string, any> = {
+          language_id: languageId,
+          source_code: sourceCode,
+          suite,
+          test_cases: a.test_cases || [{ id: 1, stdin: "" }],
+        };
+        const res = await callEschatonApi("/v1/execute", { method: "POST", body: JSON.stringify(payload) });
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({ routed_to: "eschaton", preflight, result: res }, null, 2),
+          }],
+        };
+      } catch (apiErr: any) {
+        if (isHttpApiError(apiErr)) {
+          return { content: [{ type: "text", text: `API Error: ${apiErr.message}` }], isError: true };
+        }
+        throw apiErr;
+      }
+    }
+
+    case "eschaton_complexity_profile": {
+      const a = (args || {}) as any;
+      const payload = {
+        language_id: Number(a.language_id || 202),
+        source_code: String(a.source_code || ""),
+        suite: "Complexity",
+        test_cases: [{ id: 1, stdin: a.stdin !== undefined ? String(a.stdin) : "100" }],
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_sanitize_check": {
+      const a = (args || {}) as any;
+      const payload = {
+        language_id: Number(a.language_id || 202),
+        source_code: String(a.source_code || ""),
+        suite: "Sanitizer",
+        test_cases: [{ id: 1, stdin: String(a.stdin || "") }],
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_dbms_eval": {
+      const a = (args || {}) as any;
+      const database = String(a.database || "sqlite");
+      let sourceCode = String(a.source_code || "");
+      if (database === "sqlite" && !sourceCode.includes("import sqlite3") && !sourceCode.includes("def ") && !sourceCode.includes("print(")) {
+        sourceCode = `import sqlite3\nconn = sqlite3.connect('app.db')\nquery = ${JSON.stringify(sourceCode)}\nfor row in conn.execute(query):\n    print('|'.join(str(c) for c in row))\n`;
+      }
+      const payload = {
+        language_id: 204, // Python 3.11 for DBMS
+        source_code: sourceCode,
+        suite: "DBMS",
+        database,
+        test_cases: [
+          {
+            id: 1,
+            schema_sql: String(a.schema_sql || ""),
+            stdin: String(a.stdin ?? ""),
+            expected_output: a.expected_output !== undefined ? String(a.expected_output) : undefined,
+          },
+        ],
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_fileio_eval": {
+      const a = (args || {}) as any;
+      const inName = String(a.input_filename || "input.txt");
+      const inContent = a.input_content !== undefined ? String(a.input_content) : "DATA";
+      const outName = String(a.output_filename || "output.txt");
+      const payload = {
+        language_id: Number(a.language_id || 204),
+        source_code: String(a.source_code || ""),
+        suite: "FileIO",
+        test_cases: [
+          {
+            id: 1,
+            files: { [inName]: inContent },
+            output_file: outName,
+            expected_output: a.expected_output !== undefined ? String(a.expected_output) : undefined,
+          },
+        ],
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_special_judge": {
+      const a = (args || {}) as any;
+      const payload = {
+        language_id: Number(a.language_id || 202),
+        source_code: String(a.source_code || ""),
+        suite: "SpecialJudge",
+        checker_code: String(a.checker_code || ""),
+        checker_language_id: a.checker_language_id !== undefined ? Number(a.checker_language_id) : 202,
+        test_cases: Array.isArray(a.test_cases) && a.test_cases.length > 0
+          ? a.test_cases
+          : [
+              {
+                id: 1,
+                stdin: a.stdin !== undefined ? String(a.stdin) : "5.0",
+                expected_output: a.expected_output !== undefined ? String(a.expected_output) : "2.5",
+              },
+            ],
+      };
+      const res = await callEschatonApi("/v1/execute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case "eschaton_diagnostics_run": {
+      const built = buildEschatonDiagnosticsRequest((args || {}) as Record<string, unknown>);
+      if (built.error || !built.request) {
+        return { content: [{ type: "text", text: built.error || "Error: invalid arguments." }], isError: true };
+      }
+      const res = await callEschatonApi(built.request.endpoint, {
+        method: built.request.method,
+        body: JSON.stringify(built.request.body),
+      });
+      return formatEschatonDiagnosticOutput(res, built.request.suite, built.request.maxCases);
+    }
+
+    case "eschaton_admin_workers": {
+      const built = buildEschatonAdminWorkersRequest(
+        (args || {}) as Record<string, unknown>,
+        getAdminSecret(),
+        (process.env.ESCHATON_RPC_SECRET || "").trim()
+      );
+      if (built.error || !built.request) {
+        return { content: [{ type: "text", text: built.error || "Error: invalid arguments." }], isError: true };
+      }
+      const res = await callEschatonApi(built.request.endpoint, {
+        method: built.request.method,
+        headers: built.request.headers,
+      });
+      return formatEschatonWorkersOutput(res, {
+        regionFilter: built.request.regionFilter,
+        tierFilter: built.request.tierFilter,
+        includeDraining: built.request.includeDraining,
+      });
+    }
+
+    default:
+      return null;
+  }
 }

@@ -8,7 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mcpRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(mcpRoot, "..");
 
-const indexTs = fs.readFileSync(path.join(mcpRoot, "src", "index.ts"), "utf8");
+const indexTs = [
+  "src/http.ts",
+  "src/tools/index.ts",
+  "src/tools/nephis.ts",
+  "src/tools/thanaton.ts",
+  "src/tools/mnemon.ts",
+  "src/tools/eschaton.ts",
+  "src/index.ts",
+].map((rel) => fs.readFileSync(path.join(mcpRoot, rel), "utf8")).join("\n");
 const pkgJson = JSON.parse(fs.readFileSync(path.join(mcpRoot, "package.json"), "utf8"));
 
 describe("MCP Server Offline Contract Verification", () => {
@@ -135,6 +143,6 @@ describe("MCP Server Offline Contract Verification", () => {
       "utf8"
     );
     assert.match(mnemonSql, /isolation_mode VARCHAR\(32\) NOT NULL DEFAULT 'logical'/);
-    assert.match(mnemonSql, /'CREATING', 'ACTIVE', 'FROZEN', 'DELETED'/);
+    assert.match(mnemonSql, /'CREATING', 'ACTIVE', 'FROZEN', 'FAILED', 'DELETED'/);
   });
 });

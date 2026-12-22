@@ -8,7 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
 
 test("F6 MCP server validates env_id, base_env_id, sandbox_id, and db_projects scope", () => {
-  const indexSrc = fs.readFileSync(path.join(repoRoot, "mcp-server/src/index.ts"), "utf-8");
+  const indexSrc = [
+  "mcp-server/src/http.ts",
+  "mcp-server/src/tools/index.ts",
+  "mcp-server/src/tools/nephis.ts",
+  "mcp-server/src/tools/thanaton.ts",
+  "mcp-server/src/tools/mnemon.ts",
+  "mcp-server/src/tools/eschaton.ts",
+  "mcp-server/src/index.ts",
+].map((rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8")).join("\n");
   assert.ok(
     indexSrc.includes('validateProjectIdentifier(args?.env_id, "env_id")'),
     "nephis_agent_checkpoint/rollback must validate env_id"

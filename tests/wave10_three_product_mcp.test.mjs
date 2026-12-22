@@ -88,7 +88,15 @@ async function loadWave10Modules() {
 }
 
 const { annotations, scrubber, filter, eschaton, thanaton, mnemon, courseLabs } = await loadWave10Modules();
-const indexSrc = fs.readFileSync(path.join(MCP_ROOT, "src", "index.ts"), "utf8");
+const indexSrc = [
+  "src/http.ts",
+  "src/tools/index.ts",
+  "src/tools/nephis.ts",
+  "src/tools/thanaton.ts",
+  "src/tools/mnemon.ts",
+  "src/tools/eschaton.ts",
+  "src/index.ts",
+].map((rel) => fs.readFileSync(path.join(MCP_ROOT, rel), "utf8")).join("\n");
 
 function getEnabledToolNames() {
   const start = indexSrc.indexOf("const ENABLED_TOOLS = new Set<string>([");
@@ -100,7 +108,7 @@ function getEnabledToolNames() {
 describe("Wave 10: Registration, Modular Wiring & Backwards Compatibility", () => {
   it("registers all 7 Wave 9 tools in ENABLED_TOOLS, TOOL_ALIASES, and switch dispatch", () => {
     const enabled = new Set(getEnabledToolNames());
-    assert.equal(enabled.size, 123, `Expected 123 enabled tools, got ${enabled.size}`);
+    assert.equal(enabled.size, 124, `Expected 124 enabled tools, got ${enabled.size}`);
 
     const wave9Tools = [
       "eschaton_diagnostics_run",
@@ -118,10 +126,10 @@ describe("Wave 10: Registration, Modular Wiring & Backwards Compatibility", () =
     }
 
     // Verify modular imports and Course Labs re-exports
-    assert.ok(indexSrc.includes('./tools/eschaton.js'), "index.ts must import ./tools/eschaton.js");
-    assert.ok(indexSrc.includes('./tools/thanaton.js'), "index.ts must import ./tools/thanaton.js");
-    assert.ok(indexSrc.includes('./tools/mnemon.js'), "index.ts must import ./tools/mnemon.js");
-    assert.ok(indexSrc.includes('./tools/course-labs.js'), "index.ts must import ./tools/course-labs.js");
+    assert.ok(indexSrc.includes('./eschaton.js'), "tools/index.ts must import ./eschaton.js");
+    assert.ok(indexSrc.includes('./thanaton.js'), "tools/index.ts must import ./thanaton.js");
+    assert.ok(indexSrc.includes('./mnemon.js'), "tools/index.ts must import ./mnemon.js");
+    assert.ok(indexSrc.includes('./tools/course-labs.js') || indexSrc.includes('./course-labs.js'), "modules must import course-labs.js");
     assert.equal(courseLabs.COURSE_LAB_TOOL_NAMES.length, 7);
     assert.equal(typeof courseLabs.buildCreateLabBranchRequest, "function");
   });
@@ -223,23 +231,23 @@ describe("Wave 10: Secret Hygiene & Bounded Dual Output", () => {
   it("scrubs API keys, DB passwords in URLs, Bearer headers, and JWTs from strings and nested objects", () => {
     const fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
     const dirty = {
-      message: `Auth failed for mrd_live_superSecretKey9999 and Bearer tok_abcdef1234567890 with jwt ${fakeJwt}`,
+      message: `Auth failed for mrd_live_superSecretKey9999 and Bearer tok_abcdef1244567890 with jwt ${fakeJwt}`,
       dsn: "postgres://nephis_user:s3cr3tP4ss!@db.internal:5432/appdb",
       redis_url: "redis://default:r3d1sPass@cache.internal:6379/0",
       nested: {
-        api_key: "nephis_live_1234567890abcdef",
-        db_password: "my_db_password_123",
+        api_key: "nephis_live_1244567890abcdef",
+        db_password: "my_db_password_124",
         safe_field: "kept_intact",
       },
     };
 
     const out = scrubber.buildDualToolOutput(
-      `Failed connecting to postgres://admin:topsecret@host:5432/db with mrd_live_abc12345678`,
+      `Failed connecting to postgres://admin:topsecret@host:5432/db with mrd_live_abc12445678`,
       dirty
     );
 
     assert.ok(!out.content[0].text.includes("topsecret"), "Summary leaked DB password");
-    assert.ok(!out.content[0].text.includes("mrd_live_abc12345678"), "Summary leaked API key");
+    assert.ok(!out.content[0].text.includes("mrd_live_abc12445678"), "Summary leaked API key");
     assert.ok(out.content[0].text.includes("postgres://admin:****@host:5432/db"));
 
     const serialized = JSON.stringify(out.structuredContent);
@@ -247,7 +255,7 @@ describe("Wave 10: Secret Hygiene & Bounded Dual Output", () => {
     assert.ok(!serialized.includes("s3cr3tP4ss!"), "Structured output leaked Postgres password");
     assert.ok(!serialized.includes("r3d1sPass"), "Structured output leaked Redis password");
     assert.ok(!serialized.includes("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), "Structured output leaked JWT");
-    assert.ok(!serialized.includes("my_db_password_123"), "Structured output leaked db_password field");
+    assert.ok(!serialized.includes("my_db_password_124"), "Structured output leaked db_password field");
     assert.equal(out.structuredContent.nested.safe_field, "kept_intact");
     assert.equal(out.structuredContent.nested.api_key, "[REDACTED]");
     assert.equal(out.structuredContent.nested.db_password, "[REDACTED]");
@@ -321,21 +329,21 @@ describe("Wave 10: Eschaton Diagnostics, Thanaton Wave 9 & Mnemon Wave 9 Tools",
 
   it("Thanaton Wave 9: builds valid requests, rejects path traversal/main compare, and fails closed on unavailable isolation", () => {
     // lab_xray
-    const xray = thanaton.buildLabXrayRequest({ lab_id: "lab_123", branch: "feat-1", service_role: "api" });
+    const xray = thanaton.buildLabXrayRequest({ lab_id: "lab_124", branch: "feat-1", service_role: "api" });
     assert.equal(xray.error, undefined);
-    assert.equal(xray.request.endpoint, "/api/v1/labs/lab_123/branches/feat-1/xray?service_role=api");
+    assert.equal(xray.request.endpoint, "/api/v1/labs/lab_124/branches/feat-1/xray?service_role=api");
 
     // Path traversal rejection
     assert.ok(thanaton.buildLabXrayRequest({ lab_id: "../evil", branch: "main" }).error);
     assert.ok(thanaton.buildSandboxIsolationRequest({ sandbox_id: "sbx%2f..%2fadmin" }).error);
 
     // lab_compare_probe rejects branch=main and SSRF-like paths
-    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_123", branch: "main" }).error);
-    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_123", branch: "b1", path: "http://169.254.169.254/" }).error);
-    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_123", branch: "b1", mode: "sql" }).error);
+    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_124", branch: "main" }).error);
+    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_124", branch: "b1", path: "http://169.254.169.254/" }).error);
+    assert.ok(thanaton.buildLabCompareProbeRequest({ lab_id: "lab_124", branch: "b1", mode: "sql" }).error);
 
     const probe = thanaton.buildLabCompareProbeRequest({
-      lab_id: "lab_123",
+      lab_id: "lab_124",
       branch: "fix-42",
       mode: "http",
       method: "GET",
@@ -343,13 +351,13 @@ describe("Wave 10: Eschaton Diagnostics, Thanaton Wave 9 & Mnemon Wave 9 Tools",
       timeout_sec: 15,
     });
     assert.equal(probe.error, undefined);
-    assert.equal(probe.request.endpoint, "/api/v1/labs/lab_123/compare-probe");
+    assert.equal(probe.request.endpoint, "/api/v1/labs/lab_124/compare-probe");
     assert.equal(probe.request.body.branch, "fix-42");
 
     // lab_checkpoints
-    const cps = thanaton.buildLabCheckpointsRequest({ lab_id: "lab_123", branch: "fix-42" });
+    const cps = thanaton.buildLabCheckpointsRequest({ lab_id: "lab_124", branch: "fix-42" });
     assert.equal(cps.error, undefined);
-    assert.equal(cps.request.endpoint, "/api/v1/labs/lab_123/branches/fix-42/checkpoints");
+    assert.equal(cps.request.endpoint, "/api/v1/labs/lab_124/branches/fix-42/checkpoints");
 
     // sandbox_isolation fail-closed when available=false
     const unavail = thanaton.formatSandboxIsolationOutput({

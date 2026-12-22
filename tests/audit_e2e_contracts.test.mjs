@@ -19,14 +19,30 @@ const require = createRequire(import.meta.url);
 
 describe("Audit 2026-12-14 Offline Contract & Security Verification", () => {
   it("mcp-server/src/index.ts defines literal CANONICAL_MNEMON_URL and honors NEPHIS_BASE_URL override", () => {
-    const src = fs.readFileSync(path.join(REPO_ROOT, "mcp-server/src/index.ts"), "utf8");
+    const src = [
+  "mcp-server/src/http.ts",
+  "mcp-server/src/tools/index.ts",
+  "mcp-server/src/tools/nephis.ts",
+  "mcp-server/src/tools/thanaton.ts",
+  "mcp-server/src/tools/mnemon.ts",
+  "mcp-server/src/tools/eschaton.ts",
+  "mcp-server/src/index.ts",
+].map((rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8")).join("\n");
     assert.match(src, /const CANONICAL_MNEMON_URL = "https:\/\/db\.theeducode\.com";/);
     assert.match(src, /_customGatewayOverride/);
-    assert.match(src, /routedEndpoint = `\/db\/api\$\{endpoint\}`/);
+    assert.match(src, /routedEndpoint = `\/v1\/db\$\{endpoint\}`/);
   });
 
   it("mcp-server/src/index.ts validates SQL identifiers and action allowlist in mnemon_rls_policy", () => {
-    const src = fs.readFileSync(path.join(REPO_ROOT, "mcp-server/src/index.ts"), "utf8");
+    const src = [
+  "mcp-server/src/http.ts",
+  "mcp-server/src/tools/index.ts",
+  "mcp-server/src/tools/nephis.ts",
+  "mcp-server/src/tools/thanaton.ts",
+  "mcp-server/src/tools/mnemon.ts",
+  "mcp-server/src/tools/eschaton.ts",
+  "mcp-server/src/index.ts",
+].map((rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8")).join("\n");
     const idx = src.indexOf('case "mnemon_rls_policy":');
     assert.ok(idx > 0, "mnemon_rls_policy case not found");
     const block = src.slice(idx, idx + 1400);

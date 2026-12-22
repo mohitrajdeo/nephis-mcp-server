@@ -11,14 +11,22 @@
 import crypto from "node:crypto";
 import {
   validateBoundedInteger,
+  validateExecutionModeStrict,
+  validateHttpPath,
   validateIdempotencyKey,
   validateOptionalCommand,
   validateProjectIdentifier,
+  validateRfc3339Timestamp,
+  validateStorageKey,
 } from "../security-guards.js";
 import {
+  validateHttpAssertions,
   validateLabDatabases,
   validateLabProfile,
+  validateOptionalSqlText,
+  validateSqlAssertions,
   validateStarterFiles,
+  validateStudentWritablePaths,
 } from "../course-labs.js";
 
 export const WORKFLOW_TOOL_NAMES = [
@@ -28,17 +36,132 @@ export const WORKFLOW_TOOL_NAMES = [
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+export interface QuickstartLabServiceSpec {
+  role: "backend" | "frontend" | "worker";
+  runtime: string;
+  port: number;
+  init_command?: string;
+  start_command: string;
+  auto_start: boolean;
+}
+
+interface StarterPackSpec {
+  services: readonly QuickstartLabServiceSpec[];
+  databases: readonly string[];
+  grade_command?: string;
+}
+
+const STARTER_PACK_SPECS: Record<string, StarterPackSpec> = {
+  "express-postgres-crud": {
+    services: [
+      {
+        role: "backend",
+        runtime: "node18",
+        port: 3000,
+        start_command: "node server.js",
+        auto_start: true,
+      },
+    ],
+    databases: ["postgres"],
+  },
+  "fastapi-postgres-redis": {
+    services: [
+      {
+        role: "backend",
+        runtime: "python312",
+        port: 8000,
+        start_command: "uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000}",
+        auto_start: true,
+      },
+    ],
+    databases: ["postgres", "redis"],
+  },
+  "nextjs-fullstack-prisma": {
+    services: [
+      {
+        role: "frontend",
+        runtime: "node20",
+        port: 3000,
+        start_command: "HOSTNAME=0.0.0.0 PORT=${PORT:-3000} node .next/standalone/server.js",
+        auto_start: true,
+      },
+    ],
+    databases: ["postgres"],
+  },
+  "node-redis-rate-limiter": {
+    services: [
+      {
+        role: "backend",
+        runtime: "node20",
+        port: 3000,
+        start_command: "node server.js",
+        auto_start: true,
+      },
+    ],
+    databases: ["redis"],
+  },
+  "python-dsa-sqlite-eval": {
+    services: [
+      {
+        role: "worker",
+        runtime: "python312",
+        port: 0,
+        start_command: "",
+        auto_start: true,
+      },
+    ],
+    databases: ["sqlite"],
+  },
+  "react-browser-node-postgres": {
+    services: [
+      {
+        role: "backend",
+        runtime: "node18",
+        port: 3000,
+        start_command: "node server.js",
+        auto_start: true,
+      },
+    ],
+    databases: ["postgres"],
+  },
+  "sql-logical-practical": {
+    services: [
+      {
+        role: "worker",
+        runtime: "python312",
+        port: 0,
+        start_command: "",
+        auto_start: true,
+      },
+    ],
+    databases: ["postgres", "mysql"],
+    grade_command: "python3 -m unittest grade.run_sql_grader",
+  },
+};
+
 export interface QuickstartLabPlan {
   name: string;
   template: string;
   branchName: string;
   labProfile: string;
+  executionMode: "sandbox";
+  isolationMode?: "logical" | "process";
   databases?: unknown[];
   starterFiles?: Record<string, string>;
+  starterArchiveStorageKey?: string;
   autoStart?: boolean;
   initCommand?: string;
+  startCommand?: string;
+  gradeCommand?: string;
+  httpPath?: string;
+  httpAssertions?: Record<string, unknown>[];
+  sqlAssertions?: Record<string, unknown>[];
+  studentWritablePaths?: string[];
+  seedSql?: string;
+  seedMysqlSql?: string;
   idleFreezeSeconds?: number;
   ttlSeconds?: number;
+  expiresAt?: string;
   idempotencyKey?: string;
 }
 
@@ -57,7 +180,27 @@ export function validateQuickstartLabArgs(
     return { error: packCheck.error || "Error: 'pack' (starter pack template) is required." };
   }
 
-  const rawBranch = args.branch_name ?? args.student_branch ?? "student-1";
+  const execCheck = validateExecutionModeStrict(args.execution_mode);
+  if (execCheck.error) {
+    return { error: execCheck.error };
+  }
+
+  let isolationMode: "logical" | "process" | undefined;
+  if (args.isolation_mode !== undefined && args.isolation_mode !== null && args.isolation_mode !== "") {
+    if (typeof args.isolation_mode !== "string") {
+      return { error: "Error: 'isolation_mode' must be 'logical' or 'process'." };
+    }
+    const isoNorm = args.isolation_mode.trim().toLowerCase();
+    if (isoNorm === "logical" || isoNorm === "database") {
+      isolationMode = "logical";
+    } else if (isoNorm === "process") {
+      isolationMode = "process";
+    } else {
+      return { error: `Error: invalid 'isolation_mode' '${args.isolation_mode}'. Allowed values: 'logical' or 'process'.` };
+    }
+  }
+
+  const rawBranch = args.branch_name ?? args.branch ?? args.student_branch ?? "student-1";
   const branchCheck = validateProjectIdentifier(rawBranch, "branch_name");
   if (branchCheck.error || !branchCheck.value) {
     return { error: branchCheck.error };
@@ -78,9 +221,54 @@ export function validateQuickstartLabArgs(
     return { error: starterCheck.error };
   }
 
+  const storageKeyCheck = validateStorageKey(args.starter_archive_storage_key ?? args.storage_key, "starter_archive_storage_key");
+  if (storageKeyCheck.error) {
+    return { error: storageKeyCheck.error };
+  }
+
   const initCmdCheck = validateOptionalCommand(args.init_command, "init_command");
   if (initCmdCheck.error) {
     return { error: initCmdCheck.error };
+  }
+
+  const startCmdCheck = validateOptionalCommand(args.start_command, "start_command");
+  if (startCmdCheck.error) {
+    return { error: startCmdCheck.error };
+  }
+
+  const gradeCmdCheck = validateOptionalCommand(args.grade_command, "grade_command");
+  if (gradeCmdCheck.error) {
+    return { error: gradeCmdCheck.error };
+  }
+
+  const httpPathCheck = validateHttpPath(args.http_path, "http_path");
+  if (httpPathCheck.error) {
+    return { error: httpPathCheck.error };
+  }
+
+  const httpAssertCheck = validateHttpAssertions(args.http_assertions);
+  if (httpAssertCheck.error) {
+    return { error: httpAssertCheck.error };
+  }
+
+  const sqlAssertCheck = validateSqlAssertions(args.sql_assertions);
+  if (sqlAssertCheck.error) {
+    return { error: sqlAssertCheck.error };
+  }
+
+  const writableCheck = validateStudentWritablePaths(args.student_writable_paths);
+  if (writableCheck.error) {
+    return { error: writableCheck.error };
+  }
+
+  const seedSqlCheck = validateOptionalSqlText(args.seed_sql, "seed_sql");
+  if (seedSqlCheck.error) {
+    return { error: seedSqlCheck.error };
+  }
+
+  const seedMysqlCheck = validateOptionalSqlText(args.seed_mysql_sql ?? args.seed_sql_mysql, "seed_mysql_sql");
+  if (seedMysqlCheck.error) {
+    return { error: seedMysqlCheck.error };
   }
 
   if (args.auto_start !== undefined && typeof args.auto_start !== "boolean") {
@@ -97,6 +285,11 @@ export function validateQuickstartLabArgs(
     return { error: ttlCheck.error };
   }
 
+  const expiresCheck = validateRfc3339Timestamp(args.expires_at, "expires_at");
+  if (expiresCheck.error) {
+    return { error: expiresCheck.error };
+  }
+
   const idemCheck = validateIdempotencyKey(args.idempotency_key);
   if (idemCheck.error) {
     return { error: idemCheck.error };
@@ -108,12 +301,24 @@ export function validateQuickstartLabArgs(
       template: packCheck.value,
       branchName: branchCheck.value,
       labProfile: profileCheck.value ?? "checkpoint_lean",
+      executionMode: "sandbox",
+      ...(isolationMode !== undefined ? { isolationMode } : {}),
       ...(dbsCheck.value !== undefined ? { databases: dbsCheck.value } : {}),
       ...(starterCheck.value !== undefined ? { starterFiles: starterCheck.value } : {}),
+      ...(storageKeyCheck.value !== undefined ? { starterArchiveStorageKey: storageKeyCheck.value } : {}),
       ...(args.auto_start !== undefined ? { autoStart: args.auto_start as boolean } : {}),
       ...(initCmdCheck.value !== undefined ? { initCommand: initCmdCheck.value } : {}),
+      ...(startCmdCheck.value !== undefined ? { startCommand: startCmdCheck.value } : {}),
+      ...(gradeCmdCheck.value !== undefined ? { gradeCommand: gradeCmdCheck.value } : {}),
+      ...(httpPathCheck.value !== undefined ? { httpPath: httpPathCheck.value } : {}),
+      ...(httpAssertCheck.value !== undefined ? { httpAssertions: httpAssertCheck.value } : {}),
+      ...(sqlAssertCheck.value !== undefined ? { sqlAssertions: sqlAssertCheck.value } : {}),
+      ...(writableCheck.value !== undefined ? { studentWritablePaths: writableCheck.value } : {}),
+      ...(seedSqlCheck.value !== undefined ? { seedSql: seedSqlCheck.value } : {}),
+      ...(seedMysqlCheck.value !== undefined ? { seedMysqlSql: seedMysqlCheck.value } : {}),
       ...(idleCheck.value !== undefined && idleCheck.value > 0 ? { idleFreezeSeconds: idleCheck.value } : {}),
       ...(ttlCheck.value !== undefined ? { ttlSeconds: ttlCheck.value } : {}),
+      ...(expiresCheck.value !== undefined ? { expiresAt: expiresCheck.value } : {}),
       ...(idemCheck.value !== undefined ? { idempotencyKey: idemCheck.value } : {}),
     },
   };
@@ -134,18 +339,33 @@ export async function executeQuickstartLab(
   }
   const plan = checked.plan;
   const baseIdem = plan.idempotencyKey || `quickstart:${plan.name}:${plan.template}:${plan.branchName}`;
+  const packSpec = STARTER_PACK_SPECS[plan.template.toLowerCase()];
 
   // Step 1: Create lab from starter pack
   const createBody: Record<string, unknown> = {
     name: plan.name,
     template: plan.template,
+    execution_mode: plan.executionMode,
     lab_profile: plan.labProfile,
   };
+  if (packSpec) {
+    createBody.services = packSpec.services.map((svc) => ({
+      ...svc,
+      ...(plan.autoStart !== undefined ? { auto_start: plan.autoStart } : {}),
+      ...(plan.initCommand !== undefined ? { init_command: plan.initCommand } : {}),
+      ...(plan.startCommand !== undefined ? { start_command: plan.startCommand } : {}),
+    }));
+  }
   if (plan.databases !== undefined) {
     createBody.databases = plan.databases;
+  } else if (packSpec) {
+    createBody.databases = [...packSpec.databases];
   }
   if (plan.starterFiles !== undefined) {
     createBody.starter_files = plan.starterFiles;
+  }
+  if (plan.starterArchiveStorageKey !== undefined) {
+    createBody.starter_archive_storage_key = plan.starterArchiveStorageKey;
   }
   if (plan.autoStart !== undefined) {
     createBody.auto_start = plan.autoStart;
@@ -153,8 +373,40 @@ export async function executeQuickstartLab(
   if (plan.initCommand !== undefined) {
     createBody.init_command = plan.initCommand;
   }
+  if (plan.startCommand !== undefined) {
+    createBody.start_command = plan.startCommand;
+  }
+  const effectiveGradeCmd = plan.gradeCommand ?? packSpec?.grade_command;
+  if (effectiveGradeCmd !== undefined) {
+    createBody.grade_command = effectiveGradeCmd;
+  }
+  if (plan.httpPath !== undefined) {
+    createBody.http_path = plan.httpPath;
+  }
+  if (plan.httpAssertions !== undefined) {
+    createBody.http_assertions = plan.httpAssertions;
+  }
+  if (plan.sqlAssertions !== undefined) {
+    createBody.sql_assertions = plan.sqlAssertions;
+  }
+  if (plan.studentWritablePaths !== undefined) {
+    createBody.student_writable_paths = plan.studentWritablePaths;
+  }
+  if (plan.seedSql !== undefined) {
+    createBody.seed_sql = plan.seedSql;
+  }
+  if (plan.seedMysqlSql !== undefined) {
+    createBody.seed_mysql_sql = plan.seedMysqlSql;
+  }
   if (plan.idleFreezeSeconds !== undefined) {
     createBody.idle_freeze_seconds = plan.idleFreezeSeconds;
+  }
+  if (plan.ttlSeconds !== undefined) {
+    createBody.ttl_seconds = plan.ttlSeconds;
+  }
+  if (plan.expiresAt !== undefined) {
+    createBody.expires_at = plan.expiresAt;
+    createBody.metadata = { expires_at: plan.expiresAt };
   }
 
   const labResp = await callGateway("/v1/labs", {
@@ -176,8 +428,12 @@ export async function executeQuickstartLab(
   const branchBody: Record<string, unknown> = {
     branch_name: plan.branchName,
     name: plan.branchName,
+    execution_mode: plan.executionMode,
     lab_profile: plan.labProfile,
   };
+  if (plan.isolationMode !== undefined) {
+    branchBody.isolation_mode = plan.isolationMode;
+  }
   if (plan.starterFiles !== undefined) {
     branchBody.starter_files = plan.starterFiles;
   }
@@ -187,11 +443,17 @@ export async function executeQuickstartLab(
   if (plan.initCommand !== undefined) {
     branchBody.init_command = plan.initCommand;
   }
+  if (plan.startCommand !== undefined) {
+    branchBody.start_command = plan.startCommand;
+  }
   if (plan.idleFreezeSeconds !== undefined) {
     branchBody.idle_freeze_seconds = plan.idleFreezeSeconds;
   }
   if (plan.ttlSeconds !== undefined) {
     branchBody.ttl_seconds = plan.ttlSeconds;
+  }
+  if (plan.expiresAt !== undefined) {
+    branchBody.expires_at = plan.expiresAt;
   }
 
   const branchResp = await callGateway(`/v1/labs/${encodeURIComponent(labId)}/branches`, {

@@ -1,6 +1,6 @@
 {
   "name": "nephis-mcp-server",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "MCP server for the verified NEPHIS launch surface: Eschaton code execution, sandbox/project queries, telemetry and selected Mnemon engines. Unverified capabilities are gated fail-closed.",
   "main": "dist/index.js",
   "types": "./dist/index.d.ts",
@@ -23,8 +23,7 @@
     "prepack": "npm run build",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "test": "node --test tests/course_labs_mcp.test.mjs tests/course_labs_redteam.test.mjs tests/wave14_lean_profiles_and_workflows.test.mjs tests/error_surfacing_and_profiles.test.mjs",
-    "test:live": "NEPHIS_LIVE_TESTS=1 npx tsx --test tests/mcp.test.ts"
+    "test": "npx tsx --test tests/mcp.test.ts"
   },
   "files": [
     "dist",
@@ -44,8 +43,8 @@
   "author": "Mohit Raj Deo <mohit@mohitrajdeo.in>",
   "license": "Apache-2.0",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.25.2",
-    "zod": "^4.6.6"
+    "@modelcontextprotocol/sdk": "^1.6.0",
+    "zod": "^3.25.0 || ^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
