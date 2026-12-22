@@ -1,0 +1,19 @@
+# Dependencies (installed locally / in CI, never committed)
+node_modules/
+
+# Local secrets and credentials — must never be committed
+.env
+.env.*
+!.env.example
+credentials.json
+.nephis/
+
+# Logs and coverage
+*.log
+coverage/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
