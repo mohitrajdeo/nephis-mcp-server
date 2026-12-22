@@ -1145,6 +1145,28 @@ export async function handleEschatonTool(
         });
 
         if (!preflight || preflight.allowed === false || preflight.verdict === "blocked") {
+          // Never silently drop with_db: true and bill a DB-less sandbox.
+          if (a.with_db === true) {
+            const dbPayload: Record<string, any> = {
+              language_id: languageId,
+              source_code: sourceCode,
+              with_os: true,
+              with_db: true,
+            };
+            if (a.database && typeof a.database === "object") {
+              dbPayload.database = a.database;
+            }
+            const routed = await ctx.callGatewayApi("/v1/submissions?wait=true", {
+              method: "POST",
+              body: JSON.stringify(dbPayload),
+            });
+            return {
+              content: [{
+                type: "text",
+                text: JSON.stringify({ routed_to: "thanaton_with_db", preflight, result: routed }, null, 2),
+              }],
+            };
+          }
           const language = ({
             50: "c", 201: "c", 221: "c", 54: "cpp", 202: "cpp", 222: "cpp",
             71: "python", 204: "python", 62: "java", 205: "java", 215: "java",

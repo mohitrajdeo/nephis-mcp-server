@@ -31,7 +31,7 @@ const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{12,})/g;
 
 // Redact known API key prefixes (NEPHIS / Eschaton / Thanaton / Mnemon / GitHub / Supabase / generic sk-)
 const API_KEY_PREFIX_RE =
-  /\b((?:mrd|nephis|nph|eschaton|thanaton|mnemon)_(?:live|test|sk|pk|admin)_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sbp_[A-Za-z0-9]{20,})\b/g;
+  /\b((?:mrd|nephis|nph|eschaton|thanaton|mnemon)_(?:live|test|sk|pk|admin|adm)_[A-Za-z0-9_-]{6,}|(?:whsec|emb)_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sbp_[A-Za-z0-9]{20,})\b/g;
 
 // Redact X-API-Key / X-Admin-Secret / X-Peer-Stream-Secret / X-RPC-Token inline header values
 const INLINE_SECRET_HEADER_RE =

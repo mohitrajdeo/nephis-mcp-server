@@ -33,7 +33,7 @@ import {
 } from "./tools/secret-scrubber.js";
 
 export const CANONICAL_BASE_URL = "https://nephis.theeducode.com";
-export const MCP_SERVER_VERSION = "1.1.4";
+export const MCP_SERVER_VERSION = "1.1.5";
 export const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 nephis-mcp-server/${MCP_SERVER_VERSION}`;
 
 export function resolveGatewayUrl(): string {

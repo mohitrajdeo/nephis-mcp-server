@@ -1,6 +1,6 @@
 {
   "name": "nephis-mcp-server",
-  "version": "1.1.4",
+  "version": "1.1.6",
   "description": "MCP server for the verified NEPHIS launch surface: Eschaton code execution, sandbox/project queries, telemetry and selected Mnemon engines. Unverified capabilities are gated fail-closed.",
   "main": "dist/index.js",
   "types": "./dist/index.d.ts",
